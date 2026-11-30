@@ -46,6 +46,11 @@ rationalize = [
     "pydantic>=2.14.2",
     "httpx>=0.28.1",
 ]
+# Self-hostable Model Context Protocol (MCP) server (#526): official Python MCP
+# SDK v2 (`MCPServer` + Streamable HTTP / stdio transports).
+mcp = [
+    "mcp>=2.0.0",
+]
 dev = [
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
@@ -90,6 +95,9 @@ dev = [
     # otherwise redden a blocking gate on untouched code.
     "markdown-it-py>=4.2,<5",
 ]
+
+[project.scripts]
+datagrunt-mcp = "datagrunt.mcp.cli:main"
 
 [project.urls]
 Homepage = "https://www.datagrunt.io/"

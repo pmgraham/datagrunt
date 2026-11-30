@@ -171,14 +171,14 @@ jobs:
             sudo apt-get install -y -o Acquire::Retries=3 tesseract-ocr
           fi
 
-      - name: Create venv, build the extension (editable), install dev/pdf/rationalize extras
+      - name: Create venv, build the extension (editable), install dev/pdf/rationalize/mcp extras
         # Explicit venv + editable install (uv handles maturin build isolation
         # automatically). --reinstall-package datagrunt forces maturin to link
         # fresh Rust changes from rust/target (cached by actions/cache) instead
         # of ever serving a stale editable wheel from uv's wheel cache.
         run: |
           uv venv --clear   # setup-uv already created .venv; --clear makes this idempotent
-          uv pip install --reinstall-package datagrunt -e ".[dev,pdf,rationalize]"
+          uv pip install --reinstall-package datagrunt -e ".[dev,pdf,rationalize,mcp]"
 
       - name: cargo test
         working-directory: rust
@@ -293,10 +293,10 @@ jobs:
             sudo apt-get install -y -o Acquire::Retries=3 tesseract-ocr
           fi
 
-      - name: Create venv, build the extension (editable), install dev/pdf/rationalize extras
+      - name: Create venv, build the extension (editable), install dev/pdf/rationalize/mcp extras
         run: |
           uv venv --clear
-          uv pip install --reinstall-package datagrunt -e ".[dev,pdf,rationalize]"
+          uv pip install --reinstall-package datagrunt -e ".[dev,pdf,rationalize,mcp]"
 
       - name: pytest (Rust backend)
         run: |
@@ -367,7 +367,7 @@ jobs:
         # enumerates installed dists via pip (uv venvs omit pip by default).
         run: |
           uv venv --clear
-          uv pip install --reinstall-package datagrunt -e ".[pdf,rationalize]" pip-audit pip
+          uv pip install --reinstall-package datagrunt -e ".[pdf,rationalize,mcp]" pip-audit pip
           .venv/bin/pip-audit
 
   ci-gate:

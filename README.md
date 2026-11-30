@@ -51,7 +51,7 @@ uv pip install datagrunt
 
 Datagrunt 5.x supports Python 3.11–3.15 (requires Python 3.11 or newer).
 
-> **PDF parsing** is an optional extra — install it with `uv pip install "datagrunt[pdf]"`. For **schema-driven PDF extraction** (`rationalize`), install `uv pip install "datagrunt[pdf,rationalize]"`. See [PDF parsing](#pdf-parsing) and [Schema-driven extraction (`rationalize`)](#schema-driven-extraction-rationalize) below.
+> **PDF parsing** is an optional extra — install it with `uv pip install "datagrunt[pdf]"`. For **schema-driven PDF extraction** (`rationalize`), install `uv pip install "datagrunt[pdf,rationalize]"`. For the **self-hostable MCP server**, install `uv pip install "datagrunt[mcp]"` (or `uv pip install "datagrunt[mcp,pdf]"` to include PDF tools). See [PDF parsing](#pdf-parsing), [Schema-driven extraction (`rationalize`)](#schema-driven-extraction-rationalize), and [MCP Server (Self-Hostable Agent Tools)](#mcp-server-self-hostable-agent-tools) below.
 
 ## Quick Start
 
@@ -628,6 +628,65 @@ results["parts"].to_jsonl("out/parts.jsonl")
   - `result.needs_review`: `"field_disagreement"` (retaining non-conflicting multi-unit folded records), `"ungrounded_value"`, or `"cross_page_conflict"` items, each carrying `GroundedRecord.sources` (`doc_id`, `page_number`, `element_id`, `bbox`).
 - **3-witness quote, key, and `image_only` scan grounding:** supporting models must cite non-header elements (`source_element_ids`) and provide `grounding_quotes` verified against cited elements (exact substring on digital elements; token containment ≥ 0.85 on vision/OCR elements, out-of-prompt OCR witnesses on multimodal scans, and cross-family peer-quote or substantive structured field agreement across ≥ `min_families` known model families on pure `image_only` textless scans) containing all root and child `Key` values.
 - **High-concurrency providers, live telemetry & offline cloud batches:** `max_concurrency` and `max_concurrency_per_provider` scale up to `CONCURRENCY_LIMIT = 256` over pooled 64-connection, 60-second TLS keep-alive transports with per-publisher/model Vertex AI rate-limit isolation and `event_delivery="ordered" | "live"` streaming hooks. Model strings require an explicit prefix (`openai:`, `anthropic:`, `gemini:`, `ollama:`, or `openai-compatible:<model>@<url>`), or pass `GeminiProvider`, `AnthropicProvider` (`schema_mode="native" | "prompt" | "prompt_fallback"`), or `OpenAICompatibleProvider` (with `GoogleCloudAuth` for Vertex AI). For asynchronous cloud batch APIs, build uncached requests with `plan = prepare_batch(...)`, export via `plan.to_vertex_jsonl(...)` / `plan.to_anthropic_jsonl(...)`, and assemble the full `RationalizedResult` with `ingest_batch(plan, responses)`.
+
+## MCP Server (Self-Hostable Agent Tools)
+
+Datagrunt ships an optional, self-hostable [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`datagrunt-mcp`) that exposes deterministic CSV, Excel, Parquet, and PDF tools for AI agents.
+
+```bash
+# Install with MCP support (add pdf to enable deterministic PDF tools as well)
+uv pip install "datagrunt[mcp,pdf]"
+```
+
+### Local `stdio` Transport (Claude Desktop, Cursor, local agents)
+
+```bash
+datagrunt-mcp --root /path/to/data
+```
+
+### Self-Hosted Streamable HTTP Transport
+
+Bind locally (defaults to `127.0.0.1:8000` at `/mcp`, with `GET /healthz`):
+
+```bash
+datagrunt-mcp --transport streamable-http --root /path/to/data
+```
+
+For remote or containerized hosting, provide a Bearer token via an environment variable (never on the command line) and optionally enable `--stateless-http`:
+
+```bash
+export DATAGRUNT_MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+datagrunt-mcp \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --root /data \
+  --stateless-http \
+  --allowed-host "mcp.example.com"
+```
+
+Or mount the ASGI app directly in Python:
+
+```python
+from pathlib import Path
+from datagrunt.mcp import HTTPSettings, MCPServerConfig, create_streamable_http_app
+
+config = MCPServerConfig(
+    roots=(Path("/data"),),
+    allow_writes=True,
+    output_dir=Path("/exports"),
+    http=HTTPSettings(host="127.0.0.1", port=8000, stateless_http=True),
+)
+app = create_streamable_http_app(config)
+```
+
+### Deterministic Tools & Security Defaults
+
+- **Read-only by default:** `list_files`, `inspect_file`, `read_sample`, `query_file`, `pdf_to_markdown`, `pdf_extract_elements`, and `pdf_inspect_corpus` (plus resource `datagrunt://server/info`).
+- **Write/export tools are opt-in:** `convert_file` and `pdf_export` are hidden and disabled unless `--allow-writes` (and optionally `--output-dir <dir>`) is configured.
+- **Symlink-safe root sandboxing:** Every read and write path is canonicalized and strictly confined to configured roots; symlink escapes and traversal are rejected.
+- **Hardened DuckDB SQL:** `query_file` registers the file as `data` (and its `db_table`) inside a fresh in-memory DuckDB session with single-statement read-only SQL validation, `enable_external_access=false`, `temp_directory=''`, `autoinstall_known_extensions=false`, and `lock_configuration=true`.
+- **Fail-closed HTTP hosting:** Binding Streamable HTTP to a non-loopback address without `DATAGRUNT_MCP_AUTH_TOKEN` is refused unless `--allow-insecure-no-auth` is explicitly passed. Per-client rate limiting and hardened HTTP security headers are enabled by default.
 
 ## Engine Comparison
 
