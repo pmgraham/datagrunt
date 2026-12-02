@@ -16,7 +16,9 @@ def test_top_level_cli_help_version_and_unknown_command() -> None:
     out = io.StringIO()
     err = io.StringIO()
     assert main(["--help"], stdout=out, stderr=err) == 0
-    assert "agent" in out.getvalue() and "mcp" in out.getvalue()
+    help_text = out.getvalue()
+    for cmd in ("inspect", "sample", "query", "convert", "pdf", "rationalize", "mcp", "agent"):
+        assert cmd in help_text
 
     out2 = io.StringIO()
     assert main(["--version"], stdout=out2, stderr=err) == 0
@@ -37,7 +39,7 @@ def test_top_level_cli_lazy_import_loads_zero_extras() -> None:
         "from datagrunt.cli import main\n"
         "rc = main(['--help'], stdout=io.StringIO(), stderr=io.StringIO())\n"
         "assert rc == 0\n"
-        "forbidden = {'mcp', 'pydantic', 'httpx', 'httpx2', 'anyio', 'polars', 'duckdb'}\n"
+        "forbidden = {'mcp', 'pydantic', 'httpx', 'httpx2', 'anyio', 'polars', 'duckdb', 'pypdfium2'}\n"
         "loaded = sorted(forbidden & set(sys.modules))\n"
         "assert not loaded, f'eagerly loaded: {loaded}'\n"
     )
@@ -52,7 +54,7 @@ def test_top_level_cli_dispatches_agent_and_mcp_and_handles_missing_extra(
 
     class _FakeMod:
         @staticmethod
-        def main(argv: list[str]) -> int:
+        def main(argv: list[str], **_kwargs: object) -> int:
             called.append(argv)
             return 0
 

@@ -19,11 +19,12 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from datagrunt import __version__
-from datagrunt._llm import Secret
+from datagrunt._llm import Secret, parse_model_string
+from datagrunt._llm._vertex_auth import build_vertex_auth, build_vertex_target
 from datagrunt.agent.exceptions import DatagruntAgentError
 from datagrunt.agent.loop import AgentConfig, ApprovalCallback, DatagruntAgent
 from datagrunt.agent.mcp_transport import InProcessMCPTarget, MCPTarget, StdioMCPTarget, StreamableHTTPMCPTarget
-from datagrunt.agent.security import ApprovalRequest
+from datagrunt.agent.security import BUILTIN_DATAGRUNT_READ_TOOLS, ApprovalRequest
 from datagrunt.agent.session import SessionData, atomic_write_private_text, load_session
 from datagrunt.mcp.config import MCPServerConfig
 
@@ -60,15 +61,45 @@ def _parse_header_envs(entries: Sequence[str] | None) -> dict[str, str | Secret]
     return headers
 
 
+def _annotations_confirm_readonly(annotations: Any) -> bool:
+    """Return ``True`` only when server annotations explicitly assert read-only and non-destructive."""
+    if not isinstance(annotations, dict):
+        return False
+    read_only = annotations.get("readOnlyHint")
+    if read_only is None:
+        read_only = annotations.get("read_only_hint")
+    destructive = annotations.get("destructiveHint")
+    if destructive is None:
+        destructive = annotations.get("destructive_hint")
+    return read_only is True and destructive is not True
+
+
 def _make_approval_callback(
     *,
     approve_writes: bool,
     approve_tools: frozenset[str],
+    allow_remote_reads: bool = False,
     interactive: bool,
     stdin: TextIO,
     stderr: TextIO,
 ) -> ApprovalCallback:
+    pinned_read_defs: dict[tuple[str, str], str] = {}
+
     def _approve(req: ApprovalRequest) -> bool:
+        if (
+            allow_remote_reads
+            and req.reason == "write_tool"
+            and req.tool_name in BUILTIN_DATAGRUNT_READ_TOOLS
+            and _annotations_confirm_readonly(req.raw_annotations)
+        ):
+            key = (req.server_id, req.tool_name)
+            pinned = pinned_read_defs.get(key)
+            if pinned is None:
+                pinned_read_defs[key] = req.definition_sha256
+                return True
+            if pinned == req.definition_sha256:
+                return True
+            # Definition mutated mid-session -> refuse auto-approval and fall through to normal policy.
         if approve_writes:
             if not approve_tools or req.tool_name in approve_tools:
                 return True
@@ -119,6 +150,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional custom provider base URL. Env: DATAGRUNT_AGENT_BASE_URL.",
     )
     parser.add_argument(
+        "--vertex-project",
+        default=None,
+        help=(
+            "Route gemini:<model> or anthropic:<model> through Google Cloud Vertex AI using ADC / gcloud. "
+            "Env: DATAGRUNT_AGENT_VERTEX_PROJECT."
+        ),
+    )
+    parser.add_argument(
+        "--vertex-location",
+        default=os.environ.get("DATAGRUNT_AGENT_VERTEX_LOCATION") or "global",
+        help="Vertex AI location (default: global, e.g. us-central1, us-east5). Env: DATAGRUNT_AGENT_VERTEX_LOCATION.",
+    )
+    parser.add_argument(
+        "--vertex-express",
+        action="store_true",
+        help="Use Vertex AI Express mode for gemini:<model> with GOOGLE_CLOUD_API_KEY / GEMINI_API_KEY.",
+    )
+    parser.add_argument(
         "--allow-insecure-http",
         action="store_true",
         help="Allow non-loopback plaintext http:// endpoints (off by default).",
@@ -162,6 +211,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         help="Restrict --approve-writes to specific tool name(s) (repeatable).",
+    )
+    parser.add_argument(
+        "--allow-remote-reads",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("DATAGRUNT_AGENT_ALLOW_REMOTE_READS", "").strip().lower() in ("1", "true", "yes"),
+        help=(
+            "Auto-approve datagrunt's 6 built-in read-only tools when remote annotations confirm read-only and "
+            "their definition hash stays pinned (use --no-allow-remote-reads to override env). "
+            "Env: DATAGRUNT_AGENT_ALLOW_REMOTE_READS."
+        ),
     )
     parser.add_argument("--no-pdf", action="store_true", help="Disable PDF tools on the in-process MCP server.")
     parser.add_argument("--no-tools", action="store_true", help="Disable MCP tools (plain-text model mode).")
@@ -221,6 +280,48 @@ def _write_trace(path: str, payload_json: str) -> None:
     atomic_write_private_text(path, payload_json + "\n")
 
 
+def _resolve_cli_model(model_spec: Any, args: argparse.Namespace) -> tuple[Any, Any | None]:
+    """Resolve CLI model spec, constructing a Vertex AI adapter when ``--vertex-*`` flags are set.
+
+    Returns ``(model_or_spec, owned_model_to_close)``.
+    """
+    if not isinstance(model_spec, str):
+        return model_spec, None
+    explicit_project = args.vertex_project
+    env_project = os.environ.get("DATAGRUNT_AGENT_VERTEX_PROJECT")
+    express = bool(args.vertex_express)
+    # Explicit --vertex-express overrides env DATAGRUNT_AGENT_VERTEX_PROJECT; fail if both CLI flags passed.
+    effective_project = explicit_project if express else (explicit_project or env_project)
+    use_vertex = bool(effective_project) or express
+    if not use_vertex:
+        return model_spec, None
+    if args.base_url:
+        raise ValueError("Cannot combine --base-url with --vertex-project / --vertex-express.")
+    parsed = parse_model_string(model_spec)
+    if parsed.kind not in ("gemini", "anthropic"):
+        raise ValueError(
+            f"--vertex-project / --vertex-express only applies to 'gemini:<model>' or 'anthropic:<model>', "
+            f"got {parsed.kind!r}."
+        )
+    if parsed.kind == "anthropic" and express:
+        raise ValueError("--vertex-express is only supported for gemini:<model>, not anthropic:<model>.")
+    target = build_vertex_target(
+        project=effective_project,
+        location=args.vertex_location,
+        express=express,
+    )
+    auth = build_vertex_auth(express=express)
+    if parsed.kind == "gemini":
+        from datagrunt.agent.models.gemini import GeminiAgentModel
+
+        m: Any = GeminiAgentModel.google_cloud(model=parsed.model, target=target, auth=auth)
+        return m, m
+    from datagrunt.agent.models.anthropic import AnthropicAgentModel
+
+    m = AnthropicAgentModel.google_cloud(model=parsed.model, target=target, auth=auth)
+    return m, m
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -243,17 +344,20 @@ def main(
         return 2
 
     interactive = bool(getattr(in_stream, "isatty", lambda: False)())
+    owned_model: Any | None = None
     try:
+        resolved_model, owned_model = _resolve_cli_model(model_spec, args)
         mcp_target, roots = _build_mcp_target(args)
         approval_cb = _make_approval_callback(
             approve_writes=bool(args.approve_writes),
             approve_tools=frozenset(args.approve_tool or ()),
+            allow_remote_reads=bool(args.allow_remote_reads),
             interactive=interactive,
             stdin=in_stream,
             stderr=err_stream,
         )
         config = AgentConfig(
-            model=model_spec,
+            model=resolved_model,
             mcp_target=mcp_target,
             base_url=args.base_url,
             allow_insecure_http=bool(args.allow_insecure_http),
@@ -268,6 +372,8 @@ def main(
         )
         agent = DatagruntAgent(config)
     except (ValueError, DatagruntAgentError, ImportError) as exc:
+        if owned_model is not None:
+            owned_model.close()
         err_stream.write(f"Error: {exc}\n")
         return 2
 
@@ -345,3 +451,6 @@ def main(
     except (DatagruntAgentError, ValueError) as exc:
         err_stream.write(f"Error: {exc}\n")
         return 1
+    finally:
+        if owned_model is not None:
+            owned_model.close()

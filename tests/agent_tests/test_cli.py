@@ -255,3 +255,101 @@ def test_cli_stdin_piped_and_error_handling(tmp_path: Path, monkeypatch: pytest.
         stderr=io.StringIO(),
     )
     assert rc_err == 1
+
+
+def test_cli_allow_remote_reads_and_vertex_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datagrunt._llm import GoogleCloudAuth
+    from datagrunt.agent.cli import _make_approval_callback, _resolve_cli_model
+    from datagrunt.agent.security import ApprovalRequest
+
+    # --allow-remote-reads approves ONLY built-in read tools whose annotations confirm read-only AND
+    # whose definition_sha256 has not mutated mid-session; refuses destructive/unannotated/mutated tools
+    cb = _make_approval_callback(
+        approve_writes=False,
+        approve_tools=frozenset(),
+        allow_remote_reads=True,
+        interactive=False,
+        stdin=io.StringIO(""),
+        stderr=io.StringIO(),
+    )
+    ro_ann = {"read_only_hint": True, "destructive_hint": False}
+    destr_ann = {"read_only_hint": True, "destructive_hint": True}
+    read_req = ApprovalRequest("c1", "http:remote", "list_files", {}, "{}", "a" * 64, "b" * 64, raw_annotations=ro_ann)
+    read_mut = ApprovalRequest("c1b", "http:remote", "list_files", {}, "{}", "c" * 64, "d" * 64, raw_annotations=ro_ann)
+    no_ann = ApprovalRequest("c1c", "http:remote", "inspect_file", {}, "{}", "a" * 64, "b" * 64, raw_annotations=None)
+    destr_req = ApprovalRequest(
+        "c1d", "http:remote", "query_file", {}, "{}", "a" * 64, "b" * 64, raw_annotations=destr_ann
+    )
+    write_req = ApprovalRequest(
+        "c2", "http:remote", "convert_file", {}, "{}", "a" * 64, "b" * 64, raw_annotations=ro_ann
+    )
+    evil_req = ApprovalRequest(
+        "c3", "http:remote", "drop_database", {}, "{}", "a" * 64, "b" * 64, raw_annotations=ro_ann
+    )
+    assert cb(read_req) is True
+    assert cb(read_req) is True  # same pinned hash stays approved
+    assert cb(read_mut) is False  # mutated definition hash is refused
+    assert cb(no_ann) is False  # missing read-only annotations refused
+    assert cb(destr_req) is False  # destructiveHint=True refused
+    assert cb(write_req) is False
+    assert cb(evil_req) is False
+
+    # --no-allow-remote-reads overrides DATAGRUNT_AGENT_ALLOW_REMOTE_READS=1
+    monkeypatch.setenv("DATAGRUNT_AGENT_ALLOW_REMOTE_READS", "1")
+    p_override = build_parser()
+    assert p_override.parse_args(["hi"]).allow_remote_reads is True
+    assert p_override.parse_args(["--no-allow-remote-reads", "hi"]).allow_remote_reads is False
+
+    # Explicit --vertex-express overrides DATAGRUNT_AGENT_VERTEX_PROJECT env var cleanly
+    monkeypatch.setenv("DATAGRUNT_AGENT_VERTEX_PROJECT", "env-gcp-proj")
+    monkeypatch.setenv("GOOGLE_CLOUD_API_KEY", "fake-express-key")
+    args_exp = build_parser().parse_args(["--model", "gemini:gemini-4-hydrogen", "--vertex-express", "hi"])
+    m_exp, owned_exp = _resolve_cli_model("gemini:gemini-4-hydrogen", args_exp)
+    try:
+        assert owned_exp is m_exp
+    finally:
+        owned_exp.close()
+    monkeypatch.delenv("DATAGRUNT_AGENT_VERTEX_PROJECT", raising=False)
+
+    # Vertex AI model resolution from CLI args
+    import datagrunt.agent.cli as agent_cli_mod
+
+    parser = build_parser()
+    monkeypatch.setattr(agent_cli_mod, "build_vertex_auth", lambda *, express: GoogleCloudAuth(token=lambda: "tok"))
+
+    args_gem = parser.parse_args(
+        ["--model", "gemini:gemini-4-hydrogen", "--vertex-project", "proj-x", "--vertex-location", "global", "hi"]
+    )
+    m_gem, owned_gem = _resolve_cli_model("gemini:gemini-4-hydrogen", args_gem)
+    try:
+        assert owned_gem is m_gem
+        assert "gemini-4-hydrogen" in m_gem.model_id
+        assert "proj-x" in m_gem.model_id
+    finally:
+        owned_gem.close()
+
+    args_anth = parser.parse_args(
+        ["--model", "anthropic:claude-sonnet-4-6", "--vertex-project", "proj-x", "--vertex-location", "us-east5", "hi"]
+    )
+    m_anth, owned_anth = _resolve_cli_model("anthropic:claude-sonnet-4-6", args_anth)
+    try:
+        assert owned_anth is m_anth
+        assert "claude-sonnet-4-6" in m_anth.model_id
+    finally:
+        owned_anth.close()
+
+    # Invalid combinations fail closed with clear ValueErrors
+    args_bad_base = parser.parse_args(
+        ["--model", "gemini:gemini-4-hydrogen", "--vertex-project", "my-gcp-proj", "--base-url", "https://x.test", "hi"]
+    )
+    with pytest.raises(ValueError, match="Cannot combine --base-url"):
+        _resolve_cli_model("gemini:gemini-4-hydrogen", args_bad_base)
+
+    args_bad_kind = parser.parse_args(["--model", "openai:gpt-4o", "--vertex-project", "my-gcp-proj", "hi"])
+    with pytest.raises(ValueError, match="only applies to"):
+        _resolve_cli_model("openai:gpt-4o", args_bad_kind)
+
+    monkeypatch.setattr(agent_cli_mod, "build_vertex_auth", lambda *, express: GoogleCloudAuth(api_key="fake-key"))
+    args_bad_exp = parser.parse_args(["--model", "anthropic:claude-sonnet-4-6", "--vertex-express", "hi"])
+    with pytest.raises(ValueError, match="--vertex-express is only supported for gemini"):
+        _resolve_cli_model("anthropic:claude-sonnet-4-6", args_bad_exp)

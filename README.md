@@ -629,6 +629,40 @@ results["parts"].to_jsonl("out/parts.jsonl")
 - **3-witness quote, key, and `image_only` scan grounding:** supporting models must cite non-header elements (`source_element_ids`) and provide `grounding_quotes` verified against cited elements (exact substring on digital elements; token containment ≥ 0.85 on vision/OCR elements, out-of-prompt OCR witnesses on multimodal scans, and cross-family peer-quote or substantive structured field agreement across ≥ `min_families` known model families on pure `image_only` textless scans) containing all root and child `Key` values.
 - **High-concurrency providers, live telemetry & offline cloud batches:** `max_concurrency` and `max_concurrency_per_provider` scale up to `CONCURRENCY_LIMIT = 256` over pooled 64-connection, 60-second TLS keep-alive transports with per-publisher/model Vertex AI rate-limit isolation and `event_delivery="ordered" | "live"` streaming hooks. Model strings require an explicit prefix (`openai:`, `anthropic:`, `gemini:`, `ollama:`, or `openai-compatible:<model>@<url>`), or pass `GeminiProvider`, `AnthropicProvider` (`schema_mode="native" | "prompt" | "prompt_fallback"`), or `OpenAICompatibleProvider` (with `GoogleCloudAuth` for Vertex AI). For asynchronous cloud batch APIs, build uncached requests with `plan = prepare_batch(...)`, export via `plan.to_vertex_jsonl(...)` / `plan.to_anthropic_jsonl(...)`, and assemble the full `RationalizedResult` with `ingest_batch(plan, responses)`.
 
+## Unified CLI (`datagrunt`)
+
+Run any Datagrunt capability from one unified CLI with lazy subcommand loading (`datagrunt --help` imports zero optional extras):
+
+```bash
+# Inspect CSV/TSV (delimiter, comments, schema), Excel (sheets), Parquet, or PDF metadata
+datagrunt inspect sales.csv
+datagrunt inspect workbook.xlsx --sheet 1 --json
+
+# Preview bounded tabular rows (table, json, jsonl, csv)
+datagrunt sample sales.csv -n 10 --normalize-columns --format table
+
+# Run read-only DuckDB SQL over any CSV, Excel, Parquet, or PDF file (table alias: data)
+datagrunt query sales.csv "SELECT region, SUM(amount) AS total FROM data GROUP BY 1" --format json
+
+# Convert CSV, TSV, Excel, or Parquet files to CSV, Excel, JSON, JSONL, or Parquet
+datagrunt convert sales.csv out.parquet --normalize-columns
+datagrunt convert workbook.xlsx sheets.csv --all-sheets
+
+# PDF extraction, Markdown rendering, bundles, and corpora (requires [pdf])
+datagrunt pdf markdown report.pdf -o report.md
+datagrunt pdf elements report.pdf --kind table --format jsonl
+datagrunt pdf export report.pdf ./report_bundle --format bundle
+datagrunt pdf corpus ./pdfs -o ./corpus --render-pages vision_only
+
+# Schema-driven PDF rationalization (requires [pdf,rationalize])
+datagrunt rationalize ./corpus --schema schemas.py:PartMention --prompt "Extract BOM parts" \
+  --model gemini:gemini-4-hydrogen --vertex-project my-gcp-proj --vertex-location global -o parts.jsonl
+
+# Self-hosted MCP server & standalone agent (also aliased as datagrunt-mcp / datagrunt-agent)
+datagrunt mcp --root /data
+datagrunt agent --model gemini:gemini-4-hydrogen --vertex-project my-gcp-proj --root /data "Summarize sales.csv"
+```
+
 ## MCP Server (Self-Hostable Agent Tools)
 
 Datagrunt ships an optional, self-hostable [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`datagrunt mcp`, also aliased as `datagrunt-mcp`) that exposes deterministic CSV, Excel, Parquet, and PDF tools for AI agents.
@@ -707,11 +741,14 @@ Run one-shot headless tasks (ideal for containers, batch jobs, and CI) or start 
 export OPENAI_API_KEY="..."
 datagrunt agent --model openai:gpt-4o --root /data "Summarize total sales by region in sales.csv"
 
-# Connect to a self-hosted remote Streamable HTTP MCP server (auth token via env var)
+# Connect to a self-hosted remote Streamable HTTP MCP server (auth token via env var; opt-in remote reads)
 export DATAGRUNT_AGENT_MODEL="anthropic:claude-sonnet-4-5"
 export DATAGRUNT_AGENT_MCP_URL="https://mcp.example.com/mcp"
 export MCP_AUTH_HEADER="Bearer $DATAGRUNT_MCP_AUTH_TOKEN"
-datagrunt agent --mcp-header-env "Authorization=MCP_AUTH_HEADER" --json --trace-out trace.json "Inspect Q4 files"
+datagrunt agent --mcp-header-env "Authorization=MCP_AUTH_HEADER" --allow-remote-reads --json --trace-out trace.json "Inspect Q4 files"
+
+# Route Gemini or Claude through Google Cloud Vertex AI directly from the CLI (uses ADC / gcloud)
+datagrunt agent --model gemini:gemini-4-hydrogen --vertex-project my-gcp-proj --vertex-location global --root ./data "Summarize sales.csv"
 
 # Connect over stdio or run fully local with Ollama (tool-calling models)
 datagrunt agent --model ollama:qwen2.5:7b --root ./data --session session.json
