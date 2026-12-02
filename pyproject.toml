@@ -51,6 +51,15 @@ rationalize = [
 mcp = [
     "mcp>=2.0.0",
 ]
+# Dedicated standalone datagrunt agent (#528): pure-Python tool-calling runtime
+# over datagrunt[mcp] and datagrunt._llm with zero vendor SDKs.
+agent = [
+    "mcp>=2.0.0",
+    "pydantic>=2.14.2",
+    "httpx>=0.28.1",
+    "httpx2>=2.10.0",
+    "anyio>=4.0.0",
+]
 dev = [
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
@@ -97,7 +106,9 @@ dev = [
 ]
 
 [project.scripts]
+datagrunt = "datagrunt.cli:main"
 datagrunt-mcp = "datagrunt.mcp.cli:main"
+datagrunt-agent = "datagrunt.agent.cli:main"
 
 [project.urls]
 Homepage = "https://www.datagrunt.io/"

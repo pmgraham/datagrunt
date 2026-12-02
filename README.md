@@ -51,7 +51,7 @@ uv pip install datagrunt
 
 Datagrunt 5.x supports Python 3.11–3.15 (requires Python 3.11 or newer).
 
-> **PDF parsing** is an optional extra — install it with `uv pip install "datagrunt[pdf]"`. For **schema-driven PDF extraction** (`rationalize`), install `uv pip install "datagrunt[pdf,rationalize]"`. For the **self-hostable MCP server**, install `uv pip install "datagrunt[mcp]"` (or `uv pip install "datagrunt[mcp,pdf]"` to include PDF tools). See [PDF parsing](#pdf-parsing), [Schema-driven extraction (`rationalize`)](#schema-driven-extraction-rationalize), and [MCP Server (Self-Hostable Agent Tools)](#mcp-server-self-hostable-agent-tools) below.
+> **PDF parsing** is an optional extra — install it with `uv pip install "datagrunt[pdf]"`. For **schema-driven PDF extraction** (`rationalize`), install `uv pip install "datagrunt[pdf,rationalize]"`. For the **self-hostable MCP server**, install `uv pip install "datagrunt[mcp]"` (or `uv pip install "datagrunt[mcp,pdf]"` to include PDF tools). For the **standalone Datagrunt agent**, install `uv pip install "datagrunt[agent]"` (or `"datagrunt[agent,pdf]"`). See [PDF parsing](#pdf-parsing), [Schema-driven extraction (`rationalize`)](#schema-driven-extraction-rationalize), [MCP Server (Self-Hostable Agent Tools)](#mcp-server-self-hostable-agent-tools), and [Standalone Datagrunt Agent (`datagrunt[agent]`)](#standalone-datagrunt-agent-datagruntagent) below.
 
 ## Quick Start
 
@@ -631,7 +631,7 @@ results["parts"].to_jsonl("out/parts.jsonl")
 
 ## MCP Server (Self-Hostable Agent Tools)
 
-Datagrunt ships an optional, self-hostable [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`datagrunt-mcp`) that exposes deterministic CSV, Excel, Parquet, and PDF tools for AI agents.
+Datagrunt ships an optional, self-hostable [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server (`datagrunt mcp`, also aliased as `datagrunt-mcp`) that exposes deterministic CSV, Excel, Parquet, and PDF tools for AI agents.
 
 ```bash
 # Install with MCP support (add pdf to enable deterministic PDF tools as well)
@@ -641,7 +641,7 @@ uv pip install "datagrunt[mcp,pdf]"
 ### Local `stdio` Transport (Claude Desktop, Cursor, local agents)
 
 ```bash
-datagrunt-mcp --root /path/to/data
+datagrunt mcp --root /path/to/data
 ```
 
 ### Self-Hosted Streamable HTTP Transport
@@ -649,14 +649,14 @@ datagrunt-mcp --root /path/to/data
 Bind locally (defaults to `127.0.0.1:8000` at `/mcp`, with `GET /healthz`):
 
 ```bash
-datagrunt-mcp --transport streamable-http --root /path/to/data
+datagrunt mcp --transport streamable-http --root /path/to/data
 ```
 
 For remote or containerized hosting, provide a Bearer token via an environment variable (never on the command line) and optionally enable `--stateless-http`:
 
 ```bash
 export DATAGRUNT_MCP_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-datagrunt-mcp \
+datagrunt mcp \
   --transport streamable-http \
   --host 0.0.0.0 \
   --port 8000 \
@@ -687,6 +687,93 @@ app = create_streamable_http_app(config)
 - **Symlink-safe root sandboxing:** Every read and write path is canonicalized and strictly confined to configured roots; symlink escapes and traversal are rejected.
 - **Hardened DuckDB SQL:** `query_file` registers the file as `data` (and its `db_table`) inside a fresh in-memory DuckDB session with single-statement read-only SQL validation, `enable_external_access=false`, `temp_directory=''`, `autoinstall_known_extensions=false`, and `lock_configuration=true`.
 - **Fail-closed HTTP hosting:** Binding Streamable HTTP to a non-loopback address without `DATAGRUNT_MCP_AUTH_TOKEN` is refused unless `--allow-insecure-no-auth` is explicitly passed. Per-client rate limiting and hardened HTTP security headers are enabled by default.
+
+## Standalone Datagrunt Agent (`datagrunt[agent]`)
+
+Datagrunt ships a dedicated, zero-vendor-SDK, pure-Python agent deployable standalone in any supported environment (local workstations, Docker, Cloud Run, Kubernetes, CI pipelines, or air-gapped Ollama hosts) on top of `datagrunt[mcp]`:
+
+```bash
+uv pip install "datagrunt[agent]"
+# Add [pdf] as well if the agent should inspect/query PDF files:
+uv pip install "datagrunt[agent,pdf]"
+```
+
+### Unified CLI (`datagrunt agent`, aliased as `datagrunt-agent`)
+
+Run one-shot headless tasks (ideal for containers, batch jobs, and CI) or start an interactive multi-turn REPL on a TTY:
+
+```bash
+# One-shot with in-process deterministic MCP server (default, zero sidecar required)
+export OPENAI_API_KEY="..."
+datagrunt agent --model openai:gpt-4o --root /data "Summarize total sales by region in sales.csv"
+
+# Connect to a self-hosted remote Streamable HTTP MCP server (auth token via env var)
+export DATAGRUNT_AGENT_MODEL="anthropic:claude-sonnet-4-5"
+export DATAGRUNT_AGENT_MCP_URL="https://mcp.example.com/mcp"
+export MCP_AUTH_HEADER="Bearer $DATAGRUNT_MCP_AUTH_TOKEN"
+datagrunt agent --mcp-header-env "Authorization=MCP_AUTH_HEADER" --json --trace-out trace.json "Inspect Q4 files"
+
+# Connect over stdio or run fully local with Ollama (tool-calling models)
+datagrunt agent --model ollama:qwen2.5:7b --root ./data --session session.json
+
+# Interactive REPL with explicit TTY write approval (non-interactive stdin defaults to deny)
+datagrunt agent --model gemini:gemini-2.5-pro --root ./data --allow-writes
+```
+
+### Python API (`DatagruntAgent`)
+
+```python
+from pathlib import Path
+from pydantic import BaseModel
+from datagrunt.agent import AgentConfig, DatagruntAgent, InProcessMCPTarget
+from datagrunt.mcp import MCPServerConfig
+
+class SalesSummary(BaseModel):
+    total_amount: float
+    top_region: str
+
+config = AgentConfig(
+    model="openai:gpt-4o",  # or anthropic:claude-sonnet-4-5, gemini:gemini-2.5-pro, ollama:qwen2.5:7b
+    mcp_target=InProcessMCPTarget(MCPServerConfig(roots=(Path("./data"),))),
+    max_steps=15,
+    timeout_s=120.0,
+)
+agent = DatagruntAgent(config, output_schema=SalesSummary)
+result = agent.run("Compute total sales and top region from sales.csv", session_path="session.json")
+print(result.output)       # Validated SalesSummary instance
+print(result.sql_queries)  # Provenance trace of every SQL query executed
+```
+
+### Vertex AI Authentication
+
+`datagrunt[agent]` ships zero cloud SDKs. For Vertex AI (Gemini or Claude via `GoogleCloudTarget` / `GoogleCloudAuth`), pass either a Vertex Express API key or a short `token_source` callable (for example using `google-auth` ADC):
+
+```python
+import google.auth
+import google.auth.transport.requests
+from datagrunt._llm import GoogleCloudAuth, GoogleCloudTarget
+from datagrunt.agent.models.anthropic import AnthropicAgentModel
+
+creds, project = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+def _token() -> str:
+    if not creds.valid:
+        creds.refresh(google.auth.transport.requests.Request())
+    return str(creds.token)
+
+model = AnthropicAgentModel.google_cloud(
+    model="claude-sonnet-4-5@20250929",
+    target=GoogleCloudTarget(project=project, location="us-east5"),
+    auth=GoogleCloudAuth(token=_token),
+)
+```
+
+### Agent Security & Architecture Guarantees
+
+- **Default-deny barrier-ordered write approval:** Only datagrunt-allowlisted read tools (matched by server identity, tool name, and canonical definition SHA-256) run without approval; server annotations can only downgrade to `write`. In mixed turns, every write is a full barrier serialized one-by-one with approval bound to `SHA-256(def_hash || tool_name || canonical_args)`.
+- **Untrusted tool-result envelopes:** All MCP outputs are wrapped inside `<datagrunt_tool_result ...>` data-only delimiters with per-result and cumulative byte caps and provenance metadata.
+- **Hardened MCP transports:** Remote Streamable HTTP enforces `check_endpoint`, loopback `trust_env=False`, `max_redirects=0`, `_Secret` auth headers, and response byte caps; `stdio` strips provider API keys from subprocess environments.
+- **Atomic `0600` sessions & provenance:** Multi-turn sessions persist atomically with strict secret-excluding Pydantic schemas and fail closed on unknown future versions.
+- **Provisional adapter seam:** `DatagruntAgent`, `AgentResult`, `AgentStep`, and the v1 JSON session schema are stable public APIs; the `AgentModel` and `AgentEventSink` protocols are provisional in v1 minor releases.
 
 ## Engine Comparison
 
