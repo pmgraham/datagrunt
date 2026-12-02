@@ -549,12 +549,63 @@ def _vocabulary(error: BaseException) -> _Failure:
     return _Failure(False, None, "the HTTP client failed")
 
 
+class CancelSignal:
+    """Thread-safe one-shot cancellation signal with instant callback notification.
+
+    Calling :meth:`cancel` triggers any registered socket cutters immediately
+    without spawning an extra watcher thread or polling.
+    """
+
+    __slots__ = ("_callbacks", "_cancelled", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_set(self) -> bool:
+        """Return ``True`` once :meth:`cancel` has been called."""
+        return self._cancelled
+
+    def cancel(self) -> None:
+        """Mark the signal cancelled and invoke every registered callback once."""
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
+            callback()
+
+    def register(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register ``callback`` to fire on cancel; return an idempotent unregister callable."""
+        with self._lock:
+            if self._cancelled:
+                fire_now = True
+            else:
+                self._callbacks.append(callback)
+                fire_now = False
+        if fire_now:
+            callback()
+            return lambda: None
+
+        def unregister() -> None:
+            with self._lock:
+                try:
+                    self._callbacks.remove(callback)
+                except ValueError:
+                    pass
+
+        return unregister
+
+
 class _CutUnavailable(Exception):
     """The request's socket could not be duplicated, so the deadline could not be enforced: the request stops."""
 
 
 class _Cutter:
-    """Shuts the request's socket down at the deadline (rule 4), from a timer thread.
+    """Shuts the request's socket down at the deadline (rule 4) or on cancel, from a timer or cancel signal.
 
     The socket is captured from httpcore's ``connection.connect_tcp.complete`` trace event (the proxy's socket
     behind a proxy) and duplicated, so a later TLS wrap, which detaches the original object, does not lose it;
@@ -564,6 +615,7 @@ class _Cutter:
     def __init__(self, budget: float) -> None:
         self.budget = budget
         self.fired = False
+        self.cancelled = False
         self.captured = False
         self.require_socket = False
         self._lock = threading.Lock()
@@ -607,6 +659,14 @@ class _Cutter:
             if self._socket is not None:
                 _shut(self._socket)
 
+    def cancel(self) -> None:
+        """Abort the in-flight request immediately by shutting down its duplicated socket."""
+        with self._lock:
+            self.cancelled = True
+            self.fired = True
+            if self._socket is not None:
+                _shut(self._socket)
+
     def close(self) -> None:
         self._timer.cancel()
         with self._lock:
@@ -626,9 +686,14 @@ def _deadline_failure(budget: float) -> _Failure:
     return _Failure(True, None, f"the request did not finish within {budget:.3g} s", network=True)
 
 
+def _cancelled_failure(*, network: bool = True) -> _Failure:
+    return _Failure(True, None, "the request was cancelled", network=network)
+
+
 def _network_failure(error: BaseException, cutter: _Cutter, *, past_deadline: bool) -> _Failure:
-    """The failure to report: the deadline when it has passed (a phase timeout cut to the time left ends there too,
-    and may beat the timer), else the error's name from the vocabulary."""
+    """The failure to report: cancellation or deadline when fired, else the error's name from the vocabulary."""
+    if cutter.cancelled:
+        return _cancelled_failure()
     if cutter.fired or past_deadline:
         return _deadline_failure(cutter.budget)
     if isinstance(error, _CutUnavailable):
@@ -682,6 +747,8 @@ def _read_reply(
         return _Exchange(status, headers, b"", body)
     try:
         for chunk in reply.iter_raw():
+            if cutter.cancelled:
+                return _cancelled_failure()
             problem = body.feed(chunk)
             if problem is not None:
                 return _Exchange(status, headers, b"", problem)
@@ -706,6 +773,8 @@ def _send(
     except (*_CLIENT_ERRORS, _CutUnavailable) as error:
         return _network_failure(error, cutter, past_deadline=monotonic() >= deadline)
     try:
+        if cutter.cancelled:
+            return _cancelled_failure()
         if cutter.require_socket and not cutter.captured:
             return _Failure(True, None, _UNCAPTURED, network=True)
         return _read_reply(reply, cutter, deadline, monotonic)
@@ -723,11 +792,14 @@ def _exchange(
     monotonic: Callable[[], float],
     *,
     require_socket: bool,
+    cancel_signal: CancelSignal | None = None,
 ) -> _Exchange | _Failure:
     """One request under the deadline (rule 4): every phase timeout cut to the time left, the socket cut at the end.
 
     ``require_socket``: the client goes over the network (no injected transport), so its socket must be captured.
     """
+    if cancel_signal is not None and cancel_signal.is_set:
+        return _cancelled_failure(network=False)
     budget = deadline - monotonic()
     if budget <= 0:
         return _Failure(True, None, "the deadline passed before the request was sent")
@@ -741,12 +813,17 @@ def _exchange(
     cutter.require_socket = require_socket
     if not cutter.arm():
         return _Failure(True, None, _UNTIMED)
+    unregister = cancel_signal.register(cutter.cancel) if cancel_signal is not None else None
     try:
+        if cutter.cancelled:
+            return _cancelled_failure(network=False)
         request = _build_request(client, target, headers, content, timeout, cutter)
         if isinstance(request, _Failure):
             return request
         return _send(client, request, cutter, deadline, monotonic)
     finally:
+        if unregister is not None:
+            unregister()
         cutter.close()
 
 
@@ -1142,15 +1219,18 @@ class HttpClient:
         body: Mapping[str, Any],
         timeout_s: float,
         deadline: float,
+        cancel_signal: CancelSignal | None = None,
     ) -> HttpReply:
         """POST ``body`` as JSON to ``url`` within ``timeout_s`` and absolute ``deadline`` (module notes, 1-8).
 
         Raises:
-            TransientProviderError: On a retryable status, timeout, transport failure, or deadline cut.
+            TransientProviderError: On a retryable status, timeout, transport failure, deadline cut, or cancel.
             PermanentProviderError: On a refused URL/environment, non-retryable status, redirect, or >8 MiB body.
             TypeError: If an argument has the wrong type, or a key header is a plain ``str``.
             ValueError: If ``timeout_s`` or ``deadline`` is out of range, ``body`` is not JSON, or a header repeats.
         """
+        if cancel_signal is not None and not isinstance(cancel_signal, CancelSignal):
+            raise TypeError(f"cancel_signal must be a CancelSignal or None, got {type(cancel_signal).__name__}")
         target, loopback = self._checked_target(url)
         seconds = _check_timeout(timeout_s)
         finish = _check_deadline(deadline, self._monotonic())
@@ -1170,6 +1250,7 @@ class HttpClient:
                 finish,
                 self._monotonic,
                 require_socket=self._transport is None,
+                cancel_signal=cancel_signal,
             )
         finally:
             self._release(slot, retire=isinstance(outcome, _Failure) and outcome.network)

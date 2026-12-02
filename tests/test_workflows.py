@@ -1030,7 +1030,7 @@ def test_ci_pip_audit_covers_pdf_and_rationalize_extras() -> None:
     audit_steps = [s for s in steps if s.get("name") == "pip-audit"]
     assert len(audit_steps) == 1
     cmd = str(audit_steps[0].get("run", ""))
-    assert '-e ".[pdf,rationalize,mcp]"' in cmd
+    assert '-e ".[pdf,rationalize,mcp,agent]"' in cmd
 
 
 def test_bump_version_and_build_workflows_pin_release_tools_and_avoid_inline_expr() -> None:
