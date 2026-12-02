@@ -6,6 +6,7 @@ import json
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -181,18 +182,24 @@ def test_multi_provider_tool_call_structured_output_and_continuity(tmp_path: Pat
         asst_blocks = body2["messages"][1]["content"]
         assert any(b.get("type") == "thinking" and b.get("signature") == "sig-anth-1" for b in asst_blocks)
     elif provider == "anthropic_vertex":
-        assert "aiplatform.googleapis.com" in url1 and ":rawPredict" in url1
+        parsed_url = urlsplit(url1)
+        assert parsed_url.scheme == "https"
+        assert parsed_url.hostname == "us-east5-aiplatform.googleapis.com"
+        assert parsed_url.path.endswith(":rawPredict")
         assert headers1["authorization"] == "Bearer fake-gcp-oauth-token"
         assert body1["anthropic_version"] == ANTHROPIC_VERSION
         assert "model" not in body1
     elif provider == "gemini":
         assert headers1["x-goog-api-key"] == "fake-gemini-key"
-        assert ":generateContent" in url1
+        assert urlsplit(url1).path.endswith(":generateContent")
         # Thought signature echoed back on turn 2
         model_parts = body2["contents"][1]["parts"]
         assert any(p.get("thoughtSignature") == "sig-gem-1" for p in model_parts)
     elif provider == "gemini_vertex":
-        assert "aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent" in url1
+        parsed_url = urlsplit(url1)
+        assert parsed_url.scheme == "https"
+        assert parsed_url.hostname == "aiplatform.googleapis.com"
+        assert parsed_url.path == "/v1/publishers/google/models/gemini-2.5-pro:generateContent"
         assert headers1["x-goog-api-key"] == "fake-express-key"
 
 

@@ -508,7 +508,14 @@ class DatagruntAgent:
             canon_args = canonical_json(tc.arguments)
             ah = approval_hash(spec.definition_sha256, tc.name, tc.arguments)
             req = ApprovalRequest(
-                tc.call_id, st.server_id, tc.name, dict(tc.arguments), canon_args, spec.definition_sha256, ah
+                tc.call_id,
+                st.server_id,
+                tc.name,
+                dict(tc.arguments),
+                canon_args,
+                spec.definition_sha256,
+                ah,
+                raw_annotations=spec.raw_annotations,
             )
             approved = await _invoke_approval(self._config.approval_callback, req)
             self._sink.on_approval({"call_id": tc.call_id, "tool": tc.name, "approval_hash": ah, "approved": approved})

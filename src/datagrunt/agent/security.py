@@ -100,6 +100,7 @@ class ApprovalRequest:
     definition_sha256: str
     approval_hash: str
     reason: str = "write_tool"
+    raw_annotations: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
