@@ -59,7 +59,8 @@ _SERVER_INSTRUCTIONS = (
     "Use list_files to discover files, inspect_file to examine schema/dialect/structure, "
     "read_sample to preview tabular rows, query_file to run read-only DuckDB SQL against "
     "table 'data' (or the file's db_table), and pdf_to_markdown / pdf_extract_elements "
-    "for structured PDF reading."
+    "for structured PDF reading. CSV columns are loaded as VARCHAR in DuckDB (preserve, not transform); "
+    "use TRY_CAST(...) for numeric or date SQL on CSV files."
 )
 
 
@@ -200,7 +201,8 @@ def create_server(config: MCPServerConfig | None = None) -> MCPServer:
         description=(
             "Run a read-only DuckDB SQL query against a CSV, TSV, Excel, Parquet, or PDF file "
             "(PDFs expose their structured element frame). Query table 'data' or the file's db_table. "
-            "External file/network access and mutating SQL are blocked."
+            "CSV columns are loaded as VARCHAR to preserve raw values; wrap them in TRY_CAST(...) "
+            "for numeric or date SQL. External file/network access and mutating SQL are blocked."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )

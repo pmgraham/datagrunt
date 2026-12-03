@@ -122,14 +122,17 @@ class TestFipsAndBidiSourceHygiene:
     """DG-06: Non-security SHA-1 passes usedforsecurity=False and source has no literal bidi controls."""
 
     def test_databases_sha1_sets_usedforsecurity_false_and_preserves_table_name(self, tmp_path: Path) -> None:
-        src_path = ROOT / "src" / "datagrunt" / "core" / "databases" / "databases.py"
-        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        checked_paths = (
+            ROOT / "src" / "datagrunt" / "core" / "file_io" / "fileproperties.py",
+            ROOT / "src" / "datagrunt" / "core" / "databases" / "databases.py",
+        )
         sha1_calls = [
             node
-            for node in ast.walk(tree)
+            for src_path in checked_paths
+            for node in ast.walk(ast.parse(src_path.read_text(encoding="utf-8")))
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sha1"
         ]
-        assert sha1_calls, "Expected at least one hashlib.sha1 call in databases.py"
+        assert sha1_calls, "Expected at least one hashlib.sha1 call for database table naming"
         for call in sha1_calls:
             kw = {k.arg: k.value for k in call.keywords}
             assert "usedforsecurity" in kw

@@ -55,6 +55,7 @@ from datagrunt.agent.security import (
     AllowlistEntry,
     ApprovalRequest,
     ToolClassification,
+    annotations_confirm_readonly,
     approval_hash,
     canonical_json,
     classify_tool,
@@ -66,12 +67,14 @@ from datagrunt.agent.security import (
 )
 from datagrunt.agent.session import SessionData, load_session, save_session
 from datagrunt.agent.types import (
+    THINKING_LEVELS,
     AgentMessage,
     AgentResult,
     AgentStep,
     ModelRequest,
     ModelTurn,
     RunStatus,
+    ThinkingLevel,
     ToolCall,
     ToolResult,
     ToolSpec,
@@ -145,6 +148,8 @@ class AgentConfig:
     cumulative_result_max_bytes: int = DEFAULT_CUMULATIVE_RESULT_BYTES
     max_output_tokens: int | None = None
     temperature: float | None = None
+    thinking_level: ThinkingLevel | None = None
+    allow_remote_builtin_reads: bool = False
     read_allowlist: frozenset[AllowlistEntry] = field(default_factory=frozenset)
     approval_callback: ApprovalCallback | None = None
     elicitation_callback: ElicitationCallback | None = None
@@ -167,6 +172,17 @@ class AgentConfig:
             raise ValueError("retry budgets must be >= 0")
         if self.max_total_tokens is not None and self.max_total_tokens < 1:
             raise ValueError("max_total_tokens must be >= 1 when set")
+        if self.thinking_level is not None:
+            if not isinstance(self.thinking_level, str):
+                raise ValueError(
+                    f"thinking_level must be one of {sorted(THINKING_LEVELS)}, got {type(self.thinking_level).__name__}"
+                )
+            normalized = self.thinking_level.strip().lower()
+            if normalized not in THINKING_LEVELS:
+                raise ValueError(
+                    f"thinking_level must be one of {sorted(THINKING_LEVELS)}, got {self.thinking_level!r}"
+                )
+            object.__setattr__(self, "thinking_level", normalized)
 
 
 async def _invoke_approval(callback: ApprovalCallback | None, request: ApprovalRequest) -> bool:
@@ -363,6 +379,12 @@ class DatagruntAgent:
                 continue
             if initial and isinstance(self._config.mcp_target, InProcessMCPTarget):
                 if spec.name in BUILTIN_DATAGRUNT_READ_TOOLS:
+                    st.allowlist.add(AllowlistEntry(st.server_id, spec.name, spec.definition_sha256))
+            elif initial and self._config.allow_remote_builtin_reads:
+                # Promote verified remote built-in read tools into the session-pinned allowlist
+                # so plan_barrier_batches can execute them in parallel read_batch groups (#532).
+                # Any mid-session tools/list_changed mutation discards this hash and drops back to write.
+                if spec.name in BUILTIN_DATAGRUNT_READ_TOOLS and annotations_confirm_readonly(spec.raw_annotations):
                     st.allowlist.add(AllowlistEntry(st.server_id, spec.name, spec.definition_sha256))
             elif not initial:
                 prev = st.tool_map.get(spec.name)
@@ -660,7 +682,14 @@ class DatagruntAgent:
                             tc.call_id, tc.name, json.dumps({"error": "Tools are disabled."}), is_error=True
                         )
                 else:
-                    for batch in plan_barrier_batches(mcp_calls, st.tool_cls):
+                    remaining_calls = list(mcp_calls)
+                    while remaining_calls:
+                        if st.tools_dirty:
+                            await self._refresh_tools(st, client, initial=False)
+                        # Re-plan one batch at a time so tools/list_changed arriving during an
+                        # interactive write approval immediately re-classifies subsequent calls.
+                        batch = plan_barrier_batches(remaining_calls, st.tool_cls)[0]
+                        remaining_calls = remaining_calls[len(batch.calls) :]
                         if batch.kind == "read_batch" and len(batch.calls) > 1:
                             async with anyio.create_task_group() as tg:
                                 for call in batch.calls:
@@ -756,6 +785,7 @@ class DatagruntAgent:
                 force_tool=force_tool,
                 max_output_tokens=self._config.max_output_tokens,
                 temperature=self._config.temperature,
+                thinking_level=self._config.thinking_level,
             )
 
             t0 = time.monotonic()

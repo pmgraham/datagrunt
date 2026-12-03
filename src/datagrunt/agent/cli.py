@@ -24,7 +24,11 @@ from datagrunt._llm._vertex_auth import build_vertex_auth, build_vertex_target
 from datagrunt.agent.exceptions import DatagruntAgentError
 from datagrunt.agent.loop import AgentConfig, ApprovalCallback, DatagruntAgent
 from datagrunt.agent.mcp_transport import InProcessMCPTarget, MCPTarget, StdioMCPTarget, StreamableHTTPMCPTarget
-from datagrunt.agent.security import BUILTIN_DATAGRUNT_READ_TOOLS, ApprovalRequest
+from datagrunt.agent.security import (
+    BUILTIN_DATAGRUNT_READ_TOOLS,
+    ApprovalRequest,
+    annotations_confirm_readonly,
+)
 from datagrunt.agent.session import SessionData, atomic_write_private_text, load_session
 from datagrunt.mcp.config import MCPServerConfig
 
@@ -63,15 +67,7 @@ def _parse_header_envs(entries: Sequence[str] | None) -> dict[str, str | Secret]
 
 def _annotations_confirm_readonly(annotations: Any) -> bool:
     """Return ``True`` only when server annotations explicitly assert read-only and non-destructive."""
-    if not isinstance(annotations, dict):
-        return False
-    read_only = annotations.get("readOnlyHint")
-    if read_only is None:
-        read_only = annotations.get("read_only_hint")
-    destructive = annotations.get("destructiveHint")
-    if destructive is None:
-        destructive = annotations.get("destructive_hint")
-    return read_only is True and destructive is not True
+    return annotations_confirm_readonly(annotations)
 
 
 def _make_approval_callback(
@@ -217,13 +213,34 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("DATAGRUNT_AGENT_ALLOW_REMOTE_READS", "").strip().lower() in ("1", "true", "yes"),
         help=(
-            "Auto-approve datagrunt's 6 built-in read-only tools when remote annotations confirm read-only and "
-            "their definition hash stays pinned (use --no-allow-remote-reads to override env). "
-            "Env: DATAGRUNT_AGENT_ALLOW_REMOTE_READS."
+            "Promote datagrunt's 6 built-in read-only tools discovered at session start into the session-pinned "
+            "read allowlist (enabling parallel read batches) when remote annotations confirm read-only; mid-session "
+            "additions or definition changes via tools/list_changed stay write-gated (use --no-allow-remote-reads "
+            "to override env). Env: DATAGRUNT_AGENT_ALLOW_REMOTE_READS."
         ),
     )
     parser.add_argument("--no-pdf", action="store_true", help="Disable PDF tools on the in-process MCP server.")
+    parser.add_argument(
+        "--pdf-sandbox",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("DATAGRUNT_AGENT_PDF_SANDBOX", "true").strip().lower() not in ("0", "false", "no"),
+        help=(
+            "Run in-process MCP PDF extraction in memory-capped worker subprocesses (default: enabled). "
+            "Pass --no-pdf-sandbox for trusted local PDFs to avoid subprocess startup latency. "
+            "Env: DATAGRUNT_AGENT_PDF_SANDBOX."
+        ),
+    )
     parser.add_argument("--no-tools", action="store_true", help="Disable MCP tools (plain-text model mode).")
+    env_thinking = (os.environ.get("DATAGRUNT_AGENT_THINKING_LEVEL") or "").strip().lower() or None
+    parser.add_argument(
+        "--thinking-level",
+        choices=("low", "medium", "high", "xhigh"),
+        default=env_thinking,
+        help=(
+            "Reasoning/thinking effort level for models that support it (low, medium, high, xhigh). "
+            "Env: DATAGRUNT_AGENT_THINKING_LEVEL."
+        ),
+    )
     parser.add_argument(
         "--session",
         default=os.environ.get("DATAGRUNT_AGENT_SESSION"),
@@ -272,6 +289,7 @@ def _build_mcp_target(args: argparse.Namespace) -> tuple[MCPTarget, tuple[Path, 
         roots=roots,
         allow_writes=bool(args.allow_writes),
         enable_pdf=not bool(args.no_pdf),
+        pdf_sandbox=bool(args.pdf_sandbox),
     )
     return InProcessMCPTarget(mcp_cfg), roots
 
@@ -351,7 +369,7 @@ def main(
         approval_cb = _make_approval_callback(
             approve_writes=bool(args.approve_writes),
             approve_tools=frozenset(args.approve_tool or ()),
-            allow_remote_reads=bool(args.allow_remote_reads),
+            allow_remote_reads=False,
             interactive=interactive,
             stdin=in_stream,
             stderr=err_stream,
@@ -367,6 +385,8 @@ def main(
             timeout_s=args.timeout,
             per_request_timeout_s=args.per_request_timeout,
             max_total_tokens=args.max_tokens,
+            thinking_level=args.thinking_level,
+            allow_remote_builtin_reads=bool(args.allow_remote_reads),
             approval_callback=approval_cb,
             allowed_roots=roots,
         )

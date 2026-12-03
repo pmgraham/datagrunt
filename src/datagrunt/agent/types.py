@@ -22,8 +22,15 @@ MessageRole = Literal["system", "user", "assistant", "tool"]
 RunStatus = Literal["completed", "cancelled", "budget_exceeded", "timeout", "error"]
 """Terminal status of an agent run."""
 
+ThinkingLevel = Literal["low", "medium", "high", "xhigh"]
+"""Provider-agnostic reasoning / thinking effort level."""
+
+THINKING_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
+"""Valid normalized values for :data:`ThinkingLevel`."""
+
 __all__ = [
     "SESSION_FORMAT_VERSION",
+    "THINKING_LEVELS",
     "AgentMessage",
     "AgentResult",
     "AgentStep",
@@ -33,6 +40,7 @@ __all__ = [
     "ModelTurn",
     "ProviderState",
     "RunStatus",
+    "ThinkingLevel",
     "TokenUsage",
     "ToolCall",
     "ToolResult",
@@ -226,6 +234,7 @@ class ModelRequest:
     force_tool: str | None = None
     max_output_tokens: int | None = None
     temperature: float | None = None
+    thinking_level: ThinkingLevel | None = None
 
 
 @dataclass(frozen=True)

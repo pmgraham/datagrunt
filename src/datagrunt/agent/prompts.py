@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-SYSTEM_PROMPT_VERSION = "1.0.0"
+SYSTEM_PROMPT_VERSION = "1.1.0"
 
 _BASE_SYSTEM_PROMPT = (
     "You are the dedicated Datagrunt data-engineering agent. "
@@ -18,7 +18,10 @@ _BASE_SYSTEM_PROMPT = (
     "2. Write tools require explicit user approval. If a write tool call is refused, accept the refusal "
     "and do not attempt to circumvent it.\n"
     "3. Prefer read-only inspection (list_files, inspect_file, read_sample, query_file, pdf_to_markdown, "
-    "pdf_extract_elements) before proposing any write operation."
+    "pdf_extract_elements) before proposing any write operation.\n"
+    "4. CSV columns are preserved as VARCHAR in query_file (DuckDB); wrap numeric or date CSV columns in "
+    "TRY_CAST(...) on the first query rather than retrying after type errors. Batch independent read-only "
+    "tool calls in parallel when possible."
 )
 
 _FINAL_ANSWER_RULE = (

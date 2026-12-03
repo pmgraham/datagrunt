@@ -33,6 +33,7 @@ from datagrunt.agent.hooks import AgentEventSink
 from datagrunt.agent.security import AllowlistEntry, ApprovalRequest
 from datagrunt.agent.types import (
     SESSION_FORMAT_VERSION,
+    THINKING_LEVELS,
     AgentMessage,
     AgentResult,
     AgentStep,
@@ -40,6 +41,7 @@ from datagrunt.agent.types import (
     ModelRequest,
     ModelTurn,
     ProviderState,
+    ThinkingLevel,
     TokenUsage,
     ToolCall,
     ToolResult,
@@ -48,6 +50,7 @@ from datagrunt.agent.types import (
 
 __all__ = [
     "SESSION_FORMAT_VERSION",
+    "THINKING_LEVELS",
     "AgentAuthError",
     "AgentBudgetExceededError",
     "AgentConfig",
@@ -76,6 +79,7 @@ __all__ = [
     "SessionError",
     "StdioMCPTarget",
     "StreamableHTTPMCPTarget",
+    "ThinkingLevel",
     "TokenUsage",
     "ToolCall",
     "ToolResult",

@@ -2,10 +2,25 @@
 
 # standard library
 import codecs
+import hashlib
+import re
 from functools import cached_property
 from pathlib import Path
 
 DEFAULT_ENCODING = "utf-8-sig"
+
+
+def database_table_name_for_path(filepath: str | Path) -> str:
+    """Return the deterministic DuckDB table identifier for ``filepath``.
+
+    Combines ``tbl_`` with the alphanumeric stem and an 8-hex-char SHA-1 hash
+    of the resolved path so numeric stems are valid SQL identifiers and
+    distinct files sharing a stem never collide.
+    """
+    resolved = Path(filepath)
+    stem = re.sub(r"[^a-zA-Z0-9]", "", resolved.stem)
+    path_hash = hashlib.sha1(str(resolved.resolve()).encode(), usedforsecurity=False).hexdigest()[:8]
+    return f"tbl_{stem}_{path_hash}"
 
 
 class FileExtensions:

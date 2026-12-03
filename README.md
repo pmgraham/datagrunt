@@ -719,7 +719,7 @@ app = create_streamable_http_app(config)
 - **Read-only by default:** `list_files`, `inspect_file`, `read_sample`, `query_file`, `pdf_to_markdown`, `pdf_extract_elements`, and `pdf_inspect_corpus` (plus resource `datagrunt://server/info`).
 - **Write/export tools are opt-in:** `convert_file` and `pdf_export` are hidden and disabled unless `--allow-writes` (and optionally `--output-dir <dir>`) is configured.
 - **Symlink-safe root sandboxing:** Every read and write path is canonicalized and strictly confined to configured roots; symlink escapes and traversal are rejected.
-- **Hardened DuckDB SQL:** `query_file` registers the file as `data` (and its `db_table`) inside a fresh in-memory DuckDB session with single-statement read-only SQL validation, `enable_external_access=false`, `temp_directory=''`, `autoinstall_known_extensions=false`, and `lock_configuration=true`.
+- **Hardened DuckDB SQL & bounded read cache:** `query_file` registers the file as `data` (and its `db_table`) inside a fresh in-memory DuckDB session with single-statement read-only SQL validation, `enable_external_access=false`, `temp_directory=''`, `autoinstall_known_extensions=false`, and `lock_configuration=true`. Repeated SQL queries and PDF tool calls reuse a thread-safe, stat-validated (`mtime_ns`/`size`/`ino`, recursive for PDF bundles) bounded LRU cache (64 MiB Arrow cap; 32 MiB / 8-document PDF cap).
 - **Fail-closed HTTP hosting:** Binding Streamable HTTP to a non-loopback address without `DATAGRUNT_MCP_AUTH_TOKEN` is refused unless `--allow-insecure-no-auth` is explicitly passed. Per-client rate limiting and hardened HTTP security headers are enabled by default.
 
 ## Standalone Datagrunt Agent (`datagrunt[agent]`)
@@ -748,7 +748,8 @@ export MCP_AUTH_HEADER="Bearer $DATAGRUNT_MCP_AUTH_TOKEN"
 datagrunt agent --mcp-header-env "Authorization=MCP_AUTH_HEADER" --allow-remote-reads --json --trace-out trace.json "Inspect Q4 files"
 
 # Route Gemini or Claude through Google Cloud Vertex AI directly from the CLI (uses ADC / gcloud)
-datagrunt agent --model gemini:gemini-4-hydrogen --vertex-project my-gcp-proj --vertex-location global --root ./data "Summarize sales.csv"
+# Use --thinking-level low and --no-pdf-sandbox (trusted local PDFs) for lowest latency
+datagrunt agent --model gemini:gemini-4-hydrogen --vertex-project my-gcp-proj --vertex-location global --thinking-level low --no-pdf-sandbox --root ./data "Summarize sales.csv"
 
 # Connect over stdio or run fully local with Ollama (tool-calling models)
 datagrunt agent --model ollama:qwen2.5:7b --root ./data --session session.json
