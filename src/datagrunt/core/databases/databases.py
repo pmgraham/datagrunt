@@ -1,7 +1,6 @@
 """Module for interfacing with databases."""
 
 # standard library
-import hashlib
 import logging
 import re
 from functools import cached_property
@@ -18,6 +17,7 @@ from datagrunt.core.csv_io import (
     _check_csv_ragged_and_warn,
     _count_leading_physical_lines_before_header,
 )
+from datagrunt.core.file_io.fileproperties import database_table_name_for_path
 
 logger = logging.getLogger(__name__)
 
@@ -268,9 +268,7 @@ class DuckDBQueries:
         Returns:
             str: The unique table name.
         """
-        stem = self._format_filename_string()
-        path_hash = hashlib.sha1(str(self.filepath.resolve()).encode(), usedforsecurity=False).hexdigest()[:8]
-        return f"tbl_{stem}_{path_hash}"
+        return database_table_name_for_path(self.filepath)
 
     def set_export_filename(self, default_filename, export_filename=None):
         """Return the export filename if explicitly provided, else the default.

@@ -31,6 +31,7 @@ __all__ = [
     "ApprovalRequest",
     "DispatchBatch",
     "ToolClassification",
+    "annotations_confirm_readonly",
     "approval_hash",
     "canonical_json",
     "canonical_tool_definition_sha256",
@@ -134,6 +135,19 @@ def approval_hash(definition_sha256: str, tool_name: str, arguments: Mapping[str
     """Bind approval to ``SHA-256(definition_sha256 || tool_name || canonical_arguments)`` (I14)."""
     joined = f"{definition_sha256}\x1f{tool_name}\x1f{canonical_json(dict(arguments))}"
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def annotations_confirm_readonly(annotations: Mapping[str, Any] | None) -> bool:
+    """Return ``True`` only when server annotations explicitly assert read-only and non-destructive."""
+    if not isinstance(annotations, Mapping):
+        return False
+    read_only = annotations.get("readOnlyHint")
+    if read_only is None:
+        read_only = annotations.get("read_only_hint")
+    destructive = annotations.get("destructiveHint")
+    if destructive is None:
+        destructive = annotations.get("destructive_hint")
+    return read_only is True and destructive is not True
 
 
 def _annotation_downgrades_to_write(annotations: Mapping[str, Any] | None) -> bool:

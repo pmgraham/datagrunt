@@ -8,9 +8,6 @@ from collections import OrderedDict
 from functools import cached_property
 from pathlib import Path
 
-# third party libraries
-import polars as pl
-
 # local libraries
 from datagrunt.core.csv_io import _compute
 from datagrunt.core.file_io import FileProperties
@@ -112,6 +109,8 @@ class CSVStringSample:
                 return "".join(lines)
             except Exception:  # noqa: BLE001 - best-effort legacy-mac sample; fall back to polars
                 logger.debug("Legacy-mac sample read failed for %s; using polars", self.filepath, exc_info=True)
+        import polars as pl
+
         df = pl.read_csv(
             self.filepath,
             separator=self.delimiter,
@@ -131,6 +130,8 @@ class CSVStringSample:
         """
         if _is_legacy_mac_newlines(self.filepath):
             return self.csv_string_sample
+        import polars as pl
+
         df = pl.read_csv(
             self.filepath,
             separator=self.delimiter,
@@ -358,6 +359,8 @@ class CSVColumns:
                         return record
             except Exception:  # noqa: BLE001 - best-effort legacy-mac header; fall back to polars
                 logger.debug("Legacy-mac column read failed for %s; using polars", self.filepath, exc_info=True)
+        import polars as pl
+
         df = pl.read_csv(
             self.filepath,
             separator=self.delimiter,

@@ -8,6 +8,7 @@ vendor SDKs.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -44,11 +45,20 @@ from datagrunt.agent.types import (
 __all__ = ["OpenAICompatibleAgentModel"]
 
 _OPENAI_KEY_ENV = "OPENAI_API_KEY"
+logger = logging.getLogger(__name__)
 
 
 def _is_openai_reasoning_model(model_name: str) -> bool:
     lower = model_name.lower().rsplit("/", 1)[-1]
     return lower.startswith(("o1", "o3", "o4", "gpt-5"))
+
+
+def _supports_openai_reasoning_effort(model_name: str) -> bool:
+    """Return ``True`` for OpenAI reasoning models that accept ``reasoning_effort``."""
+    lower = model_name.lower().rsplit("/", 1)[-1]
+    if lower.startswith(("o1-mini", "o1-preview")):
+        return False
+    return _is_openai_reasoning_model(model_name)
 
 
 def _infer_family(kind: str, model_name: str) -> str:
@@ -237,6 +247,21 @@ class OpenAICompatibleAgentModel:
         if request.temperature is not None:
             if not (self._provider_kind == "openai" and _is_openai_reasoning_model(self._model)):
                 body["temperature"] = request.temperature
+        if request.thinking_level is not None:
+            if self._provider_kind == "openai" and _supports_openai_reasoning_effort(self._model):
+                lvl = request.thinking_level.lower()
+                if lvl == "xhigh":
+                    logger.debug("Clamping thinking_level='xhigh' to reasoning_effort='high' for %s", self._model)
+                    body["reasoning_effort"] = "high"
+                else:
+                    body["reasoning_effort"] = lvl
+            else:
+                logger.warning(
+                    "Ignoring thinking_level=%r for model %s (%s): reasoning_effort is unsupported.",
+                    request.thinking_level,
+                    self._model,
+                    self._provider_kind,
+                )
         return body
 
     def parse_response_body(self, payload: Mapping[str, Any]) -> ModelTurn:

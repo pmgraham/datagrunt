@@ -47,6 +47,18 @@ __all__ = ["GEMINI_BASE_URL", "GeminiAgentModel"]
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 _REFUSAL_FINISH_REASONS = frozenset({"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"})
+_GEMINI_25_THINKING_BUDGETS: dict[str, int] = {
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+}
+
+
+def _uses_gemini_thinking_budget(model_name: str) -> bool:
+    """Return ``True`` for Gemini 2.x models that take ``thinkingBudget`` instead of ``thinkingLevel``."""
+    lower = model_name.lower().rsplit("/", 1)[-1]
+    return lower.startswith(("gemini-2.5", "gemini-2.0"))
 
 
 class GeminiAgentModel:
@@ -270,6 +282,14 @@ class GeminiAgentModel:
             gen_cfg["maxOutputTokens"] = request.max_output_tokens
         if request.temperature is not None:
             gen_cfg["temperature"] = request.temperature
+        if request.thinking_level is not None:
+            lvl = request.thinking_level.lower()
+            if _uses_gemini_thinking_budget(self._model):
+                budget = _GEMINI_25_THINKING_BUDGETS.get(lvl)
+                if budget is not None:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": budget}
+            else:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": lvl.upper()}
         if gen_cfg:
             body["generationConfig"] = gen_cfg
         return body

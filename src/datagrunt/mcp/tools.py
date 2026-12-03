@@ -15,10 +15,18 @@ import zipfile
 from pathlib import Path
 from typing import Any, Literal
 
+from datagrunt.mcp._cache import (
+    file_fingerprint,
+    get_arrow_table,
+    get_pdf_document,
+    put_arrow_table,
+    put_pdf_document,
+    sheet_cache_key,
+)
+from datagrunt.mcp._json import json_safe_value
 from datagrunt.mcp.config import MCPServerConfig
 from datagrunt.mcp.exceptions import DatagruntMCPError, PathAccessError
 from datagrunt.mcp.sandbox import PathSandbox, detect_format
-from datagrunt.mcp.sql_guard import execute_readonly_sql, json_safe_value, validate_readonly_sql
 
 __all__ = [
     "PDF_EXPORT_FORMATS",
@@ -200,47 +208,61 @@ def inspect_file(
     return _inspect_pdf(config, resolved, display, fmt=fmt, ocr=ocr_mode)
 
 
-def _inspect_csv(resolved: Path, display: str, *, lenient: bool) -> dict[str, Any]:
-    from datagrunt import CSVReader
+_CSV_SQL_NOTE = (
+    "CSV columns are loaded as VARCHAR in DuckDB to preserve raw values; "
+    "use TRY_CAST(col AS DOUBLE/BIGINT/DATE) for numeric or date SQL."
+)
 
-    with CSVReader(resolved, engine="polars", lenient=lenient) as reader:
-        is_empty = bool(reader.is_empty)
-        is_blank = bool(reader.is_blank)
-        if is_empty or is_blank:
-            return {
-                "path": display,
-                "format": "csv",
-                "size_bytes": reader.size_in_bytes,
-                "is_empty": is_empty,
-                "is_blank": is_blank,
-                "delimiter": None,
-                "quotechar": None,
-                "escapechar": None,
-                "newline_delimiter": None,
-                "columns": [],
-                "columns_normalized": [],
-                "columns_count": 0,
-                "row_count": 0,
-                "db_table": reader.db_table,
-                "sql_alias": _SQL_ALIAS,
-            }
+
+def _inspect_csv(resolved: Path, display: str, *, lenient: bool) -> dict[str, Any]:
+    del lenient  # CSVComponents inspects header/dialect/row metadata without full row parsing.
+    from datagrunt.core.csv_io.csvcomponents import CSVComponents
+    from datagrunt.core.file_io.fileproperties import database_table_name_for_path
+
+    comp = CSVComponents(resolved)
+    db_table = database_table_name_for_path(resolved)
+    is_empty = bool(comp.is_empty)
+    is_blank = bool(comp.is_blank)
+    if is_empty or is_blank:
         return {
             "path": display,
             "format": "csv",
-            "size_bytes": reader.size_in_bytes,
-            "is_empty": False,
-            "is_blank": False,
-            "delimiter": reader.delimiter,
-            "quotechar": reader.quotechar,
-            "escapechar": reader.escapechar,
-            "newline_delimiter": reader.newline_delimiter,
-            "columns": list(reader.columns),
-            "columns_normalized": list(reader.columns_normalized),
-            "columns_count": int(reader.columns_count),
-            "row_count": int(reader.row_count_without_header),
-            "db_table": reader.db_table,
+            "size_bytes": comp.size_in_bytes,
+            "is_empty": is_empty,
+            "is_blank": is_blank,
+            "delimiter": None,
+            "quotechar": None,
+            "escapechar": None,
+            "newline_delimiter": None,
+            "columns": [],
+            "dtypes": {},
+            "columns_normalized": [],
+            "columns_count": 0,
+            "row_count": 0,
+            "db_table": db_table,
             "sql_alias": _SQL_ALIAS,
+            "sql_note": _CSV_SQL_NOTE,
         }
+    cols = list(comp.columns)
+    return {
+        "path": display,
+        "format": "csv",
+        "size_bytes": comp.size_in_bytes,
+        "is_empty": False,
+        "is_blank": False,
+        "delimiter": comp.delimiter,
+        "quotechar": comp.quotechar,
+        "escapechar": comp.escapechar,
+        "newline_delimiter": comp.newline_delimiter,
+        "columns": cols,
+        "dtypes": {col: "VARCHAR" for col in cols},
+        "columns_normalized": list(comp.columns_normalized),
+        "columns_count": int(comp.columns_count),
+        "row_count": int(comp.row_count_without_header),
+        "db_table": db_table,
+        "sql_alias": _SQL_ALIAS,
+        "sql_note": _CSV_SQL_NOTE,
+    }
 
 
 def _inspect_excel(resolved: Path, display: str, *, sheet: str | int | None) -> dict[str, Any]:
@@ -327,14 +349,20 @@ def _inspect_parquet(resolved: Path, display: str) -> dict[str, Any]:
         }
 
 
-def _inspect_pdf(
+def _load_pdf_cached(
     config: MCPServerConfig,
     resolved: Path,
-    display: str,
     *,
-    fmt: Literal["pdf", "pdf_bundle"],
     ocr: Literal["auto", "always", "never"],
-) -> dict[str, Any]:
+) -> tuple[Any, str]:
+    """Load and cache ``(PDFDocument, db_table)`` keyed by path, stat fingerprint, ocr, and sandbox."""
+    fp = file_fingerprint(resolved)
+    cache_key = (str(resolved), fp, ocr, bool(config.pdf_sandbox)) if fp is not None else None
+    if cache_key is not None:
+        cached = get_pdf_document(cache_key)
+        if cached is not None:
+            return cached
+
     from datagrunt import PDFReader
 
     with PDFReader(
@@ -344,50 +372,66 @@ def _inspect_pdf(
         sandbox=config.pdf_sandbox,
     ) as reader:
         doc = reader.document
-        meta = doc.metadata
-        hidden_count = sum(1 for el in doc.elements if el.hidden_reasons)
-        pages_truncated = len(doc.pages) > config.max_rows
-        pages_summary = [
-            {
-                "page_number": page.page_number,
-                "status": page.status,
-                "route": page.route,
-                "element_count": len(page.elements),
-                "integrity_verified": page.integrity_verified,
-                "image_only_reasons": list(page.image_only_reasons) if page.image_only_reasons is not None else None,
-                "error": page.error,
-            }
-            for page in doc.pages[: config.max_rows]
-        ]
-        return {
-            "path": display,
-            "format": fmt,
-            "size_bytes": 0 if resolved.is_dir() else resolved.stat().st_size,
-            "doc_id": meta.doc_id,
-            "source_name": meta.source_name,
-            "sha256": meta.sha256,
-            "title": meta.title,
-            "author": meta.author,
-            "page_count": meta.page_count,
-            "integrity_verified": doc.integrity_verified,
-            "degraded_pages": list(doc.degraded_pages[: config.max_rows]),
-            "image_only_pages": list(doc.image_only_pages[: config.max_rows]),
-            "element_counts": {
-                "total": len(doc.elements),
-                "headings": len(doc.headings),
-                "paragraphs": len(doc.paragraphs),
-                "key_values": len(doc.key_values),
-                "tables": len(doc.tables),
-                "lists": len(doc.lists),
-                "figures": len(doc.figures),
-            },
-            "hidden_element_count": hidden_count,
-            "header_context": [{"key": kv.key, "value": kv.value} for kv in doc.header_context[: config.max_rows]],
-            "pages": pages_summary,
-            "pages_truncated": pages_truncated,
-            "db_table": reader.db_table,
-            "sql_alias": _SQL_ALIAS,
+        db_table = reader.db_table
+
+    if cache_key is not None and file_fingerprint(resolved) == fp:
+        put_pdf_document(cache_key, doc, db_table)
+    return doc, db_table
+
+
+def _inspect_pdf(
+    config: MCPServerConfig,
+    resolved: Path,
+    display: str,
+    *,
+    fmt: Literal["pdf", "pdf_bundle"],
+    ocr: Literal["auto", "always", "never"],
+) -> dict[str, Any]:
+    doc, db_table = _load_pdf_cached(config, resolved, ocr=ocr)
+    meta = doc.metadata
+    hidden_count = sum(1 for el in doc.elements if el.hidden_reasons)
+    pages_truncated = len(doc.pages) > config.max_rows
+    pages_summary = [
+        {
+            "page_number": page.page_number,
+            "status": page.status,
+            "route": page.route,
+            "element_count": len(page.elements),
+            "integrity_verified": page.integrity_verified,
+            "image_only_reasons": list(page.image_only_reasons) if page.image_only_reasons is not None else None,
+            "error": page.error,
         }
+        for page in doc.pages[: config.max_rows]
+    ]
+    return {
+        "path": display,
+        "format": fmt,
+        "size_bytes": 0 if resolved.is_dir() else resolved.stat().st_size,
+        "doc_id": meta.doc_id,
+        "source_name": meta.source_name,
+        "sha256": meta.sha256,
+        "title": meta.title,
+        "author": meta.author,
+        "page_count": meta.page_count,
+        "integrity_verified": doc.integrity_verified,
+        "degraded_pages": list(doc.degraded_pages[: config.max_rows]),
+        "image_only_pages": list(doc.image_only_pages[: config.max_rows]),
+        "element_counts": {
+            "total": len(doc.elements),
+            "headings": len(doc.headings),
+            "paragraphs": len(doc.paragraphs),
+            "key_values": len(doc.key_values),
+            "tables": len(doc.tables),
+            "lists": len(doc.lists),
+            "figures": len(doc.figures),
+        },
+        "hidden_element_count": hidden_count,
+        "header_context": [{"key": kv.key, "value": kv.value} for kv in doc.header_context[: config.max_rows]],
+        "pages": pages_summary,
+        "pages_truncated": pages_truncated,
+        "db_table": db_table,
+        "sql_alias": _SQL_ALIAS,
+    }
 
 
 def read_sample(
@@ -499,6 +543,8 @@ def query_file(
     pdf_ocr: str = "auto",
 ) -> dict[str, Any]:
     """Run a validated read-only SQL query over a CSV, Excel, Parquet, or PDF file in locked-down DuckDB."""
+    from datagrunt.mcp.sql_guard import execute_readonly_sql, validate_readonly_sql
+
     # Fail fast on unsafe SQL before touching disk or parsing files.
     validate_readonly_sql(sql)
     limit = (
@@ -516,37 +562,57 @@ def query_file(
 
     display = sandbox.display_path(resolved)
 
-    if fmt == "csv":
-        from datagrunt import CSVReader
-
-        with CSVReader(resolved, engine="polars", lenient=lenient, normalize_columns=normalize_columns) as reader:
-            table_name = reader.db_table
-            arrow_table = reader.to_arrow_table()
-    elif fmt == "excel":
-        from datagrunt import ExcelReader
-
-        with ExcelReader(resolved, normalize_columns=normalize_columns) as reader:
-            table_name = reader.db_table
-            arrow_table = reader.to_arrow_table(sheet=sheet)
-    elif fmt == "parquet":
-        from datagrunt import ParquetReader
-
-        with ParquetReader(resolved, normalize_columns=normalize_columns) as reader:
-            table_name = reader.db_table
-            arrow_table = reader.to_arrow_table()
-    else:
+    ocr_mode: Literal["auto", "always", "never"] = "auto"
+    if fmt not in ("csv", "excel", "parquet"):
         _ensure_pdf_enabled(config)
         ocr_mode = _validate_ocr_mode(pdf_ocr)
-        from datagrunt import PDFReader
 
-        with PDFReader(
-            resolved,
-            ocr=ocr_mode,
-            workers=config.pdf_workers,
-            sandbox=config.pdf_sandbox,
-        ) as reader:
-            table_name = reader.db_table
-            arrow_table = reader.to_arrow_table()
+    fp = file_fingerprint(resolved)
+    arrow_key = (
+        (
+            str(resolved),
+            fp,
+            fmt,
+            sheet_cache_key(sheet) if fmt == "excel" else "none",
+            bool(normalize_columns),
+            bool(lenient) if fmt == "csv" else False,
+            ocr_mode if fmt not in ("csv", "excel", "parquet") else "",
+            bool(config.pdf_sandbox) if fmt not in ("csv", "excel", "parquet") else False,
+        )
+        if fp is not None
+        else None
+    )
+
+    cached_arrow = get_arrow_table(arrow_key) if arrow_key is not None else None
+    if cached_arrow is not None:
+        table_name, arrow_table = cached_arrow
+    else:
+        if fmt == "csv":
+            from datagrunt import CSVReader
+
+            with CSVReader(resolved, engine="polars", lenient=lenient, normalize_columns=normalize_columns) as reader:
+                table_name = reader.db_table
+                arrow_table = reader.to_arrow_table()
+        elif fmt == "excel":
+            from datagrunt import ExcelReader
+
+            with ExcelReader(resolved, normalize_columns=normalize_columns) as reader:
+                table_name = reader.db_table
+                arrow_table = reader.to_arrow_table(sheet=sheet)
+        elif fmt == "parquet":
+            from datagrunt import ParquetReader
+
+            with ParquetReader(resolved, normalize_columns=normalize_columns) as reader:
+                table_name = reader.db_table
+                arrow_table = reader.to_arrow_table()
+        else:
+            from datagrunt.pdf.frame import ARROW_SCHEMA, element_frame
+
+            doc, table_name = _load_pdf_cached(config, resolved, ocr=ocr_mode)
+            arrow_table = element_frame(doc).to_arrow().cast(ARROW_SCHEMA)
+
+        if arrow_key is not None and file_fingerprint(resolved) == fp:
+            put_arrow_table(arrow_key, table_name, arrow_table)
 
     result = execute_readonly_sql(
         table_name,
@@ -741,33 +807,30 @@ def pdf_to_markdown(
         sandbox.check_file_size(resolved)
         _check_uncompressed_budget(resolved, fmt, config)
 
-    from datagrunt import PDFReader
+    doc, _ = _load_pdf_cached(config, resolved, ocr=ocr_mode)
+    total_pages = doc.metadata.page_count
+    start, end = _validate_page_range(page_start, page_end, total_pages)
+    if page_start is None and page_end is None:
+        markdown = doc.to_markdown(include_hidden=include_hidden)
+    else:
+        selected_pages = [p for p in doc.pages if start <= p.page_number <= end]
+        markdown = "\n\n".join(p.to_markdown(include_hidden=include_hidden) for p in selected_pages)
 
-    with PDFReader(resolved, ocr=ocr_mode, workers=config.pdf_workers, sandbox=config.pdf_sandbox) as reader:
-        doc = reader.document
-        total_pages = doc.metadata.page_count
-        start, end = _validate_page_range(page_start, page_end, total_pages)
-        if page_start is None and page_end is None:
-            markdown = reader.to_markdown(include_hidden=include_hidden)
-        else:
-            selected_pages = [p for p in doc.pages if start <= p.page_number <= end]
-            markdown = "\n\n".join(p.to_markdown(include_hidden=include_hidden) for p in selected_pages)
+    truncated = len(markdown) > char_limit
+    if truncated:
+        markdown = markdown[:char_limit]
 
-        truncated = len(markdown) > char_limit
-        if truncated:
-            markdown = markdown[:char_limit]
-
-        return {
-            "path": sandbox.display_path(resolved),
-            "doc_id": doc.metadata.doc_id,
-            "total_pages": total_pages,
-            "page_start": start if total_pages > 0 else 0,
-            "page_end": end if total_pages > 0 else 0,
-            "include_hidden": include_hidden,
-            "char_count": len(markdown),
-            "truncated": truncated,
-            "markdown": markdown,
-        }
+    return {
+        "path": sandbox.display_path(resolved),
+        "doc_id": doc.metadata.doc_id,
+        "total_pages": total_pages,
+        "page_start": start if total_pages > 0 else 0,
+        "page_end": end if total_pages > 0 else 0,
+        "include_hidden": include_hidden,
+        "char_count": len(markdown),
+        "truncated": truncated,
+        "markdown": markdown,
+    }
 
 
 def _serialize_pdf_element(element: Any, *, route: str, max_table_rows: int = 200) -> dict[str, Any]:
@@ -873,37 +936,34 @@ def pdf_extract_elements(
         sandbox.check_file_size(resolved)
         _check_uncompressed_budget(resolved, fmt, config)
 
-    from datagrunt import PDFReader
+    doc, _ = _load_pdf_cached(config, resolved, ocr=ocr_mode)
+    total_pages = doc.metadata.page_count
+    start, end = _validate_page_range(page_start, page_end, total_pages)
 
-    with PDFReader(resolved, ocr=ocr_mode, workers=config.pdf_workers, sandbox=config.pdf_sandbox) as reader:
-        doc = reader.document
-        total_pages = doc.metadata.page_count
-        start, end = _validate_page_range(page_start, page_end, total_pages)
-
-        matched: list[dict[str, Any]] = []
-        total_matching = 0
-        for page in doc.pages:
-            if page.page_number < start or page.page_number > end:
+    matched: list[dict[str, Any]] = []
+    total_matching = 0
+    for page in doc.pages:
+        if page.page_number < start or page.page_number > end:
+            continue
+        for el in page.elements:
+            if not include_hidden and el.hidden_reasons:
                 continue
-            for el in page.elements:
-                if not include_hidden and el.hidden_reasons:
-                    continue
-                if kind is not None and _element_kind_name(el) != kind:
-                    continue
-                if effective_offset <= total_matching < effective_offset + effective_limit:
-                    matched.append(_serialize_pdf_element(el, route=page.route, max_table_rows=config.max_rows))
-                total_matching += 1
+            if kind is not None and _element_kind_name(el) != kind:
+                continue
+            if effective_offset <= total_matching < effective_offset + effective_limit:
+                matched.append(_serialize_pdf_element(el, route=page.route, max_table_rows=config.max_rows))
+            total_matching += 1
 
-        truncated = (effective_offset + len(matched)) < total_matching
-        return {
-            "path": sandbox.display_path(resolved),
-            "doc_id": doc.metadata.doc_id,
-            "total_matching": total_matching,
-            "offset": effective_offset,
-            "count": len(matched),
-            "truncated": truncated,
-            "elements": matched,
-        }
+    truncated = (effective_offset + len(matched)) < total_matching
+    return {
+        "path": sandbox.display_path(resolved),
+        "doc_id": doc.metadata.doc_id,
+        "total_matching": total_matching,
+        "offset": effective_offset,
+        "count": len(matched),
+        "truncated": truncated,
+        "elements": matched,
+    }
 
 
 def pdf_export(

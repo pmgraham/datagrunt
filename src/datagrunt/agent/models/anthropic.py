@@ -48,6 +48,12 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 _ANTHROPIC_KEY_ENV = "ANTHROPIC_API_KEY"
 _ANTHROPIC_API_VERSION = "2023-06-01"
 _DEFAULT_MAX_TOKENS = 4096
+_THINKING_BUDGETS: dict[str, int] = {
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+}
 
 
 class AnthropicAgentModel:
@@ -248,6 +254,20 @@ class AnthropicAgentModel:
         if system_parts:
             body["system"] = "\n\n".join(system_parts)
 
+        thinking_enabled = False
+        if request.thinking_level is not None:
+            budget = _THINKING_BUDGETS.get(request.thinking_level.lower())
+            if budget is not None:
+                if request.max_output_tokens is not None and request.max_output_tokens <= budget:
+                    raise ValueError(
+                        f"max_output_tokens ({request.max_output_tokens}) must exceed Anthropic thinking "
+                        f"budget_tokens ({budget}) for thinking_level={request.thinking_level!r}"
+                    )
+                body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+                thinking_enabled = True
+                if body["max_tokens"] <= budget:
+                    body["max_tokens"] = budget + _DEFAULT_MAX_TOKENS
+
         if request.tools:
             body["tools"] = [
                 {
@@ -257,12 +277,14 @@ class AnthropicAgentModel:
                 }
                 for tool in request.tools
             ]
-            if request.force_tool:
+            if request.force_tool and not thinking_enabled:
                 body["tool_choice"] = {"type": "tool", "name": request.force_tool}
             else:
+                # Anthropic rejects forced tool_choice ("type": "tool") when extended thinking is enabled;
+                # use "auto" and rely on the agent loop's structured-output prompt + retry contract.
                 body["tool_choice"] = {"type": "auto"}
 
-        if request.temperature is not None:
+        if request.temperature is not None and not thinking_enabled:
             body["temperature"] = request.temperature
         return body
 
