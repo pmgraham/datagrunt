@@ -1342,21 +1342,29 @@ def test_a_low_rpm_limit_sends_every_request_on_a_fake_clock():
 def test_a_low_rpm_limit_sends_every_request_in_real_time(monkeypatch):
     monkeypatch.setattr(runner_module, "ATTEMPT_SLACK_S", 0.5)  # unit deadline 1.5 s: a token must come by 0.5 s
     sent = []
+    lock = threading.Lock()
 
     def call(request):
-        sent.append(time.monotonic())
+        with lock:
+            sent.append(time.monotonic())
         return answer(request)
 
+    work = make_work(20)
+    started = time.monotonic()
     outcome = run(
-        make_work(20),
+        work,
         [CallableProvider("callable:a", call)],
         limits=RunLimits(
             rpm_limit=1_200, timeout_s=1, max_retries=0, max_concurrency=32, max_concurrency_per_provider=32
         ),
     )  # 32 slots x 0.05 s per token > 1.5 s
     assert len(sent) == 20 and outcome.failed_units == ()
-    gaps = [later - earlier for earlier, later in zip(sent, sent[1:], strict=False)]
-    assert min(gaps) >= 0.05 * 0.9  # still spaced
+    # Token spacing holds at acquisition, not worker send time (runner §3): first-thread startup or scheduling lag
+    # can shrink one adjacent send gap even when tokens are strictly 0.05 s apart. Every k-th send still cannot
+    # arrive before k intervals from start, and the full 20-request window spans well past the 0.5 s deadline slack.
+    ordered = sorted(sent)
+    assert all(timestamp - started >= index * 0.05 - 1e-6 for index, timestamp in enumerate(ordered))
+    assert ordered[-1] - ordered[0] >= 19 * 0.05 * 0.8
 
 
 class InFlight:
