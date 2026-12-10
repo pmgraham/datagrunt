@@ -221,7 +221,9 @@ class TestRender:
         assert rendered(path, 72, password=USER_PW).px_width == 612
         ((_worker, args, kwargs),) = started
         assert not [arg for arg in args[0] if USER_PW in arg]
-        assert kwargs.get("env") is None  # the caller's environment, which holds no password
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        assert not [name for name, value in env.items() if USER_PW in value or USER_PW in name]
         assert not [name for name, value in os.environ.items() if USER_PW in value or USER_PW in name]
 
     def test_a_missing_file_fails_in_the_worker(self, tmp_path):
@@ -533,6 +535,7 @@ class TestMemoryCap:
             "password": None,
             "memory_cap_bytes": CAP,
             "timeout_s": 60.0,
+            "annotations": False,
         }
 
         done = subprocess.run(
@@ -653,7 +656,9 @@ class TestCapPerPlatform:
         request = {"source": str(letter(tmp_path)), "page_index": 0, "dpi": 72, "password": None}
         replies = Sink()
 
-        _render_worker._worker_main({**request, "memory_cap_bytes": self.CAP, "timeout_s": 30.0}, replies)
+        _render_worker._worker_main(
+            {**request, "memory_cap_bytes": self.CAP, "timeout_s": 30.0, "annotations": False}, replies
+        )
 
         (reply,) = framed(replies.data)
         assert reply == render._FAILED + b"OSError: [WinError 5] Access is denied"
@@ -902,7 +907,7 @@ class TestReplies:
         payload = json.loads(render._request_payload(request))
 
         assert payload == {
-            "sys_path": sys.path,
+            "sys_path": _process.sanitized_sys_path(),
             "worker": "render",
             "request": {
                 "source": "/x.pdf",
@@ -911,6 +916,7 @@ class TestReplies:
                 "password": "pw-6b0d",
                 "memory_cap_bytes": 9,
                 "timeout_s": 1.5,
+                "annotations": False,
             },
         }
 
@@ -1205,9 +1211,9 @@ class TestRenderCallsStayInRender:
 
 
 class TestInProcessAnnotations:
-    """Default sandbox=False renders PDF annotations (FPDF_ANNOT), while sandbox=True suppresses them."""
+    """Annotations render safely in a capped render worker under both sandbox=False (escalated) and sandbox=True."""
 
-    def test_in_process_draws_annotations_while_sandbox_suppresses_them(self, tmp_path):
+    def test_in_process_and_sandbox_both_draw_annotations_safely(self, tmp_path):
         import io
 
         from PIL import Image
@@ -1236,7 +1242,7 @@ class TestInProcessAnnotations:
         with Image.open(io.BytesIO(in_proc_draw.png_bytes())) as pic:
             assert pic.getpixel((150, 150)) == 0
         with Image.open(io.BytesIO(sandboxed_draw.png_bytes())) as pic:
-            assert set(pic.tobytes()) == {255}
+            assert pic.getpixel((150, 150)) == 0
 
         in_proc_render = PageRender(
             source=pdf_path,

@@ -15,6 +15,7 @@ it with :data:`~datagrunt.pdf._memory_cap.CAP_EXIT`: its caller fails the
 figure it was reading, saying why.
 """
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,13 +24,14 @@ from typing import IO, Any, Literal
 from datagrunt.pdf._image_facts import RawImage
 from datagrunt.pdf._memory_cap import CAP_EXIT, apply_memory_cap
 from datagrunt.pdf._process import error_reply, send_message
-from datagrunt.pdf._validate import checked_password, checked_path, choice_str, int_at_least, positive_float
+from datagrunt.pdf._validate import checked_password, checked_path, choice_str, int_at_least, positive_float, sha256_hex
 from datagrunt.pdf.pdfium_engine import FigureSession, ImageLoader, open_document
 
 __all__: list[str] = []
 
-_BYTES, _ERROR = b"B", b"E"
+_BYTES, _DEDUP, _ERROR = b"B", b"D", b"E"
 _REQUEST_KEYS = ("figures", "kind", "memory_cap_bytes", "password", "source", "timeout_s")
+_DEDUP_REQUEST_KEYS = ("candidate_shas", "memory_cap_bytes", "source", "timeout_s")
 _KINDS = ("png", "raw")
 _Kind = Literal["png", "raw"]
 
@@ -46,13 +48,41 @@ class _Request:
     figures: tuple[tuple[int, RawImage], ...]
 
 
+def _dedup_worker_main(message: dict[str, object], replies: IO[bytes]) -> None:
+    """Run raw-PDF image-dictionary deduplication inside this memory-capped worker process."""
+    from datagrunt.pdf._loaders import _dedupable_streams
+
+    try:
+        if set(message) != set(_DEDUP_REQUEST_KEYS):
+            raise ValueError(f"dedup request must hold exactly {_DEDUP_REQUEST_KEYS}, got {sorted(message)}")
+        source = checked_path(message["source"], "source")
+        memory_cap_bytes = int_at_least("memory_cap_bytes", message["memory_cap_bytes"], 1)
+        timeout_s = positive_float("timeout_s", message["timeout_s"])
+        raw_shas = message["candidate_shas"]
+        if not isinstance(raw_shas, list):
+            raise TypeError(f"candidate_shas must be a list, got {type(raw_shas).__name__}")
+        shas = frozenset(sha256_hex(f"candidate_shas[{i}]", item) for i, item in enumerate(raw_shas))
+        apply_memory_cap(memory_cap_bytes, timeout_s)
+        dedupable = _dedupable_streams(source, shas)
+    except MemoryError:
+        os._exit(CAP_EXIT)
+    except Exception as exc:
+        send_message(replies, _ERROR + error_reply(exc))
+        return
+    send_message(replies, _DEDUP + json.dumps(sorted(dedupable), ensure_ascii=True).encode("ascii"))
+
+
 def _worker_main(message: object, replies: IO[bytes]) -> None:
     """The figure worker, run by the launcher's bootstrap (key ``"figures"``): a batch in, a reply a figure out.
 
+    A request holding ``candidate_shas`` runs sandboxed stream deduplication.
     A request it cannot read, or a cap it cannot set, is the error of every
     figure it holds (or one error, when it cannot be read at all): nothing
     is swallowed, and nothing is read uncapped.
     """
+    if isinstance(message, dict) and "candidate_shas" in message:
+        _dedup_worker_main(message, replies)
+        return
     try:
         request = _request_from(message)
     except Exception as exc:  # sent, never swallowed: the caller fails the figure it waits for

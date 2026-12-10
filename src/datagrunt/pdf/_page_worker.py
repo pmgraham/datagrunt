@@ -34,6 +34,7 @@ from datagrunt.pdf._options import PrerenderEntry, _PrerenderCache
 from datagrunt.pdf._page_ipc import encode_page_reply
 from datagrunt.pdf._process import MAX_REQUEST_BYTES, error_reply, read_message, send_message
 from datagrunt.pdf.assembly import assemble_page
+from datagrunt.pdf.codec import parse_json
 from datagrunt.pdf.elements import Page
 from datagrunt.pdf.exceptions import DatagruntPDFError, PDFCorruptError, PDFSourceChangedError
 from datagrunt.pdf.layout import find_lattice_tables
@@ -120,19 +121,25 @@ def _worker_main(message: object, replies: IO[bytes]) -> None:
 def _pool_worker_main(replies: IO[bytes]) -> None:
     """A persistent page worker for :class:`~datagrunt.pdf.pipeline.PageWorkerPool`: loops over chunks on stdin."""
     lifetime: Lifetime | None = None
+    applied_cap: int | None = None
     while True:
         if lifetime is not None:
-            lifetime.extend(_IDLE_LIFETIME_S)
+            lifetime.reset(_IDLE_LIFETIME_S)
         raw = read_message(sys.stdin.buffer, MAX_REQUEST_BYTES)
         if raw is None:
             return
         try:
-            message = json.loads(raw)
+            message = parse_json(raw, "pool worker request")
             request = pipeline._chunk_request(message)
             if lifetime is None:
                 lifetime = apply_memory_cap(request.memory_cap_bytes, pipeline._facts_bound_s())
+                applied_cap = request.memory_cap_bytes
             else:
-                lifetime.extend(pipeline._facts_bound_s())
+                if request.memory_cap_bytes != applied_cap:
+                    raise ValueError(
+                        f"pool worker memory cap mismatch: applied {applied_cap}, requested {request.memory_cap_bytes}"
+                    )
+                lifetime.reset(pipeline._facts_bound_s())
             _extract(request, replies, lifetime)
         except MemoryError:
             os._exit(CAP_EXIT)
@@ -253,6 +260,8 @@ def _capture_page_prerender(
             colour=False,
             without_text=False,
             annotations=True,
+            needs_sandbox=info.needs_sandbox,
+            password=source.password,
         )
         png_data = grey_png_bytes(rendered.px_width, rendered.px_height, rendered.pixels)
     except MemoryError:
@@ -287,6 +296,8 @@ def _draw_open_colour(
             colour=True,
             without_text=without_text,
             annotations=False,
+            needs_sandbox=info.needs_sandbox,  # type: ignore[attr-defined]
+            password=source.password,
         )
     except (RenderRefused, RenderFailed) as exc:
         return exc
@@ -575,6 +586,7 @@ def _in_process_renders(
                 colour=True,
                 without_text=without_text,
                 annotations=False,
+                password=source.password,
             )
         except (RenderRefused, RenderFailed) as exc:
             outcomes[page_index] = exc

@@ -28,9 +28,7 @@ from typing import IO, Final, NamedTuple, TypeAlias, TypeVar, cast
 
 import datagrunt
 from datagrunt.pdf._bundle_load import (
-    _FORMATS,
     _MAX_ARTIFACT_BYTES,
-    _PAGE_MARKDOWN_DIR,
     BUNDLE_FORMAT_VERSION,
     DOCUMENT_JSON,
     DOCUMENT_MARKDOWN,
@@ -38,7 +36,7 @@ from datagrunt.pdf._bundle_load import (
     MANIFEST,
     _bundle_root,
     _document_paths,
-    _Manifest,
+    _loaded,
     _opened,
     _page_markdown,
     _page_numbers,
@@ -46,14 +44,15 @@ from datagrunt.pdf._bundle_load import (
     _read_manifest,
     _regular,
     _same_output_params,
-    _verified,
     load_bundle,
 )
 from datagrunt.pdf._extra import load as _load_extra
+from datagrunt.pdf._memory_cap import CAP_EXIT, Lifetime, apply_memory_cap
 from datagrunt.pdf._options import (
     _MAX_PRERENDER_CACHE_BYTES,
     DPI,
     MAX_RENDER_PIXELS,
+    MEMORY_CAP_BYTES,
     MIN_IMAGE_DIMENSION,
     OcrMode,
     RenderPagesMode,
@@ -73,8 +72,10 @@ from datagrunt.pdf._process import (
     read_error,
     read_message,
     reaped,
+    sanitized_sys_path,
     send_message,
     start_worker,
+    write_with_timeout,
 )
 from datagrunt.pdf._source import SourceIdentity, _opened_source, _stream_sha256, checked_pdf_file
 from datagrunt.pdf._validate import (
@@ -87,10 +88,7 @@ from datagrunt.pdf._validate import (
     typed_tuple,
 )
 from datagrunt.pdf.codec import (
-    _DOCUMENT_KEYS,
     _array,
-    _check_format,
-    _metadata,
     _object,
     contained_path,
     parse_json,
@@ -454,6 +452,7 @@ def _resolve_inputs(inputs: object) -> tuple[_SourceItem, ...]:
         if resolved in seen_paths:
             raise ValueError(f"duplicate input path in inputs: {resolved}")
         seen_paths.add(resolved)
+        checked_pdf_file(resolved, "source")
         resolved_paths.append(resolved)
     hashed = _map_bounded(resolved_paths, _file_sha256_and_identity)
     items: list[_SourceItem] = []
@@ -502,17 +501,25 @@ def _file_sha256_and_identity(path: Path) -> tuple[str, SourceIdentity]:
 
 
 _CORPUS_DOC_TIMEOUT_S: Final[float] = 1800.0
-_MAX_WORKER_DOCS: Final[int] = 100_000
+_CORPUS_START_S: Final[float] = 60.0
+_CORPUS_IDLE_LIFETIME_S: Final[float] = 3600.0
+_MAX_CORPUS_MANIFEST_BYTES: Final[int] = 32 << 20
+_MAX_WORKER_DOCS: Final[int] = 64
 _OK_TAG: Final[bytes] = b"O"
 _CORPUS_POOL_BOOTSTRAP: Final[str] = (
-    "import json, os, sys; "
-    f"raw_path = sys.stdin.buffer.readline({MAX_REQUEST_BYTES}); "
-    "sys.path[:] = json.loads(raw_path); "
-    "out = os.fdopen(os.dup(1), 'wb'); "
-    "os.dup2(2, 1); "
-    "sys.stdout = open(1, 'w', encoding='utf-8', closefd=False); "
-    "from datagrunt.pdf.corpus import _corpus_worker_main; "
-    "_corpus_worker_main(out)"
+    "import json, os, sys\n"
+    f"_raw = sys.stdin.buffer.readline({MAX_REQUEST_BYTES + 1})\n"
+    f"if not _raw or len(_raw) > {MAX_REQUEST_BYTES} or not _raw.endswith(b'\\n'):\n"
+    "    raise SystemExit('invalid corpus sys_path')\n"
+    "_path = json.loads(_raw)\n"
+    "if not isinstance(_path, list) or not all(isinstance(_e, str) and _e and os.path.isabs(_e) for _e in _path):\n"
+    "    raise SystemExit('invalid corpus sys_path')\n"
+    "sys.path[:] = _path\n"
+    "out = os.fdopen(os.dup(1), 'wb')\n"
+    "os.dup2(2, 1)\n"
+    "sys.stdout = open(1, 'w', encoding='utf-8', closefd=False)\n"
+    "from datagrunt.pdf.corpus import _corpus_worker_main\n"
+    "_corpus_worker_main(out)\n"
 )
 
 
@@ -543,12 +550,8 @@ class _CorpusProcPool:
             raise DatagruntPDFError("sys.executable is empty: cannot start corpus worker")
         child, stderr = start_worker([sys.executable, "-I", "-c", _CORPUS_POOL_BOOTSTRAP], own_group=True)
         if child.stdin is not None:
-            try:
-                resolved = [os.path.abspath(entry) if entry else os.getcwd() for entry in sys.path]
-                child.stdin.write((json.dumps(resolved) + "\n").encode("utf-8"))
-                child.stdin.flush()
-            except OSError:
-                pass
+            path_line = (json.dumps(sanitized_sys_path()) + "\n").encode("utf-8")
+            write_with_timeout(child, child.stdin, path_line, _CORPUS_START_S, kill=kill_group)
         return child, stderr, 0
 
     def release(
@@ -695,7 +698,7 @@ def _encode_corpus_request(
 
 def _run_encoded_corpus_request(raw: bytes) -> bytes:
     """Execute one encoded corpus document request inside the child worker and return the reply frame."""
-    req = cast(dict[str, object], json.loads(raw))
+    req = cast(dict[str, object], parse_json(raw, "corpus worker request"))
     opts_raw = cast(dict[str, object], req["options"])
     raw_id = cast(list[int] | None, req.get("identity"))
     item_identity = (
@@ -744,13 +747,25 @@ def _run_encoded_corpus_request(raw: bytes) -> bytes:
 
 def _corpus_worker_main(replies: IO[bytes]) -> None:
     """Child process loop reading document requests on stdin and sending length-prefixed replies."""
+    try:
+        lifetime: Lifetime = apply_memory_cap(MEMORY_CAP_BYTES, _CORPUS_IDLE_LIFETIME_S)
+    except Exception as exc:  # never extract uncapped
+        try:
+            send_message(replies, ERROR + error_reply(exc))
+        except OSError:
+            pass
+        return
     # Bound is generous (+1) so parent-driven retirement closes stdin cleanly before child loop ends
     for _ in range(_MAX_WORKER_DOCS + 1):
+        lifetime.reset(_CORPUS_IDLE_LIFETIME_S)
         raw = read_message(sys.stdin.buffer, MAX_REQUEST_BYTES)
         if raw is None:
             return
         try:
+            lifetime.reset(_CORPUS_DOC_TIMEOUT_S)
             reply = _run_encoded_corpus_request(raw)
+        except MemoryError:
+            os._exit(CAP_EXIT)
         except Exception as exc:  # sent to parent for strict raise; never swallowed
             try:
                 send_message(replies, ERROR + error_reply(exc))
@@ -772,7 +787,7 @@ def _decode_corpus_reply(reply: bytes, target: Path) -> tuple[int, CorpusEntry |
         raise read_error(body, "the corpus worker")
     if tag != _OK_TAG:
         raise DatagruntPDFError("the corpus worker sent an unknown reply tag")
-    msg = _object("corpus_reply", json.loads(body), ("kind", "pid", "data", "warnings"))
+    msg = _object("corpus_reply", parse_json(body, "corpus_reply"), ("kind", "pid", "data", "warnings"))
     for idx, item in enumerate(_array("corpus_reply.warnings", msg["warnings"])):
         if not isinstance(item, str):
             raise ValueError(f"corpus_reply.warnings[{idx}] must be str")
@@ -820,10 +835,7 @@ def _run_in_corpus_worker(
     try:
         if child.stdin is None or child.stdout is None:
             raise DatagruntPDFError("corpus worker pipes are missing")
-        try:
-            send_message(child.stdin, request_bytes)
-        except OSError:
-            pass
+        write_with_timeout(child, child.stdin, request_bytes, _CORPUS_DOC_TIMEOUT_S, framed=True, kill=kill_group)
         reply, expired = next_reply(child, child.stdout, _CORPUS_DOC_TIMEOUT_S, MAX_REQUEST_BYTES, kill=kill_group)
         healthy = reply is not None and not expired
     except (MessageTooLong, DatagruntPDFError) as exc:
@@ -1122,59 +1134,45 @@ def _process_item(
     )
 
 
-def _verified_bundle_doc_raw(root: Path, manifest: _Manifest) -> bytes:
-    """Verify every listed artifact in ``manifest`` (size, regular file, symlink, SHA-256); return ``DOCUMENT_JSON``."""
-    doc_raw = b""
-    for entry in manifest.artifacts:
-        if entry.path == DOCUMENT_JSON:
-            doc_raw = _verified(root, entry, keep=True)
-        else:
-            _verified(root, entry, keep=False)
-    return doc_raw
-
-
 def _reused_entry(
     bundle_dir: Path,
     item: _SourceItem,
     bundle_relpath: str,
     expected_params: dict[str, object],
 ) -> CorpusEntry | None:
-    """Return a ``reused=True`` entry if ``bundle_dir`` holds a valid matching bundle."""
+    """Return a ``reused=True`` entry if ``bundle_dir`` holds a fully verified matching bundle."""
     try:
         root = _bundle_root(bundle_dir)
-        manifest = _read_manifest(root)
+        quick = _read_manifest(root)
+        if (
+            quick.datagrunt_version != datagrunt.__version__
+            or quick.bundle_format_version != BUNDLE_FORMAT_VERSION
+            or quick.image_only_pages is None
+            or quick.source_sha256 != item.sha256
+            or not _same_output_params(quick.extraction_params, expected_params)
+        ):
+            return None
+        manifest, doc = _loaded(root)
         if (
             manifest.datagrunt_version != datagrunt.__version__
             or manifest.bundle_format_version != BUNDLE_FORMAT_VERSION
             or manifest.image_only_pages is None
             or manifest.source_sha256 != item.sha256
             or not _same_output_params(manifest.extraction_params, expected_params)
-        ):
-            return None
-        doc_raw = _verified_bundle_doc_raw(root, manifest)
-        doc_top = _object("document", parse_json(doc_raw, DOCUMENT_JSON), _DOCUMENT_KEYS)
-        _check_format(doc_top, _FORMATS[manifest.bundle_format_version].codec_version)
-        meta = _metadata("metadata", doc_top["metadata"])
-        raw_pages = _array("pages", doc_top["pages"])
-        expected_md = {_page_markdown(p) for p in range(1, meta.page_count + 1)}
-        present_md = {e.path for e in manifest.artifacts if e.path.startswith(_PAGE_MARKDOWN_DIR)}
-        if (
-            meta.doc_id != item.doc_id
-            or meta.source_name != item.source_name
-            or meta.sha256 != manifest.source_sha256
-            or len(raw_pages) != meta.page_count
-            or present_md != expected_md
+            or doc.metadata.doc_id != item.doc_id
+            or doc.metadata.source_name != item.source_name
+            or doc.metadata.sha256 != item.sha256
         ):
             return None
         return CorpusEntry(
-            doc_id=meta.doc_id,
-            source_name=meta.source_name,
-            source_sha256=meta.sha256,
+            doc_id=doc.metadata.doc_id,
+            source_name=doc.metadata.source_name,
+            source_sha256=doc.metadata.sha256,
             bundle_relpath=bundle_relpath,
-            page_count=meta.page_count,
-            integrity_verified=manifest.integrity_verified,
-            degraded_pages=manifest.degraded_pages,
-            image_only_pages=manifest.image_only_pages,
+            page_count=doc.metadata.page_count,
+            integrity_verified=doc.integrity_verified,
+            degraded_pages=doc.degraded_pages,
+            image_only_pages=doc.image_only_pages,
             reused=True,
         )
     except (BundleCorruptError, OSError, ValueError, TypeError):
@@ -1217,15 +1215,16 @@ def _corpus_root(path: object) -> Path:
 
 
 def _read_corpus_manifest_bytes(root: Path) -> bytes:
-    """Read ``corpus_manifest.json`` safely within the asset limit."""
+    """Read ``corpus_manifest.json`` safely within the structured corpus-manifest JSON limit."""
+    limit = min(_MAX_CORPUS_MANIFEST_BYTES, _MAX_ARTIFACT_BYTES)
     descriptor = _opened(root, CORPUS_MANIFEST)
     try:
         _regular(descriptor, CORPUS_MANIFEST)
-        total, _digest, raw = _read_fd(descriptor, _MAX_ARTIFACT_BYTES, keep=True)
+        total, _digest, raw = _read_fd(descriptor, limit, keep=True)
     finally:
         os.close(descriptor)
-    if total > _MAX_ARTIFACT_BYTES:
-        raise BundleCorruptError(f"{CORPUS_MANIFEST}: it is over the {_MAX_ARTIFACT_BYTES}-byte asset limit")
+    if total > limit:
+        raise BundleCorruptError(f"{CORPUS_MANIFEST}: it is over the {limit}-byte manifest limit")
     return raw
 
 

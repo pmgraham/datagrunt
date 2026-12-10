@@ -132,7 +132,7 @@ class TestLaunch:
     def test_the_request_is_json_with_the_callers_sys_path_and_the_workers_key(self):
         payload = json.loads(_process.request_payload("pages", {"pages": [0, 2]}, 1 << 20))
 
-        assert payload == {"sys_path": sys.path, "worker": "pages", "request": {"pages": [0, 2]}}
+        assert payload == {"sys_path": _process.sanitized_sys_path(), "worker": "pages", "request": {"pages": [0, 2]}}
 
     def test_a_request_over_its_bound_is_refused_before_a_worker_starts(self):
         with pytest.raises(ValueError, match=r"the pages request is \d+ bytes, over the 10-byte bound"):
@@ -160,7 +160,9 @@ class TestLaunch:
 
         session = own_group and os.name == "posix"
         piped = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-        assert seen == [((command,), {"start_new_session": session, **piped})]
+        assert seen == [
+            ((command,), {"start_new_session": session, "env": _process.worker_env(own_group=own_group), **piped})
+        ]
         assert _process.reaped(child, 60.0) == 0
         _process.close_pipes(child)
         assert stderr.finish(_process.REAP_TIMEOUT_S) == "started"

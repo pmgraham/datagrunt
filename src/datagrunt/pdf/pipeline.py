@@ -216,7 +216,6 @@ import json
 import os
 import struct
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -225,7 +224,15 @@ from pathlib import Path
 from typing import IO, NamedTuple, get_args
 
 from datagrunt.pdf._memory_cap import ending
-from datagrunt.pdf._options import DPI, MAX_RENDER_PIXELS, MIN_IMAGE_DIMENSION, OcrMode, VisionOptions, _PrerenderCache
+from datagrunt.pdf._options import (
+    DPI,
+    MAX_RENDER_PIXELS,
+    MEMORY_CAP_BYTES,
+    MIN_IMAGE_DIMENSION,
+    OcrMode,
+    VisionOptions,
+    _PrerenderCache,
+)
 from datagrunt.pdf._page_ipc import decode_page_reply
 from datagrunt.pdf._process import (
     MAX_REQUEST_BYTES,
@@ -239,12 +246,14 @@ from datagrunt.pdf._process import (
     read_error,
     reaped,
     request_payload,
-    send_message,
+    sanitized_sys_path,
     start_worker,
     worker_command,
+    write_with_timeout,
 )
 from datagrunt.pdf._source import SourceIdentity, _opened_source, _stream_sha256, check_binding
 from datagrunt.pdf._validate import checked_password, checked_path, choice_str, int_at_least, strict_bool
+from datagrunt.pdf.codec import parse_json
 from datagrunt.pdf.elements import _MAX_ASSET_BYTES, DocumentMetadata, Page, PDFDocument
 from datagrunt.pdf.exceptions import DatagruntPDFError, PDFCorruptError, PDFSourceChangedError
 from datagrunt.pdf.render import _MIN_RENDER_PIXELS, _MIN_TARGET_DPI
@@ -746,38 +755,62 @@ class _Worker:
     child: "subprocess.Popen[bytes]"
     stderr: StderrTail
     started: float  # time.monotonic(), just before it was started
+    memory_cap_bytes: int = MEMORY_CAP_BYTES
+    uses: int = 0
 
+
+_MAX_POOL_CHUNKS = 32
 
 _POOL_BOOTSTRAP = (
-    "import json, os, sys; "
-    "sys.path[:] = json.loads(sys.stdin.buffer.readline()); "
-    "out = os.fdopen(os.dup(1), 'wb'); "
-    "devnull = open(os.devnull, 'wb'); os.dup2(devnull.fileno(), 1); devnull.close(); "
-    "sys.stdout = open(1, 'w', encoding='utf-8', closefd=False); "
-    "from datagrunt.pdf._page_worker import _pool_worker_main; "
-    "_pool_worker_main(out)"
+    "import json, os, sys\n"
+    f"_raw = sys.stdin.buffer.readline({MAX_REQUEST_BYTES + 1})\n"
+    f"if not _raw or len(_raw) > {MAX_REQUEST_BYTES} or not _raw.endswith(b'\\n'):\n"
+    "    raise SystemExit('invalid pool sys_path')\n"
+    "_path = json.loads(_raw)\n"
+    "if not isinstance(_path, list) or not all(isinstance(_e, str) and _e and os.path.isabs(_e) for _e in _path):\n"
+    "    raise SystemExit('invalid pool sys_path')\n"
+    "sys.path[:] = _path\n"
+    "out = os.fdopen(os.dup(1), 'wb')\n"
+    "devnull = open(os.devnull, 'wb')\n"
+    "os.dup2(devnull.fileno(), 1)\n"
+    "devnull.close()\n"
+    "sys.stdout = open(1, 'w', encoding='utf-8', closefd=False)\n"
+    "from datagrunt.pdf._page_worker import _pool_worker_main\n"
+    "_pool_worker_main(out)\n"
 )
 
 
 class PageWorkerPool:
-    """A pool of warm page worker subprocesses reused across documents in a batch."""
+    """A pool of warm page worker subprocesses keyed by ``memory_cap_bytes`` and retired after bounded chunks."""
 
     __slots__ = ("_closed", "_idle", "_lock")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._idle: list[tuple[subprocess.Popen[bytes], StderrTail]] = []
+        self._idle: dict[int, list[tuple[subprocess.Popen[bytes], StderrTail, int]]] = {}
         self._closed = False
 
-    def acquire(self, command: list[str], pages: tuple[int, ...] | None) -> _Worker:
-        """Return a warm idle worker, or start a new persistent page worker if none is available."""
+    def acquire(
+        self, command: list[str], pages: tuple[int, ...] | None, *, memory_cap_bytes: int = MEMORY_CAP_BYTES
+    ) -> _Worker:
+        """Return a warm idle worker for ``memory_cap_bytes``, or start a new persistent page worker."""
+        cap = int_at_least("memory_cap_bytes", memory_cap_bytes, 1)
         with self._lock:
             if self._closed:
                 raise ValueError("PageWorkerPool is closed")
-            while self._idle:
-                child, stderr = self._idle.pop()
-                if child.poll() is None:
-                    return _Worker(pages=pages, child=child, stderr=stderr, started=time.monotonic())
+            bucket = self._idle.get(cap)
+            while bucket:
+                child, stderr, uses = bucket.pop()
+                if uses < _MAX_POOL_CHUNKS and child.poll() is None:
+                    return _Worker(
+                        pages=pages,
+                        child=child,
+                        stderr=stderr,
+                        started=time.monotonic(),
+                        memory_cap_bytes=cap,
+                        uses=uses,
+                    )
+                kill_group(child)
                 close_pipes(child)
                 reaped(child, REAP_TIMEOUT_S)
                 stderr.finish(REAP_TIMEOUT_S)
@@ -786,20 +819,17 @@ class PageWorkerPool:
         child, stderr = start_worker(pool_cmd, own_group=True)
         stdin = child.stdin
         if stdin is not None:
-            try:
-                path = [os.path.abspath(entry) if entry else os.getcwd() for entry in sys.path]
-                stdin.write((json.dumps(path) + "\n").encode("utf-8"))
-                stdin.flush()
-            except OSError:
-                pass
-        return _Worker(pages=pages, child=child, stderr=stderr, started=started)
+            path_line = (json.dumps(sanitized_sys_path()) + "\n").encode("utf-8")
+            write_with_timeout(child, stdin, path_line, _WORKER_START_S, kill=kill_group)
+        return _Worker(pages=pages, child=child, stderr=stderr, started=started, memory_cap_bytes=cap, uses=0)
 
     def release(self, worker: _Worker) -> None:
-        """Return a healthy worker to the idle pool, or reap it if the pool is closed or the worker died."""
-        if worker.child.poll() is None:
+        """Return a healthy worker under its chunk retirement bound to the idle pool, or reap it."""
+        next_uses = worker.uses + 1
+        if next_uses < _MAX_POOL_CHUNKS and worker.child.poll() is None:
             with self._lock:
                 if not self._closed:
-                    self._idle.append((worker.child, worker.stderr))
+                    self._idle.setdefault(worker.memory_cap_bytes, []).append((worker.child, worker.stderr, next_uses))
                     return
         kill_group(worker.child)
         close_pipes(worker.child)
@@ -810,9 +840,9 @@ class PageWorkerPool:
         """Kill and reap all idle workers in the pool."""
         with self._lock:
             self._closed = True
-            idle = list(self._idle)
+            idle = [entry for bucket in self._idle.values() for entry in bucket]
             self._idle.clear()
-        for child, stderr in idle:
+        for child, stderr, _uses in idle:
             close_pipes(child)
             kill_group(child)
             reaped(child, REAP_TIMEOUT_S)
@@ -833,30 +863,19 @@ def _started(command: list[str], pages: tuple[int, ...] | None) -> _Worker:
 
 
 def _send_request(worker: _Worker, payload: bytes) -> None:
-    """Write the worker's request to its stdin and close it.
-
-    A worker that has already died stops reading: its replies then end
-    without its pages, and its exit code and stderr say why.
-    """
+    """Write the worker's request to its stdin under a timeout and close it."""
     stdin = worker.child.stdin
     if stdin is None:
         raise ValueError("the worker's stdin must be a pipe")
-    try:
-        stdin.write(payload)
-        stdin.close()
-    except OSError:  # it died at once: its replies end, and its exit code and stderr say why
-        pass
+    write_with_timeout(worker.child, stdin, payload, _facts_bound_s(), close=True, kill=kill_group)
 
 
 def _send_pool_request(worker: _Worker, raw_json: bytes) -> None:
-    """Write a length-prefixed JSON request to a pooled worker's stdin without closing it."""
+    """Write a length-prefixed JSON request to a pooled worker's stdin under a timeout without closing it."""
     stdin = worker.child.stdin
     if stdin is None:
         raise ValueError("the worker's stdin must be a pipe")
-    try:
-        send_message(stdin, raw_json)
-    except OSError:
-        pass
+    write_with_timeout(worker.child, stdin, raw_json, _facts_bound_s(), framed=True, kill=kill_group)
 
 
 class _Replies:
@@ -961,7 +980,9 @@ class _Chunk:
             with self._lock:
                 if self._stopped:
                     return None
-                worker = self.worker_pool.acquire(self.command, pages)
+                worker = self.worker_pool.acquire(
+                    self.command, pages, memory_cap_bytes=_vision(self.options).memory_cap_bytes
+                )
                 self._worker = worker
                 self.started.append(worker.child.pid)
             _send_pool_request(worker, raw_json)
@@ -1102,10 +1123,12 @@ def _facts_of(message: bytes) -> Facts:
     if message[:1] != _FACTS:
         raise DatagruntPDFError(f"the first page worker sent a reply of kind {message[:1]!r} before its facts")
     try:
-        data = json.loads(message[1:])
+        data = parse_json(message[1:], "page worker facts")
     except ValueError as exc:
         raise DatagruntPDFError(f"the first page worker sent facts that are not JSON: {exc}") from exc
-    count = data.get("page_count") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise DatagruntPDFError(f"the first page worker sent facts without a page count: {data!r}")
+    count = data.get("page_count")
     if type(count) is not int or count < 1:
         raise DatagruntPDFError(f"the first page worker sent facts without a page count: {data!r}")
     title, author = data.get("title"), data.get("author")

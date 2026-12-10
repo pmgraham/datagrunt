@@ -21,6 +21,7 @@ module: every PDF worker imports this model and none makes a frame (#439).
 """
 
 import hashlib
+import os
 import re
 import stat
 import unicodedata
@@ -377,59 +378,67 @@ def _gfm_row(cells: tuple[str, ...]) -> str:
     return "| " + " | ".join("<br>".join(_markdown_literal(cell)) for cell in cells) + " |"
 
 
-def _read_capped(path: Path, cap: int) -> bytes:
-    """Read at most ``cap + 1`` bytes of ``path``: one byte over ``cap`` proves it is too big."""
-    with path.open("rb") as handle:
+_ASSET_OPEN_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _open_regular_asset(path: Path, owner: str) -> tuple[int, os.stat_result]:
+    """Open ``path`` once with ``O_NONBLOCK`` and verify via ``fstat`` that it is a regular file."""
+    try:
+        fd = os.open(path, _ASSET_OPEN_FLAGS)
+    except PermissionError:
+        if path.is_dir():
+            raise DatagruntPDFError(f"{owner}{path} is not a regular file") from None
+        raise
+    except IsADirectoryError as exc:
+        raise DatagruntPDFError(f"{owner}{path} is not a regular file") from exc
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
+            raise DatagruntPDFError(f"{owner}{path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, status
+
+
+def _read_fd_capped(fd: int, cap: int) -> bytes:
+    """Read at most ``cap + 1`` bytes from open descriptor ``fd`` and close it."""
+    with os.fdopen(fd, "rb") as handle:
         return handle.read(cap + 1)
 
 
-def _regular_file_size(path: Path, owner: str) -> int:
-    """Return the size of ``path`` after checking, before any open, that it is a regular file.
-
-    Opening a named pipe blocks until a writer appears, and a device or
-    directory is not an asset, so anything but a regular file (symlinks are
-    followed) is refused without being opened.
-    """
-    status = path.stat()
-    if not stat.S_ISREG(status.st_mode):
-        raise DatagruntPDFError(f"{owner}{path} is not a regular file")
-    return status.st_size
-
-
 def _read_asset_file(path: Path) -> bytes:
-    """Read a regular asset file, refusing anything over ``_MAX_ASSET_BYTES``.
-
-    ``stat()`` rejects a non-regular or oversized file before reading; the
-    capped read keeps the bound even if the file grows between the two calls.
-    """
+    """Read a regular asset file via ``O_NONBLOCK`` open + ``fstat``, refusing anything over ``_MAX_ASSET_BYTES``."""
     limit = _MAX_ASSET_BYTES
-    size = _regular_file_size(path, "")
-    if size > limit:
-        raise DatagruntPDFError(f"{path} is {size} bytes, over the {limit}-byte asset limit")
-    data = _read_capped(path, limit)
+    fd, status = _open_regular_asset(path, "")
+    if status.st_size > limit:
+        os.close(fd)
+        raise DatagruntPDFError(f"{path} is {status.st_size} bytes, over the {limit}-byte asset limit")
+    data = _read_fd_capped(fd, limit)
     if len(data) > limit:
         raise DatagruntPDFError(f"{path} grew past the {limit}-byte asset limit while being read")
     return data
 
 
 def _read_band_files(owner: str, paths: tuple[Path, ...]) -> tuple[bytes, ...]:
-    """Read band files whose combined size stays within ``_MAX_ASSET_BYTES``.
-
-    The bands together are one page image, so the limit bounds their total:
-    every path is checked to be a regular file and its ``stat()`` size summed
-    before any is opened, and each read is capped at the budget left, so the
-    bound holds even if a file grows in between.
-    """
+    """Read band files within ``_MAX_ASSET_BYTES`` using single-open ``O_NONBLOCK`` + ``fstat``."""
     limit = _MAX_ASSET_BYTES
-    total = sum(_regular_file_size(path, f"{owner}: band file ") for path in paths)
-    if total > limit:
-        raise DatagruntPDFError(f"{owner}: band files total {total} bytes, over the {limit}-byte asset limit")
     bands: list[bytes] = []
     remaining = limit
+    total_seen = 0
     for path in paths:
-        band = _read_capped(path, remaining)
+        fd, status = _open_regular_asset(path, f"{owner}: band file ")
+        if total_seen + status.st_size > limit:
+            os.close(fd)
+            raise DatagruntPDFError(
+                f"{owner}: band files total {total_seen + status.st_size} bytes, over the {limit}-byte asset limit"
+            )
+        band = _read_fd_capped(fd, remaining)
         if len(band) > remaining:
             raise DatagruntPDFError(f"{owner}: band files grew past the {limit}-byte asset limit while being read")
+        total_seen += len(band)
         remaining -= len(band)
         bands.append(band)
     return tuple(bands)

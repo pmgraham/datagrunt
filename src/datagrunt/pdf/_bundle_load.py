@@ -30,6 +30,7 @@ from datagrunt.pdf._validate import (
     strict_bool,
 )
 from datagrunt.pdf.codec import (
+    _MAX_JSON_BYTES,
     _array,
     _object,
     contained_path,
@@ -59,12 +60,22 @@ ELEMENTS_JSONL = "json/elements.jsonl"
 DOCUMENT_MARKDOWN = "markdown/document.md"
 _PAGE_MARKDOWN_DIR = "markdown/pages/"
 
-# The most bytes of any one file a load reads (the manifest, an artifact): A1's asset limit.
+# The most bytes of any one binary artifact a load reads: A1's asset limit (1 GiB).
 _MAX_ARTIFACT_BYTES = _MAX_ASSET_BYTES
+# Dedicated structured JSON size caps (generous, configurable): 32 MiB manifest, 128 MiB document.json.
+_MAX_MANIFEST_BYTES = 32 << 20
+_MAX_DOCUMENT_JSON_BYTES = _MAX_JSON_BYTES
+# Aggregate artifact caps to bound manifest expansion and verification I/O.
+_MAX_ARTIFACTS = 100_000
+_MAX_TOTAL_ARTIFACT_BYTES = 16 << 30
 _READ_CHUNK_BYTES = 1 << 20
 # How every bundle file is opened: never through a symlink (O_NOFOLLOW), never blocking on a named pipe
 # (O_NONBLOCK, which a regular file ignores), as bytes (O_BINARY, Windows). Each flag is 0 where it does not exist.
-_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _CLOEXEC
+_OPEN_FLAGS = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | _CLOEXEC
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # A manifest's keys under format 5.0, then under 5.3, which adds image_only_pages after degraded_pages.
 _MANIFEST_KEYS_5_0 = (
     "bundle_format_version",
@@ -244,8 +255,11 @@ def _bundle_root(path: object) -> Path:
 
 
 def _read_manifest(root: Path) -> _Manifest:
-    """The manifest, read within the asset limit and checked; any fault is a BundleCorruptError naming it."""
-    max_bytes = _bundle_attr("_MAX_ARTIFACT_BYTES", _MAX_ARTIFACT_BYTES)
+    """The manifest, read within the manifest JSON cap and checked; any fault is a BundleCorruptError naming it."""
+    max_bytes = min(
+        _bundle_attr("_MAX_MANIFEST_BYTES", _MAX_MANIFEST_BYTES),
+        _bundle_attr("_MAX_ARTIFACT_BYTES", _MAX_ARTIFACT_BYTES),
+    )
     read_fd = _bundle_attr("_read_fd", _read_fd)
     descriptor = _opened(root, MANIFEST)
     try:
@@ -343,13 +357,22 @@ def _image_entries(value: object) -> tuple[_ImageEntry, ...]:
 
 
 def _listed_artifacts(value: object, root: Path) -> tuple[_Artifact, ...]:
-    """The manifest's artifacts: each checked, each path once, the document's JSON and Markdown among them."""
+    """The manifest's artifacts: each checked, each path once, bounded in count and total bytes."""
+    max_artifacts = _bundle_attr("_MAX_ARTIFACTS", _MAX_ARTIFACTS)
+    max_total_bytes = _bundle_attr("_MAX_TOTAL_ARTIFACT_BYTES", _MAX_TOTAL_ARTIFACT_BYTES)
+    raw_items = _array("artifacts", value)
+    if len(raw_items) > max_artifacts:
+        raise ValueError(f"artifacts lists {len(raw_items)} entries, over the {max_artifacts}-artifact limit")
     listed: list[_Artifact] = []
     seen: set[str] = set()
-    for index, item in enumerate(_array("artifacts", value)):
+    total_bytes = 0
+    for index, item in enumerate(raw_items):
         artifact = _artifact_entry(f"artifacts[{index}]", item, root)
         if artifact.path in seen:
             raise ValueError(f"artifacts lists {artifact.path!r} twice")
+        total_bytes += artifact.size
+        if total_bytes > max_total_bytes:
+            raise ValueError(f"artifacts total {total_bytes} bytes, over the {max_total_bytes}-byte limit")
         seen.add(artifact.path)
         listed.append(artifact)
     for required in (DOCUMENT_JSON, ELEMENTS_JSONL, DOCUMENT_MARKDOWN):
@@ -363,7 +386,11 @@ def _artifact_entry(name: str, value: object, root: Path) -> _Artifact:
     data = _object(name, value, _Artifact._fields)
     contained_path(f"{name}.path", data["path"], root)
     size = int_at_least(f"{name}.size", data["size"], 0)
-    if size > max_bytes:
+    if data["path"] == DOCUMENT_JSON:
+        doc_cap = min(_bundle_attr("_MAX_DOCUMENT_JSON_BYTES", _MAX_DOCUMENT_JSON_BYTES), max_bytes)
+        if size > doc_cap:
+            raise ValueError(f"{name} ({data['path']!r}): size {size} is over the {doc_cap}-byte document JSON limit")
+    elif size > max_bytes:
         raise ValueError(f"{name} ({data['path']!r}): size {size} is over the {max_bytes}-byte asset limit")
     return _Artifact(path=data["path"], size=size, sha256=sha256_hex(f"{name}.sha256", data["sha256"]))
 
@@ -378,29 +405,95 @@ def _missing_entry(name: str, value: object) -> _Missing:
     )
 
 
+def _is_reparse_or_symlink(status: os.stat_result) -> bool:
+    """True if ``status`` (from ``lstat``) describes a symlink or Windows reparse point."""
+    if stat.S_ISLNK(status.st_mode):
+        return True
+    attrs = getattr(status, "st_file_attributes", 0)
+    return bool(attrs & _REPARSE_POINT)
+
+
+def _opened_posix_walk(root: Path, relative: str) -> int:
+    """Walk every segment of ``relative`` below ``root`` with ``dir_fd`` + ``O_DIRECTORY | O_NOFOLLOW``."""
+    parts = relative.split("/")
+    try:
+        dir_fd = os.open(root, _DIR_OPEN_FLAGS)
+    except FileNotFoundError as exc:
+        raise BundleCorruptError(f"{relative}: it is missing") from exc
+    except OSError as exc:
+        raise BundleCorruptError(f"{relative}: it cannot be opened: {exc}") from exc
+    try:
+        current = root
+        for part in parts[:-1]:
+            current = current / part
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS | _NOFOLLOW, dir_fd=dir_fd)
+            except FileNotFoundError as exc:
+                raise BundleCorruptError(f"{relative}: it is missing") from exc
+            except OSError as exc:
+                if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and current.is_symlink()):
+                    raise BundleCorruptError(f"{relative}: its directory {part!r} is a symlink") from exc
+                raise BundleCorruptError(f"{relative}: it cannot be opened: {exc}") from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+        leaf = parts[-1]
+        try:
+            return os.open(leaf, _OPEN_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise BundleCorruptError(f"{relative}: it is missing") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP or (current / leaf).is_symlink():
+                raise BundleCorruptError(
+                    f"{relative}: it is a symlink, which a bundle file is never read through"
+                ) from exc
+            raise BundleCorruptError(f"{relative}: it cannot be opened: {exc}") from exc
+    finally:
+        os.close(dir_fd)
+
+
 def _opened(root: Path, relative: str) -> int:
     """A descriptor of the bundle file at ``relative``, opened safely (see the module notes); the caller closes it."""
     try:
         file = contained_path("path", relative, root)
     except ValueError as exc:
         raise BundleCorruptError(f"{relative}: {exc}") from exc
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd:
+        return _opened_posix_walk(root, relative)
     _refuse_symlinked_directories(root, relative)
     try:
-        return os.open(file, _OPEN_FLAGS)
+        before = os.lstat(file)
     except FileNotFoundError as exc:
         raise BundleCorruptError(f"{relative}: it is missing") from exc
     except OSError as exc:
-        if file.is_symlink():
-            raise BundleCorruptError(f"{relative}: it is a symlink, which a bundle file is never read through") from exc
         raise BundleCorruptError(f"{relative}: it cannot be opened: {exc}") from exc
+    if _is_reparse_or_symlink(before):
+        raise BundleCorruptError(f"{relative}: it is a symlink, which a bundle file is never read through")
+    try:
+        descriptor = os.open(file, _OPEN_FLAGS)
+    except FileNotFoundError as exc:
+        raise BundleCorruptError(f"{relative}: it is missing") from exc
+    except OSError as exc:
+        raise BundleCorruptError(f"{relative}: it cannot be opened: {exc}") from exc
+    try:
+        after = os.fstat(descriptor)
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+            raise BundleCorruptError(f"{relative}: it changed while being opened")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
 
 
 def _refuse_symlinked_directories(root: Path, relative: str) -> None:
-    """Refuse a path whose directories below ``root`` include a symlink (O_NOFOLLOW guards only the file)."""
+    """Refuse a path whose directories below ``root`` include a symlink or Windows reparse point."""
     directory = root
     for part in relative.split("/")[:-1]:
         directory = directory / part
-        if directory.is_symlink():
+        try:
+            st = os.lstat(directory)
+        except OSError:
+            continue
+        if _is_reparse_or_symlink(st):
             raise BundleCorruptError(f"{relative}: its directory {part!r} is a symlink")
 
 

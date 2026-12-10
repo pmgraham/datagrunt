@@ -406,7 +406,7 @@ class TestBatchWorker:
 
         assert "pw-6b0d" not in repr(request)
         assert payload == {
-            "sys_path": sys.path,
+            "sys_path": _process.sanitized_sys_path(),
             "worker": "render",
             "request": {
                 "source": "/x.pdf",
@@ -416,6 +416,7 @@ class TestBatchWorker:
                 "timeout_s": 1.5,
                 "colour": True,
                 "without_text": True,
+                "annotations": False,
             },
         }
 

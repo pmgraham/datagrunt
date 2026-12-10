@@ -79,6 +79,7 @@ bound is a status with its reason (:class:`Orientation`,
 :class:`OCRResult`), never an empty success and never an exception.
 """
 
+import ctypes
 import math
 import os
 import re
@@ -87,13 +88,14 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import IO, Literal, NamedTuple, TypeAlias
 
 from PIL import Image, ImageOps
 
 from datagrunt.pdf._executables import trusted_executable
-from datagrunt.pdf._process import REAP_TIMEOUT_S, close_pipes, drained, reaped
+from datagrunt.pdf._process import _WORKER_PGID_ENV, REAP_TIMEOUT_S, close_pipes, drained, reaped, worker_env
 from datagrunt.pdf._validate import (
     choice_str,
     finite_float,
@@ -151,8 +153,45 @@ _MAX_STDOUT_BYTES = 16 << 20
 _READ_CHUNK = 1 << 16
 _VERSION_TIMEOUT_S = 10.0
 _NOT_ON_PATH = "no tesseract in an absolute PATH directory"
-# POSIX: each call is its own session, so a timeout ends a wrapper script's children too.
+# POSIX: each call is its own session outside a worker group, so a timeout ends a wrapper script's children too.
+# Inside a worker group (_WORKER_PGID_ENV=1), tesseract stays in the worker's PGID so kill_group kills it cleanly.
 _OWN_SESSION = sys.platform != "win32"
+
+_PR_SET_PDEATHSIG = 1
+_PRCTL: Callable[[int, int, int, int, int], int] | None = None
+if sys.platform == "linux":
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _prctl_fn = _libc.prctl
+        _prctl_fn.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+        _prctl_fn.restype = ctypes.c_int
+        _PRCTL = _prctl_fn
+    except Exception:
+        _PRCTL = None
+
+
+def _in_worker_group() -> bool:
+    """True when running inside a PDF worker process that owns a POSIX process group."""
+    return os.name == "posix" and os.environ.get(_WORKER_PGID_ENV) == "1"
+
+
+def _use_own_session() -> bool:
+    """True when tesseract should start in its own POSIX session (never inside a worker PGID)."""
+    return bool(_OWN_SESSION and not _in_worker_group())
+
+
+def _pdeathsig_preexec(parent_pid: int) -> Callable[[], None] | None:
+    """Linux preexec_fn setting PR_SET_PDEATHSIG(SIGKILL) with a parent-PID race guard."""
+    prctl = _PRCTL
+    if prctl is None:
+        return None
+
+    def _apply() -> None:
+        prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    return _apply
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -963,21 +1002,24 @@ class _Call(NamedTuple):
 
 
 def _call(argv: list[str], payload: tuple[bytes, ...], timeout_s: float) -> _Call:
-    """Run ``argv`` with ``payload`` on its stdin, killing it (and its session) past ``timeout_s``.
+    """Run ``argv`` with ``payload`` on its stdin, killing it past ``timeout_s``.
 
     tesseract reads all of its stdin before it writes anything, so the
     payload is written, then stdout read (within ``_MAX_STDOUT_BYTES``), in
     this thread; its stderr is drained by a thread of its own into a 4 KiB
     ring, and cannot block it.
     """
+    own_session = _use_own_session()
+    preexec = _pdeathsig_preexec(os.getpid())
     try:
         process = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-            start_new_session=_OWN_SESSION,
+            env=worker_env(for_ocr=True),
+            start_new_session=own_session,
+            preexec_fn=preexec,
         )
     except OSError as exc:
         return _Call("unavailable", f"cannot start tesseract ({argv[0]}): {exc}", b"", "")
@@ -986,7 +1028,7 @@ def _call(argv: list[str], payload: tuple[bytes, ...], timeout_s: float) -> _Cal
     except RuntimeError as exc:
         return _Call("unavailable", f"cannot drain tesseract's stderr ({argv[0]}): {exc}", b"", "")
     expired = threading.Event()
-    timer = threading.Timer(timeout_s, _expire, (process, expired))
+    timer = threading.Timer(timeout_s, _expire, (process, expired, own_session))
     timer.daemon = True
     timer.start()
     fed, stdout = "", None
@@ -998,7 +1040,7 @@ def _call(argv: list[str], payload: tuple[bytes, ...], timeout_s: float) -> _Cal
         timer.cancel()
         timer.join(REAP_TIMEOUT_S)
         if stdout is None:  # past its stdout bound, or this call was interrupted
-            _kill(process)
+            _kill(process, own_session=own_session)
         returncode = reaped(process, REAP_TIMEOUT_S)
         close_pipes(process)
         stderr = errors.finish(REAP_TIMEOUT_S)  # it is reaped: its drain ends
@@ -1045,15 +1087,15 @@ def _bounded_read(stdout: IO[bytes] | None, bound: int) -> bytes | None:
     return None
 
 
-def _expire(process: "subprocess.Popen[bytes]", expired: threading.Event) -> None:
+def _expire(process: "subprocess.Popen[bytes]", expired: threading.Event, own_session: bool = _OWN_SESSION) -> None:
     """The timer's: the call's time is up; kill it."""
     expired.set()
-    _kill(process)
+    _kill(process, own_session=own_session)
 
 
-def _kill(process: "subprocess.Popen[bytes]") -> None:
-    """Kill ``process`` and, on POSIX, everything in its session (its process group)."""
-    if not _OWN_SESSION:
+def _kill(process: "subprocess.Popen[bytes]", *, own_session: bool = _OWN_SESSION) -> None:
+    """Kill ``process`` and, on POSIX when in its own session, its process group."""
+    if not own_session:
         process.kill()
         return
     try:

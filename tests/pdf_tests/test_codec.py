@@ -660,8 +660,8 @@ class TestBytes:
         with pytest.raises(ValueError, match=f"is {len(raw)} bytes, over the {len(raw) - 1}-byte bound"):
             document_from_json_bytes(raw)
 
-    def test_the_bound_is_the_asset_limit(self):
-        assert codec._MAX_JSON_BYTES == 1 << 30
+    def test_the_bound_is_the_structured_json_limit(self):
+        assert codec._MAX_JSON_BYTES == 128 << 20
 
     def test_at_the_bound_is_read(self, monkeypatch):
         raw = document_to_json_bytes(rich_document())
