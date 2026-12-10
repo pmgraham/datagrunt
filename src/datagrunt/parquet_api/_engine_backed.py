@@ -4,6 +4,7 @@ from functools import cached_property
 from typing import ClassVar
 
 from datagrunt.core import ParquetComponents, ParquetEngineFactory
+from datagrunt.core.parquet_io.engines import DEFAULT_MAX_UNCOMPRESSED_BYTES
 
 
 class _ParquetEngineBacked(ParquetComponents):
@@ -15,15 +16,28 @@ class _ParquetEngineBacked(ParquetComponents):
 
     _engine_role: ClassVar[str | None] = None  # "reader" or "writer"
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.normalize_columns = normalize_columns
+        self.max_uncompressed_bytes = max_uncompressed_bytes
         self._read_options = read_options
         super().__init__(filepath)  # validates Parquet extension
 
     @cached_property
     def _engine(self):
         """Build this object's engine once and reuse it (released on GC)."""
-        factory = ParquetEngineFactory(self.filepath, normalize_columns=self.normalize_columns, **self._read_options)
+        factory = ParquetEngineFactory(
+            self.filepath,
+            normalize_columns=self.normalize_columns,
+            max_uncompressed_bytes=self.max_uncompressed_bytes,
+            **self._read_options,
+        )
         if self._engine_role == "reader":
             return factory.create_reader()
         return factory.create_writer()

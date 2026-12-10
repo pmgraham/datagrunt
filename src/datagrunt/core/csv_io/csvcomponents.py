@@ -10,6 +10,7 @@ from pathlib import Path
 
 # local libraries
 from datagrunt.core.csv_io import _compute
+from datagrunt.core.csv_io._compute_python import _capped_lines
 from datagrunt.core.file_io import FileProperties
 
 logger = logging.getLogger(__name__)
@@ -100,10 +101,10 @@ class CSVStringSample:
                 lines = []
                 encoding = FileProperties(self.filepath).DEFAULT_ENCODING
                 with open(self.filepath, "r", encoding=encoding, newline=None, errors="ignore") as f:
-                    for line in f:
+                    for line in _capped_lines(f):
                         stripped = line.strip()
                         if not stripped.startswith("#") and stripped:
-                            lines.append(line)
+                            lines.append(line if line.endswith("\n") else line + "\n")
                             if len(lines) >= self.SAMPLE_ROWS + 1:
                                 break
                 return "".join(lines)
@@ -116,6 +117,7 @@ class CSVStringSample:
             separator=self.delimiter,
             n_rows=self.SAMPLE_ROWS,
             skip_rows=_count_leading_comments(self.filepath),
+            glob=False,
         )
         return df.write_csv(file=None)
 
@@ -137,6 +139,7 @@ class CSVStringSample:
             separator=self.delimiter,
             n_rows=self.SAMPLE_ROWS_BY_QUALITY,
             skip_rows=_count_leading_comments(self.filepath),
+            glob=False,
         )
         # Namespaced internal name avoids clobbering a user column named "null_count".
         null_count_column = "__datagrunt_null_count__"
@@ -368,6 +371,7 @@ class CSVColumns:
             infer_schema=False,
             n_rows=5,
             skip_rows=_count_leading_comments(self.filepath),
+            glob=False,
         )
         return df.columns
 

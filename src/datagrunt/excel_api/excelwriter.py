@@ -6,6 +6,8 @@ from pathlib import Path
 # local libraries
 from datagrunt.core import ExcelEngineProperties
 from datagrunt.core.excel_io import set_excel_export_filename
+from datagrunt.core.excel_io.engines import DEFAULT_MAX_UNCOMPRESSED_BYTES
+from datagrunt.core.file_io._safe_write import atomic_write_empty
 from datagrunt.excel_api._engine_backed import _ExcelEngineBacked
 
 
@@ -23,22 +25,36 @@ class ExcelWriter(_ExcelEngineBacked):
 
     _engine_role = "writer"
 
-    def __init__(self, filepath: str | Path, normalize_columns: bool = False, **read_options) -> None:
+    def __init__(
+        self,
+        filepath: str | Path,
+        normalize_columns: bool = False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ) -> None:
         """Initialize the Excel Writer.
 
         Args:
             filepath (str or Path): Path to the workbook to read.
             normalize_columns (bool): Normalize column names in every file this
                 writer exports. A per-call argument overrides it.
+            max_uncompressed_bytes (int or None): Maximum uncompressed archive
+                budget in bytes (``None`` disables the check).
             **read_options: Polars ``read_excel`` options applied when reading
                 the source before export (per-call options override these).
         """
-        super().__init__(filepath, normalize_columns=normalize_columns, **read_options)
+        super().__init__(
+            filepath,
+            normalize_columns=normalize_columns,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            **read_options,
+        )
 
     def _write_empty_output(self, default_filename, out_filename=None):
         """Write a single 0-byte file for an empty/blank source workbook."""
         filename = set_excel_export_filename(default_filename, out_filename)
-        Path(filename).write_bytes(b"")
+        atomic_write_empty(filename)
 
     def write_csv(
         self,

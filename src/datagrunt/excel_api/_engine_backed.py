@@ -4,6 +4,7 @@ from functools import cached_property
 from typing import ClassVar
 
 from datagrunt.core import ExcelComponents, ExcelEngineFactory
+from datagrunt.core.excel_io.engines import DEFAULT_MAX_UNCOMPRESSED_BYTES
 
 
 class _ExcelEngineBacked(ExcelComponents):
@@ -16,15 +17,27 @@ class _ExcelEngineBacked(ExcelComponents):
 
     _engine_role: ClassVar[str | None] = None  # "reader" or "writer"
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.normalize_columns = normalize_columns
         self._read_options = read_options
-        super().__init__(filepath)  # validates Excel extension
+        super().__init__(filepath, max_uncompressed_bytes=max_uncompressed_bytes)  # validates Excel extension
 
     @cached_property
     def _engine(self):
         """Build this object's engine once and reuse it (released on GC)."""
-        factory = ExcelEngineFactory(self.filepath, normalize_columns=self.normalize_columns, **self._read_options)
+        factory = ExcelEngineFactory(
+            self.filepath,
+            normalize_columns=self.normalize_columns,
+            max_uncompressed_bytes=self.max_uncompressed_bytes,
+            **self._read_options,
+        )
         if self._engine_role == "reader":
             return factory.create_reader()
         return factory.create_writer()

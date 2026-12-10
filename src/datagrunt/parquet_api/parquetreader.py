@@ -8,7 +8,11 @@ import polars as pl
 import pyarrow as pa
 
 # local libraries
-from datagrunt.core.parquet_io.engines import ParquetEngineProperties, resolve_sample_rows
+from datagrunt.core.parquet_io.engines import (
+    DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    ParquetEngineProperties,
+    resolve_sample_rows,
+)
 from datagrunt.parquet_api._engine_backed import _ParquetEngineBacked
 
 
@@ -17,18 +21,33 @@ class ParquetReader(_ParquetEngineBacked):
 
     _engine_role = "reader"
 
-    def __init__(self, filepath: str | Path, normalize_columns: bool = False, **read_options) -> None:
+    def __init__(
+        self,
+        filepath: str | Path,
+        normalize_columns: bool = False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ) -> None:
         """Initialize the Parquet Reader.
 
         Args:
             filepath (str or Path): Path to the Parquet file to read.
             normalize_columns (bool): Normalize column names for every operation
                 on this reader. A per-call ``normalize_columns`` overrides it.
+            max_uncompressed_bytes (int or None): Maximum uncompressed/materialized
+                budget in bytes (``None`` disables the check).
             **read_options: Polars ``read_parquet`` options applied to every read
                 (e.g. ``columns=[...]``, ``n_rows=100``). Per-call options
-                override these. The reserved key ``source`` is not allowed.
+                override these. The reserved keys ``source`` and ``glob`` are not
+                allowed.
         """
-        super().__init__(filepath, normalize_columns=normalize_columns, **read_options)
+        super().__init__(
+            filepath,
+            normalize_columns=normalize_columns,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            **read_options,
+        )
 
     @property
     def db_table(self) -> str:

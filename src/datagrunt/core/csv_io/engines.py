@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from duckdb import DuckDBPyRelation
 
 # local libraries
+from datagrunt.core.csv_io._compute_python import _capped_lines
 from datagrunt.core.csv_io.csvcomponents import (
     CSVColumnNameNormalizer,
     CSVColumns,
@@ -36,6 +37,13 @@ from datagrunt.core.csv_io.protocol import (
 from datagrunt.core.csv_io.protocol import (
     resolve_sample_rows as _resolve_sample_rows,
 )
+from datagrunt.core.file_io._safe_write import (
+    atomic_binary_writer,
+    atomic_staged_path,
+    atomic_text_writer,
+    polars_write_atomic,
+)
+from datagrunt.core.file_io.fileproperties import validate_regular_file
 
 
 def _has_midfile_comments(filepath):
@@ -49,7 +57,7 @@ def _has_midfile_comments(filepath):
     """
     in_leading_block = True
     with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
-        for line in f:
+        for line in _capped_lines(f):
             stripped = line.strip()
             is_comment_or_blank = stripped.startswith("#") or not stripped
             if in_leading_block:
@@ -68,7 +76,8 @@ def _polars_read_csv(filepath, delimiter, truncate_ragged_lines, n_rows=None, **
     ``skip_rows`` skips only the LEADING comment block. Using
     ``comment_prefix`` here would also drop any data row whose first field
     begins with ``#`` (e.g. a hex color like ``#FF0000``), silently losing
-    rows (issue #73).
+    rows (issue #73). ``glob`` is always pinned ``False`` so filenames with
+    wildcard metacharacters never disclose sibling files.
 
     Args:
         filepath: Path to the CSV file.
@@ -82,6 +91,8 @@ def _polars_read_csv(filepath, delimiter, truncate_ragged_lines, n_rows=None, **
         A Polars DataFrame with all columns kept as their raw string values
         (``infer_schema=False``).
     """
+    if kwargs.get("glob"):
+        raise ValueError("glob expansion is disabled for single-file CSV reads.")
     options = {
         "separator": delimiter,
         "truncate_ragged_lines": truncate_ragged_lines,
@@ -90,6 +101,7 @@ def _polars_read_csv(filepath, delimiter, truncate_ragged_lines, n_rows=None, **
         "skip_rows": _count_leading_comments(filepath),
     }
     options.update(kwargs)
+    options["glob"] = False
     return pl.read_csv(filepath, **options)
 
 
@@ -148,10 +160,12 @@ class _DuckDBBackedEngine(ABC):
         self.filepath = Path(filepath)
         self.lenient = lenient
         self.normalize_columns = normalize_columns
+        validate_regular_file(
+            self.filepath,
+            missing_message=CSVEngineProperties.missing_file_message.format(filepath=self.filepath),
+        )
         self.queries = DuckDBQueries(self.filepath, lenient=self.lenient)
         self.db_table = self.queries.database_table_name
-        if not self.filepath.exists():
-            raise FileNotFoundError(CSVEngineProperties.missing_file_message.format(filepath=self.filepath))
 
     def close(self):
         """Close the underlying DuckDB connection.
@@ -565,8 +579,9 @@ class CSVWriterDuckDBEngine(CSVBaseWriterEngine):
         filename = self.queries.set_export_filename(CSVEngineProperties.csv_export_filename, export_filename)
         # COPY executes eagerly on .sql(); the import stays on the cached engine
         # so multi-format export reuses it (released on GC, not per call).
-        self.queries.create_table(normalize_columns)
-        self.queries.connection.sql(self.queries.export_csv_query(filename))
+        with atomic_staged_path(filename) as staged:
+            self.queries.create_table(normalize_columns)
+            self.queries.connection.sql(self.queries.export_csv_query(str(staged)))
 
     def write_excel(self, export_filename=None, normalize_columns=None):
         """
@@ -582,7 +597,8 @@ class CSVWriterDuckDBEngine(CSVBaseWriterEngine):
         """
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.excel_export_filename, export_filename)
-        self.queries.create_table(normalize_columns).pl().write_excel(filename)
+        df = self.queries.create_table(normalize_columns).pl()
+        polars_write_atomic(df, "write_excel", filename)
 
     def write_json(self, export_filename=None, normalize_columns=None):
         """
@@ -595,8 +611,9 @@ class CSVWriterDuckDBEngine(CSVBaseWriterEngine):
         """
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.json_export_filename, export_filename)
-        self.queries.create_table(normalize_columns)
-        self.queries.connection.sql(self.queries.export_json_query(filename))
+        with atomic_staged_path(filename) as staged:
+            self.queries.create_table(normalize_columns)
+            self.queries.connection.sql(self.queries.export_json_query(str(staged)))
 
     def write_json_newline_delimited(self, export_filename=None, normalize_columns=None):
         """
@@ -609,8 +626,9 @@ class CSVWriterDuckDBEngine(CSVBaseWriterEngine):
         """
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.json_newline_export_filename, export_filename)
-        self.queries.create_table(normalize_columns)
-        self.queries.connection.sql(self.queries.export_json_newline_delimited_query(filename))
+        with atomic_staged_path(filename) as staged:
+            self.queries.create_table(normalize_columns)
+            self.queries.connection.sql(self.queries.export_json_newline_delimited_query(str(staged)))
 
     def write_parquet(self, export_filename=None, normalize_columns=None):
         """
@@ -623,8 +641,9 @@ class CSVWriterDuckDBEngine(CSVBaseWriterEngine):
         """
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.parquet_export_filename, export_filename)
-        self.queries.create_table(normalize_columns)
-        self.queries.connection.sql(self.queries.export_parquet_query(filename))
+        with atomic_staged_path(filename) as staged:
+            self.queries.create_table(normalize_columns)
+            self.queries.connection.sql(self.queries.export_parquet_query(str(staged)))
 
 
 class CSVWriterPolarsEngine(CSVBaseWriterEngine):
@@ -661,7 +680,7 @@ class CSVWriterPolarsEngine(CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.csv_export_filename, export_filename)
         df = self._dataframe(normalize_columns)
-        df.write_csv(filename)
+        polars_write_atomic(df, "write_csv", filename)
 
     def write_excel(self, export_filename=None, normalize_columns=None):
         """
@@ -675,7 +694,7 @@ class CSVWriterPolarsEngine(CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.excel_export_filename, export_filename)
         df = self._dataframe(normalize_columns)
-        df.write_excel(filename)
+        polars_write_atomic(df, "write_excel", filename)
 
     def write_json(self, export_filename=None, normalize_columns=None):
         """
@@ -689,7 +708,7 @@ class CSVWriterPolarsEngine(CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.json_export_filename, export_filename)
         df = self._dataframe(normalize_columns)
-        df.write_json(filename)
+        polars_write_atomic(df, "write_json", filename)
 
     def write_json_newline_delimited(self, export_filename=None, normalize_columns=None):
         """
@@ -703,7 +722,7 @@ class CSVWriterPolarsEngine(CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.json_newline_export_filename, export_filename)
         df = self._dataframe(normalize_columns)
-        df.write_ndjson(filename)
+        polars_write_atomic(df, "write_ndjson", filename)
 
     def write_parquet(self, export_filename=None, normalize_columns=None):
         """
@@ -717,7 +736,7 @@ class CSVWriterPolarsEngine(CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.parquet_export_filename, export_filename)
         df = self._dataframe(normalize_columns)
-        df.write_parquet(filename)
+        polars_write_atomic(df, "write_parquet", filename)
 
 
 class _PyArrowEngineMixin:
@@ -1001,8 +1020,8 @@ class CSVWriterPyArrowEngine(_PyArrowEngineMixin, CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.csv_export_filename, export_filename)
         table = self._table(normalize_columns)
-        # Use native PyArrow CSV writer - no dataframe conversion needed
-        pacsv.write_csv(table, filename)
+        with atomic_binary_writer(filename) as fh:
+            pacsv.write_csv(table, fh)
 
     def write_excel(self, export_filename=None, normalize_columns=None):
         """
@@ -1016,7 +1035,7 @@ class CSVWriterPyArrowEngine(_PyArrowEngineMixin, CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.excel_export_filename, export_filename)
         table = self._table(normalize_columns)
-        _arrow_to_polars(table).write_excel(filename)
+        polars_write_atomic(_arrow_to_polars(table), "write_excel", filename)
 
     def write_json(self, export_filename=None, normalize_columns=None):
         """
@@ -1032,7 +1051,7 @@ class CSVWriterPyArrowEngine(_PyArrowEngineMixin, CSVBaseWriterEngine):
         table = self._table(normalize_columns)
         # to_pylist does the Arrow->Python conversion in C, producing the same
         # list-of-dicts the per-row loop built, without the Python-level scan.
-        with open(filename, "w") as f:
+        with atomic_text_writer(filename, encoding="utf-8") as f:
             json.dump(table.to_pylist(), f, indent=4)
 
     def write_json_newline_delimited(self, export_filename=None, normalize_columns=None):
@@ -1049,7 +1068,7 @@ class CSVWriterPyArrowEngine(_PyArrowEngineMixin, CSVBaseWriterEngine):
         table = self._table(normalize_columns)
         # Convert per record batch (C-level) instead of cell-by-cell in Python,
         # while still streaming one line at a time to keep memory bounded.
-        with open(filename, "w") as f:
+        with atomic_text_writer(filename, encoding="utf-8") as f:
             for batch in table.to_batches():
                 for record in batch.to_pylist():
                     f.write(json.dumps(record) + "\n")
@@ -1066,5 +1085,5 @@ class CSVWriterPyArrowEngine(_PyArrowEngineMixin, CSVBaseWriterEngine):
         normalize_columns = _resolve_normalize_columns(self.normalize_columns, normalize_columns)
         filename = self.queries.set_export_filename(CSVEngineProperties.parquet_export_filename, export_filename)
         table = self._table(normalize_columns)
-        # Use native PyArrow Parquet writer - no dataframe conversion needed
-        pq.write_table(table, filename)
+        with atomic_binary_writer(filename) as fh:
+            pq.write_table(table, fh)

@@ -1,11 +1,12 @@
 """Polars/calamine-backed engines for the Excel subsystem."""
 
 # standard library
+import os
 import re
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Optional
 
 # third party libraries
 import polars as pl
@@ -14,10 +15,19 @@ import xlsxwriter
 # local libraries
 from datagrunt.core.databases.databases import private_in_memory_connection
 from datagrunt.core.excel_io.excelcomponents import (
+    DEFAULT_MAX_UNCOMPRESSED_BYTES,
     ExcelComponents,
+    check_excel_uncompressed_budget,
     excel_table_name,
     normalize_excel_columns,
     resolve_sheet,
+    validate_excel_uncompressed_budget,
+)
+from datagrunt.core.file_io._safe_write import (
+    atomic_staged_path,
+    polars_write_atomic,
+    reject_symlink_destination,
+    validate_export_filename,
 )
 
 
@@ -83,17 +93,32 @@ class ExcelReaderEngine:
     Constructor options are defaults; per-call options merge over them.
     """
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.filepath = Path(filepath)
         self.normalize_columns = normalize_columns
+        self.max_uncompressed_bytes = validate_excel_uncompressed_budget(max_uncompressed_bytes)
         self._read_options = read_options
-        self._components = ExcelComponents(self.filepath)
-        self._frame_cache = {}
-        self._connection = None
+        self._components = ExcelComponents(self.filepath, max_uncompressed_bytes=self.max_uncompressed_bytes)
+        self._frame_cache: dict[Any, pl.DataFrame] = {}
+        self._connection: Any = None
+        self._budget_checked = False
+
+    def _ensure_budget(self) -> None:
+        if not self._budget_checked:
+            check_excel_uncompressed_budget(self.filepath, self.max_uncompressed_bytes)
+            self._budget_checked = True
 
     @property
     def sheets(self):
         """Worksheet names in workbook order."""
+        self._ensure_budget()
         return self._components.sheets
 
     @cached_property
@@ -113,6 +138,7 @@ class ExcelReaderEngine:
 
     def _read_sheet(self, sheet, normalize_columns, read_options):
         """Return the cached frame for (sheet, normalize, read_options)."""
+        self._ensure_budget()
         resolved_normalize = _resolve_normalize(self.normalize_columns, normalize_columns)
         merged_options = self._merge_read_options(read_options)
         name = resolve_sheet(self.sheets, sheet)
@@ -128,11 +154,26 @@ class ExcelReaderEngine:
     def get_sample(self, sheet=None, normalize_columns=None, n_rows=None, **read_options):
         """Return the leading sample rows of a sheet as a Polars frame.
 
-        ``n_rows`` is the sample size (default 20). It is consumed here, not
-        forwarded to ``read_excel`` — pass row limits for full reads via
-        ``to_dataframe(read_options={"n_rows": ...})`` instead.
+        Pushes ``n_rows`` down into ``pl.read_excel`` via ``read_options`` when
+        the full sheet is not already cached, avoiding full materialization for
+        small samples.
         """
         sample_rows = resolve_sample_rows(n_rows, ExcelEngineProperties.dataframe_sample_rows)
+        self._ensure_budget()
+        resolved_normalize = _resolve_normalize(self.normalize_columns, normalize_columns)
+        merged_options = self._merge_read_options(read_options)
+        name = resolve_sheet(self.sheets, sheet)
+        full_key = (name, resolved_normalize, _freeze(merged_options))
+        if full_key in self._frame_cache:
+            return self._frame_cache[full_key].head(sample_rows)
+
+        if merged_options.get("engine") in (None, "calamine"):
+            inner_opts = dict(merged_options.get("read_options") or {})
+            existing_n = inner_opts.get("n_rows")
+            if existing_n is None or sample_rows < existing_n:
+                inner_opts["n_rows"] = sample_rows
+            sample_call_options = {**read_options, "read_options": inner_opts}
+            return self._read_sheet(sheet, normalize_columns, sample_call_options).head(sample_rows)
         return self._read_sheet(sheet, normalize_columns, read_options).head(sample_rows)
 
     def to_dataframe(self, sheet=None, normalize_columns=None, **read_options):
@@ -161,7 +202,7 @@ class ExcelReaderEngine:
         """
         df = self._read_sheet(sheet, normalize_columns, read_options)
         if self._connection is None:
-            self._connection = private_in_memory_connection()
+            self._connection = private_in_memory_connection(disable_external_access=True, lock_configuration=True)
         self._connection.register(self.db_table, df.to_arrow())
         return self._connection.sql(sql_query)
 
@@ -173,19 +214,13 @@ class ExcelReaderEngine:
 
 
 def set_excel_export_filename(default_filename, export_filename=None):
-    """Return ``export_filename`` if provided (non-blank), else the default.
+    """Return validated ``export_filename`` if provided, else the default.
 
     Raises:
-        ValueError: If ``export_filename`` is a non-``None`` empty/whitespace string.
+        ValueError: If ``export_filename`` is blank, contains NUL bytes, uses
+            a URI scheme, or does not name a file.
     """
-    if export_filename is not None:
-        if not export_filename.strip():
-            raise ValueError(
-                f"out_filename must not be empty or whitespace-only; "
-                f"got {export_filename!r}. Pass None to use the default."
-            )
-        return export_filename
-    return default_filename
+    return validate_export_filename(default_filename, export_filename, param_name="out_filename")
 
 
 def sanitize_sheet_for_filename(sheet_name):
@@ -205,10 +240,22 @@ class ExcelWriterEngine:
         "excel": ("excel_export_filename", "write_excel"),
     }
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.filepath = Path(filepath)
         self.normalize_columns = normalize_columns
-        self._reader = ExcelReaderEngine(self.filepath, normalize_columns=normalize_columns, **read_options)
+        self._reader = ExcelReaderEngine(
+            self.filepath,
+            normalize_columns=normalize_columns,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            **read_options,
+        )
 
     @property
     def sheets(self):
@@ -226,16 +273,17 @@ class ExcelWriterEngine:
         return str(base.with_name(f"{base.stem}_{token}{base.suffix}"))
 
     def _write_one(self, fmt, df, filename):
-        """Write a single Polars frame in ``fmt`` to ``filename``."""
+        """Write a single Polars frame in ``fmt`` to ``filename`` atomically."""
         _, writer_method = self._SINGLE_TABLE_WRITERS[fmt]
-        getattr(df, writer_method)(filename)
+        polars_write_atomic(df, writer_method, filename)
 
     def _write_all_sheets_excel(self, filename, normalize_columns, read_options):
-        """Write every sheet into one multi-tab .xlsx workbook."""
-        with xlsxwriter.Workbook(filename) as workbook:
-            for name in self.sheets:
-                df = self._reader.to_dataframe(name, normalize_columns, **read_options)
-                df.write_excel(workbook=workbook, worksheet=name)
+        """Write every sheet into one multi-tab .xlsx workbook atomically."""
+        with atomic_staged_path(filename) as staged:
+            with xlsxwriter.Workbook(str(staged)) as workbook:
+                for name in self.sheets:
+                    df = self._reader.to_dataframe(name, normalize_columns, **read_options)
+                    df.write_excel(workbook=workbook, worksheet=name)
 
     def _write(self, fmt, out_filename, sheet, all_sheets, normalize_columns, read_options):
         """Shared dispatch for all public write_* methods."""
@@ -248,9 +296,19 @@ class ExcelWriterEngine:
             self._write_all_sheets_excel(base, normalize_columns, read_options)
             return
         if all_sheets:
-            for name in self.sheets:
+            targets = [(name, self._per_sheet_filename(base, name)) for name in self.sheets]
+            seen: dict[str, str] = {}
+            for name, dest in targets:
+                key = os.path.normcase(os.path.normpath(dest))
+                if key in seen:
+                    raise ValueError(
+                        f"Per-sheet export filename collision: sheets {seen[key]!r} and {name!r} both map to {dest!r}."
+                    )
+                seen[key] = name
+                reject_symlink_destination(Path(dest))
+            for name, dest in targets:
                 df = self._reader.to_dataframe(name, normalize_columns, **read_options)
-                self._write_one(fmt, df, self._per_sheet_filename(base, name))
+                self._write_one(fmt, df, dest)
             return
         df = self._reader.to_dataframe(sheet, normalize_columns, **read_options)
         self._write_one(fmt, df, base)
