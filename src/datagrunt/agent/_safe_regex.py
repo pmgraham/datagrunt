@@ -145,27 +145,19 @@ def _make_class_pred(
 ) -> Callable[[str], bool]:
     if ignore_case:
         folded_chars = frozenset(c.casefold() for c in chars)
-        folded_ranges = tuple(
-            (min(ord(chr(lo).lower()), ord(chr(lo).upper())), max(ord(chr(hi).lower()), ord(chr(hi).upper())))
-            for lo, hi in ranges
-        )
 
         def _match_ic(c: str) -> bool:
             cf = c.casefold()
             matched = cf in folded_chars
             if not matched and ranges:
-                c_lo = ord(c.lower())
-                c_hi = ord(c.upper())
+                candidates = [ord(c)]
+                for variant in (c.lower(), c.upper(), cf):
+                    if len(variant) == 1:
+                        candidates.append(ord(variant))
                 for lo, hi in ranges:
-                    if lo <= c_lo <= hi or lo <= c_hi <= hi:
+                    if any(lo <= code <= hi for code in candidates):
                         matched = True
                         break
-                if not matched and folded_ranges:
-                    code = ord(c)
-                    for lo, hi in ranges:
-                        if lo <= code <= hi:
-                            matched = True
-                            break
             if not matched and shorthands:
                 matched = any(fn(c) for fn in shorthands)
             return (not matched) if negated else matched
@@ -609,10 +601,14 @@ class _CompiledNFA:
                     cached_closed = self._close(raw, text, pos, n, steps)
                     if len(close_cache) < _MAX_CACHE_ENTRIES:
                         close_cache[raw] = cached_closed
+                else:
+                    steps[0] += 1
                 active = cached_closed
             else:
                 active = self._close(raw, text, pos, n, steps)
 
+            if steps[0] > _MAX_STEP_BUDGET:
+                raise UnsafeRegexError("Regex evaluation exceeded step safety budget")
             if active & accept_bit:
                 return True
             if pos == n:

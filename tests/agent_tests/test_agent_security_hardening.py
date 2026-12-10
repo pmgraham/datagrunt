@@ -134,8 +134,20 @@ class TestAgentSchemaRegexHardening:
         assert safe_regex_search(r"^a{2,x}$", "a{2,x}") is True
         assert safe_regex_search(r"^[\n\x41\u0042\b\-\d]+$", "\nAB\b-9") is True
         assert safe_regex_search(r"^[\d-a]+$", "3-a") is True
+        # Multi-character Unicode case mappings (e.g. ß -> SS, İ -> i\u0307) must never crash with TypeError.
+        assert safe_regex_search(r"(?i)[a-z]", "ß") is False
+        assert safe_regex_search(r"(?i)[a-z]", "\u0130") is False
+        assert safe_regex_search(r"(?i)[ß-ÿ]", "a") is False
+        assert safe_regex_search(r"(?i)[ß-ÿ]", "ß") is True
         with pytest.raises(UnsafeRegexError):
             compile_safe_regex(123)  # type: ignore[arg-type]
+
+    def test_step_budget_enforced_even_for_assertion_only_patterns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import datagrunt.agent._safe_regex as safe_re
+
+        monkeypatch.setattr(safe_re, "_MAX_STEP_BUDGET", 5)
+        with pytest.raises(UnsafeRegexError, match="step safety budget"):
+            safe_regex_search(r"\b\B", "a" * 20)
 
     def test_overlong_input_fails_closed_instead_of_skipping_pattern(self) -> None:
         schema = {"type": "object", "properties": {"code": {"type": "string", "pattern": r"^[A-Z]+$"}}}
