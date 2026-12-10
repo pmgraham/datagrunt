@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from typing import Any
 
@@ -9,6 +10,7 @@ import duckdb
 import pyarrow as pa
 
 from datagrunt.mcp._json import json_safe_value
+from datagrunt.mcp.config import DEFAULT_MAX_SQL_RESULT_BYTES, SQL_MEMORY_RE
 from datagrunt.mcp.exceptions import UnsafeSQLError
 
 __all__ = [
@@ -324,6 +326,15 @@ def _deduplicate_columns(raw_columns: list[str]) -> list[str]:
     return result
 
 
+def _value_definitely_exceeds_budget(val: Any, limit: int) -> bool:
+    """Fast pre-check before JSON/base64 serialization for huge string/binary cells."""
+    if isinstance(val, str):
+        return len(val) > limit
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return len(val) > limit
+    return False
+
+
 def execute_readonly_sql(
     table_name: str,
     arrow_table: pa.Table,
@@ -331,6 +342,7 @@ def execute_readonly_sql(
     *,
     max_rows: int,
     max_memory: str = "512MB",
+    max_result_bytes: int = DEFAULT_MAX_SQL_RESULT_BYTES,
     timeout_s: float = 30.0,
     alias: str = "data",
 ) -> dict[str, Any]:
@@ -338,11 +350,22 @@ def execute_readonly_sql(
 
     Uses DuckDB's own parser (``conn.extract_statements``) to verify single-statement
     read-only ``StatementType`` and executes the parsed statement object directly,
-    guarded by a ``threading.Timer`` calling ``conn.interrupt()`` after ``timeout_s``.
+    guarded by a ``threading.Timer`` calling ``conn.interrupt()`` after ``timeout_s``
+    and a cumulative serialized JSON byte cap ``max_result_bytes``.
     """
     cleaned_sql = validate_readonly_sql(sql)
     if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
         raise ValueError(f"max_rows must be a positive integer, got {max_rows!r}")
+    if not isinstance(max_memory, str) or not SQL_MEMORY_RE.match(max_memory):
+        raise ValueError(f"max_memory must match '<positive int>(KB|MB|GB)' (e.g. '512MB'), got {max_memory!r}")
+    if isinstance(max_result_bytes, bool) or not isinstance(max_result_bytes, int) or max_result_bytes < 1:
+        raise ValueError(f"max_result_bytes must be a positive integer, got {max_result_bytes!r}")
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not (0.01 <= float(timeout_s) <= 300.0)
+    ):
+        raise ValueError(f"timeout_s must be between 0.01 and 300.0 seconds, got {timeout_s!r}")
 
     conn = duckdb.connect(":memory:")
     timer: threading.Timer | None = None
@@ -398,7 +421,33 @@ def execute_readonly_sql(
             cursor = conn.execute(stmt)
             description = cursor.description or []
             columns = _deduplicate_columns([col[0] for col in description])
-            raw_rows = cursor.fetchmany(max_rows + 1)
+            cumulative_bytes = len(json.dumps(columns, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 2
+            rows: list[dict[str, Any]] = []
+            truncated = False
+
+            while True:
+                raw_row = cursor.fetchone()
+                if raw_row is None:
+                    break
+                if len(rows) >= max_rows:
+                    truncated = True
+                    break
+                if any(_value_definitely_exceeds_budget(val, max_result_bytes) for val in raw_row):
+                    if not rows:
+                        raise UnsafeSQLError(f"SQL query result exceeds max_result_bytes ({max_result_bytes} bytes)")
+                    truncated = True
+                    break
+                safe_row = {col: json_safe_value(val) for col, val in zip(columns, raw_row)}
+                row_bytes = len(json.dumps(safe_row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + (
+                    1 if rows else 0
+                )
+                if cumulative_bytes + row_bytes > max_result_bytes:
+                    if not rows:
+                        raise UnsafeSQLError(f"SQL query result exceeds max_result_bytes ({max_result_bytes} bytes)")
+                    truncated = True
+                    break
+                cumulative_bytes += row_bytes
+                rows.append(safe_row)
         except duckdb.InterruptException as exc:
             if timed_out:
                 raise UnsafeSQLError(f"SQL query timed out after {timeout_s:g}s") from exc
@@ -410,11 +459,6 @@ def execute_readonly_sql(
             first_line = str(exc).splitlines()[0] if str(exc) else "SQL execution failed"
             raise UnsafeSQLError(f"SQL error: {first_line}") from exc
 
-        truncated = len(raw_rows) > max_rows
-        if truncated:
-            raw_rows = raw_rows[:max_rows]
-
-        rows = [{col: json_safe_value(val) for col, val in zip(columns, row)} for row in raw_rows]
         return {
             "table_name": table_name,
             "alias": alias,

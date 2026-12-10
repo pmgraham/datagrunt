@@ -14,11 +14,11 @@ from __future__ import annotations
 import copy
 import functools
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from datagrunt.agent._safe_regex import UnsafeRegexError, safe_regex_search
 from datagrunt.agent.types import Dialect
 
 __all__ = [
@@ -517,12 +517,17 @@ def _validate_value(
         if isinstance(max_len, int) and len(value) > max_len:
             errors.append(f"field '{path}' length {len(value)} > maxLength {max_len}")
         pattern = schema.get("pattern")
-        if isinstance(pattern, str) and len(value) <= _MAX_PATTERN_INPUT_LEN:
-            try:
-                if re.search(pattern, value) is None:
-                    errors.append(f"field '{path}' does not match pattern {pattern!r}")
-            except re.error:
-                pass
+        if isinstance(pattern, str):
+            if len(value) > _MAX_PATTERN_INPUT_LEN:
+                errors.append(
+                    f"field '{path}' length {len(value)} exceeds max pattern validation length {_MAX_PATTERN_INPUT_LEN}"
+                )
+            else:
+                try:
+                    if not safe_regex_search(pattern, value):
+                        errors.append(f"field '{path}' does not match pattern {pattern!r}")
+                except UnsafeRegexError as exc:
+                    errors.append(f"field '{path}' has invalid or unsafe pattern {pattern!r}: {exc}")
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum = schema.get("minimum")

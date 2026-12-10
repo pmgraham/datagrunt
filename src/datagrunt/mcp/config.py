@@ -16,21 +16,28 @@ __all__ = [
     "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_MAX_ROWS",
     "DEFAULT_MAX_SQL_MEMORY",
+    "DEFAULT_MAX_SQL_RESULT_BYTES",
     "DEFAULT_RATE_LIMIT_RPM",
     "DEFAULT_SQL_TIMEOUT_S",
     "HTTPSettings",
+    "MAX_ALLOWED_OFFSET",
+    "MAX_ALLOWED_SQL_RESULT_BYTES",
     "MCPServerConfig",
     "MIN_AUTH_TOKEN_LENGTH",
+    "SQL_MEMORY_RE",
     "is_loopback_host",
 ]
 
 DEFAULT_MAX_ROWS = 200
 MAX_ALLOWED_ROWS = 10_000
+MAX_ALLOWED_OFFSET = 100_000
 DEFAULT_MAX_CHARS = 100_000
 MIN_ALLOWED_CHARS = 1_000
 MAX_ALLOWED_CHARS = 1_000_000
 DEFAULT_MAX_FILE_BYTES = 250 * 1024 * 1024
 DEFAULT_MAX_SQL_MEMORY = "512MB"
+DEFAULT_MAX_SQL_RESULT_BYTES = 4 * 1024 * 1024
+MAX_ALLOWED_SQL_RESULT_BYTES = 50 * 1024 * 1024
 DEFAULT_SQL_TIMEOUT_S = 30.0
 DEFAULT_MAX_CONCURRENT_TOOLS = 8
 DEFAULT_RATE_LIMIT_RPM = 120
@@ -38,6 +45,7 @@ DEFAULT_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 MIN_AUTH_TOKEN_LENGTH = 16
 
 _SQL_MEMORY_RE = re.compile(r"^[1-9][0-9]{0,5}(KB|MB|GB)$")
+SQL_MEMORY_RE = _SQL_MEMORY_RE
 
 
 def _require_int_range(name: str, value: object, *, minimum: int, maximum: int | None = None) -> int:
@@ -98,6 +106,9 @@ class HTTPSettings:
     json_response: bool = False
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    allow_unrestricted_hosts: bool = False
+    trust_proxy_headers: bool = False
+    trusted_proxies: tuple[str, ...] = ()
     rate_limit_rpm: int = DEFAULT_RATE_LIMIT_RPM
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
 
@@ -117,6 +128,8 @@ class HTTPSettings:
                     f"http.auth_token must be at least {MIN_AUTH_TOKEN_LENGTH} characters long for adequate entropy"
                 )
         _require_bool("http.allow_insecure_no_auth", self.allow_insecure_no_auth)
+        _require_bool("http.allow_unrestricted_hosts", self.allow_unrestricted_hosts)
+        _require_bool("http.trust_proxy_headers", self.trust_proxy_headers)
         _require_bool("http.stateless_http", self.stateless_http)
         _require_bool("http.json_response", self.json_response)
         _require_int_range("http.rate_limit_rpm", self.rate_limit_rpm, minimum=0, maximum=100_000)
@@ -130,6 +143,20 @@ class HTTPSettings:
         object.__setattr__(
             self, "allowed_origins", tuple(str(o).strip() for o in self.allowed_origins if str(o).strip())
         )
+        cleaned_proxies = tuple(str(p).strip() for p in self.trusted_proxies if str(p).strip())
+        for proxy in cleaned_proxies:
+            try:
+                ipaddress.ip_network(proxy, strict=False)
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"http.trusted_proxies entry {proxy!r} must be a valid IP address or CIDR network"
+                ) from exc
+        if self.trust_proxy_headers and not cleaned_proxies:
+            raise ConfigurationError(
+                "http.trusted_proxies must specify at least one trusted proxy IP or CIDR when "
+                "http.trust_proxy_headers=True"
+            )
+        object.__setattr__(self, "trusted_proxies", cleaned_proxies)
 
     def validate_for_hosting(self) -> None:
         """Fail closed when binding non-loopback without authentication."""
@@ -152,6 +179,7 @@ class MCPServerConfig:
     max_chars: int = DEFAULT_MAX_CHARS
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_sql_memory: str = DEFAULT_MAX_SQL_MEMORY
+    max_sql_result_bytes: int = DEFAULT_MAX_SQL_RESULT_BYTES
     sql_timeout_s: float = DEFAULT_SQL_TIMEOUT_S
     max_concurrent_tools: int = DEFAULT_MAX_CONCURRENT_TOOLS
     pdf_sandbox: bool = True
@@ -184,6 +212,12 @@ class MCPServerConfig:
             raise ConfigurationError(
                 f"max_sql_memory must match '<positive int>(KB|MB|GB)' (e.g. '512MB'), got {self.max_sql_memory!r}"
             )
+        _require_int_range(
+            "max_sql_result_bytes",
+            self.max_sql_result_bytes,
+            minimum=1024,
+            maximum=MAX_ALLOWED_SQL_RESULT_BYTES,
+        )
         if (
             isinstance(self.sql_timeout_s, bool)
             or not isinstance(self.sql_timeout_s, (int, float))
