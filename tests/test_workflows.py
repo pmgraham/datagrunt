@@ -856,6 +856,49 @@ def broken_syntax(
     assert any("syntax error" in err.lower() for err in mixed_errors)
 
 
+def test_antigravity_workflow_accepts_bare_api_signature_fences() -> None:
+    mod = _load_antigravity_workflow_module()
+
+    valid_signatures = """
+```python
+ExcelReader(filepath, *, normalize_columns=False, max_uncompressed_bytes=512 * 1024 * 1024, **read_options)
+```
+
+```python
+ParquetReader(
+    filepath: str | Path,
+    /,
+    *,
+    normalize_columns: bool = False,
+    max_uncompressed_bytes: int | None = 512 * 1024 * 1024,
+    **read_options,
+) -> ParquetReader
+```
+
+```python
+CSVReader.from_path(filepath, *, lenient=False)
+```
+"""
+    assert mod.validate_generated_markdown(valid_signatures) == []
+
+    invalid_signatures = """
+```python
+ExcelReader(filepath, * = 1)
+```
+
+```python
+ExcelReader(filepath, *, normalize_columns=False
+```
+
+```python
+if (x, *, y)
+```
+"""
+    invalid_errors = mod.validate_generated_markdown(invalid_signatures)
+    assert len(invalid_errors) == 3
+    assert all("syntax error" in err.lower() for err in invalid_errors)
+
+
 def test_antigravity_workflow_hardened_instructions_and_run_agent_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
