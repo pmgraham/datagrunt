@@ -668,7 +668,41 @@ class TestFunctionalParity:
         ).png_bytes()
         assert draw_annot_fast == draw_annot_sand
 
-        # 3. Full vision OCR parity on annotated page and JBIG2 text scan when tesseract is installed
+        # 3. Build a real JBIG2 text scan and verify render parity unconditionally (and OCR parity with tesseract)
+        from PIL import Image
+
+        from pdf_tests.test_ocr_scans import LINES
+        from pdf_tests.test_ocr_scans import rendered as rendered_scan
+
+        digital_scan = build_pdf(tmp_path / "digital_scan.pdf", [PageSpec(items=LINES)])
+        scan_page = rendered_scan(digital_scan)
+        scan_gray = Image.frombytes("L", (scan_page.px_width, scan_page.px_height), scan_page.pixels)
+        scan_bilevel = scan_gray.point(lambda value: 255 if value > 160 else 0).convert("1")
+        scan_content = b"q 612 0 0 792 0 0 cm /Im Do Q"
+        jbig2_scan_data = jbig2(scan_bilevel)
+        jbig2_text_pdf = hand_written_pdf(
+            tmp_path / "jbig2_scan.pdf",
+            [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+                b"/Resources << /XObject << /Im 5 0 R >> >> >>",
+                b"<< /Length %d >>\nstream\n%s\nendstream" % (len(scan_content), scan_content),
+                b"<< /Type /XObject /Subtype /Image %s /Length %d >>\nstream\n"
+                % (jbig2_entries(*scan_bilevel.size), len(jbig2_scan_data))
+                + jbig2_scan_data
+                + b"\nendstream",
+            ],
+        )
+        draw_jbig2_text_fast = _loaders.PageDraw(
+            source=jbig2_text_pdf, page_index=0, dpi=150, width_pt=612.0, height_pt=792.0, sandbox=False
+        ).png_bytes()
+        draw_jbig2_text_sand = _loaders.PageDraw(
+            source=jbig2_text_pdf, page_index=0, dpi=150, width_pt=612.0, height_pt=792.0, sandbox=True
+        ).png_bytes()
+        assert draw_jbig2_text_fast == draw_jbig2_text_sand
+
+        # 4. Full vision OCR parity on annotated page and JBIG2 text scan when tesseract is installed
         if ocr.tesseract_available():
             annot_doc_fast = extract_document(annot_pdf, ocr="always", dpi=150, vision_dpi=150, sandbox=False)
             annot_doc_sand = extract_document(annot_pdf, ocr="always", dpi=150, vision_dpi=150, sandbox=True)
@@ -678,15 +712,6 @@ class TestFunctionalParity:
             assert "9421" in annot_doc_fast.to_markdown()
             assert "9421" in annot_doc_sand.to_markdown()
 
-            from pdf_tests.test_ocr_scans import LINES
-            from pdf_tests.test_ocr_scans import rendered as rendered_scan
-
-            scan_img = rendered_scan(LINES)
-            jbig2_text_pdf = xobject_page(
-                tmp_path / "jbig2_scan",
-                jbig2(scan_img),
-                jbig2_entries(*scan_img.size),
-            )
             jbig2_doc_fast = extract_document(jbig2_text_pdf, ocr="always", dpi=150, vision_dpi=150, sandbox=False)
             jbig2_doc_sand = extract_document(jbig2_text_pdf, ocr="always", dpi=150, vision_dpi=150, sandbox=True)
             assert jbig2_doc_fast.to_markdown() == jbig2_doc_sand.to_markdown()
@@ -758,3 +783,448 @@ class TestAdditionalHardeningBoundaries:
         ]
         with pytest.raises(ValueError, match="over the 2-artifact limit"):
             _bundle_load._listed_artifacts(items, tmp_path)
+
+    def test_bundle_load_artifact_total_and_document_json_caps(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from datagrunt.pdf import _bundle_load, bundle
+
+        monkeypatch.setattr(bundle, "_MAX_DOCUMENT_JSON_BYTES", 50)
+        with pytest.raises(ValueError, match="document JSON limit"):
+            _bundle_load._artifact_entry(
+                "artifacts[0]",
+                {"path": "json/document.json", "size": 51, "sha256": "a" * 64},
+                tmp_path,
+            )
+
+        monkeypatch.setattr(bundle, "_MAX_DOCUMENT_JSON_BYTES", 1024)
+        monkeypatch.setattr(bundle, "_MAX_TOTAL_ARTIFACT_BYTES", 100)
+        items = [
+            {"path": "json/document.json", "size": 60, "sha256": "a" * 64},
+            {"path": "json/elements.jsonl", "size": 50, "sha256": "b" * 64},
+            {"path": "markdown/document.md", "size": 10, "sha256": "c" * 64},
+        ]
+        with pytest.raises(ValueError, match="over the 100-byte limit"):
+            _bundle_load._listed_artifacts(items, tmp_path)
+
+    def test_bundle_load_reparse_and_non_dirfd_fallback_paths(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from types import SimpleNamespace
+
+        from datagrunt.pdf import BundleCorruptError, _bundle_load
+
+        regular = tmp_path / "regular.txt"
+        regular.write_bytes(b"ok")
+        assert _bundle_load._is_reparse_or_symlink(os.lstat(regular)) is False
+        fake_reparse = SimpleNamespace(
+            st_mode=os.lstat(regular).st_mode, st_file_attributes=_bundle_load._REPARSE_POINT
+        )
+        assert _bundle_load._is_reparse_or_symlink(fake_reparse) is True  # type: ignore[arg-type]
+
+        # Exercise POSIX walk error paths when root/intermediate/leaf fail.
+        if os.name == "posix":
+            with pytest.raises(BundleCorruptError, match="is missing"):
+                _bundle_load._opened_posix_walk(tmp_path / "missing_root", "manifest.json")
+            with pytest.raises(BundleCorruptError, match="cannot be opened"):
+                _bundle_load._opened_posix_walk(regular, "manifest.json")
+            bundle_dir = tmp_path / "bposix"
+            bundle_dir.mkdir()
+            (bundle_dir / "notadir").write_bytes(b"file")
+            with pytest.raises(BundleCorruptError, match="is missing"):
+                _bundle_load._opened_posix_walk(bundle_dir, "absent/doc.json")
+            with pytest.raises(BundleCorruptError, match="cannot be opened"):
+                _bundle_load._opened_posix_walk(bundle_dir, "notadir/doc.json")
+
+        # Exercise the non-dir_fd fallback in _opened + _refuse_symlinked_directories.
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+        root = tmp_path / "fallback_bundle"
+        (root / "json").mkdir(parents=True)
+        doc_path = root / "json" / "document.json"
+        doc_path.write_bytes(b"{}")
+
+        fd = _bundle_load._opened(root, "json/document.json")
+        try:
+            assert os.read(fd, 10) == b"{}"
+        finally:
+            os.close(fd)
+
+        with pytest.raises(BundleCorruptError, match="is missing"):
+            _bundle_load._opened(root, "json/missing.json")
+        with pytest.raises(BundleCorruptError, match="is missing"):
+            _bundle_load._opened(root, "no_such_dir/missing.json")
+
+        if os.name == "posix":
+            sym_leaf = root / "json" / "link.json"
+            sym_leaf.symlink_to(doc_path)
+            with pytest.raises(BundleCorruptError, match="is a symlink"):
+                _bundle_load._opened(root, "json/link.json")
+            sym_dir = root / "linked_dir"
+            sym_dir.symlink_to(root / "json")
+            with pytest.raises(BundleCorruptError, match="is a symlink"):
+                _bundle_load._opened(root, "linked_dir/document.json")
+
+        # Simulate dev/ino swap between lstat and fstat in fallback path.
+        real_fstat = os.fstat
+
+        def swapped_fstat(descriptor: int) -> object:
+            st = real_fstat(descriptor)
+            return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino + 1)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "fstat", swapped_fstat)
+            with pytest.raises(BundleCorruptError, match="changed while being opened"):
+                _bundle_load._opened(root, "json/document.json")
+
+    def test_figure_worker_main_dedup_and_error_paths(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import io
+        import json
+
+        from datagrunt.pdf import _figure_worker
+        from pdf_tests.builders import RasterImage, solid_png
+
+        monkeypatch.setattr(_figure_worker, "apply_memory_cap", lambda _cap, _timeout: None)
+
+        # Build a PDF with an embedded image for real dedup + single-figure worker replies.
+        png = solid_png(32, 32, (0.2, 0.5, 0.8))
+        pdf = build_pdf(
+            tmp_path / "figs.pdf",
+            [PageSpec(items=(RasterImage(72.0, 400.0, 32.0, 32.0, png),))],
+        )
+
+        # 1. Valid dedup request
+        out = io.BytesIO()
+        _figure_worker._worker_main(
+            {"source": str(pdf), "memory_cap_bytes": 1 << 28, "timeout_s": 10.0, "candidate_shas": ["a" * 64]},
+            out,
+        )
+        out.seek(0)
+        reply = _process.read_message(out, 1 << 20)
+        assert reply is not None and reply[:1] == _figure_worker._DEDUP
+        assert json.loads(reply[1:].decode("ascii")) == []
+
+        # 2. Invalid dedup keys and non-list candidate_shas
+        for bad_dedup in (
+            {"candidate_shas": [], "source": str(pdf)},
+            {"source": str(pdf), "memory_cap_bytes": 1 << 20, "timeout_s": 5.0, "candidate_shas": "not-a-list"},
+        ):
+            buf = io.BytesIO()
+            _figure_worker._worker_main(bad_dedup, buf)
+            buf.seek(0)
+            err = _process.read_message(buf, 1 << 20)
+            assert err is not None and err[:1] == _figure_worker._ERROR
+
+        # 3. Malformed figure request shapes
+        for bad_req in (
+            "not-a-dict",
+            {
+                "source": str(pdf),
+                "password": None,
+                "kind": "png",
+                "memory_cap_bytes": 1 << 20,
+                "timeout_s": 5.0,
+                "figures": [],
+            },
+            {
+                "source": str(pdf),
+                "password": None,
+                "kind": "png",
+                "memory_cap_bytes": 1 << 20,
+                "timeout_s": 5.0,
+                "figures": ["bad-pair"],
+            },
+        ):
+            buf = io.BytesIO()
+            _figure_worker._worker_main(bad_req, buf)
+            buf.seek(0)
+            err = _process.read_message(buf, 1 << 20)
+            assert err is not None and err[:1] == _figure_worker._ERROR
+
+        # 4. Open failure fans out one error per figure in the batch
+        fig_dict = {
+            "bbox": [72.0, 360.0, 104.0, 392.0],
+            "px_width": 32,
+            "px_height": 32,
+            "declared_px": [32, 32],
+            "object_index": 0,
+            "raw_sha256": "0" * 64,
+            "filters": ["FlateDecode"],
+            "bits_per_pixel": 24,
+            "colorspace": "DeviceRGB",
+            "icc_sha256": None,
+        }
+        missing_req = {
+            "source": str(tmp_path / "does_not_exist.pdf"),
+            "password": None,
+            "kind": "png",
+            "memory_cap_bytes": 1 << 28,
+            "timeout_s": 10.0,
+            "figures": [[0, fig_dict], [0, fig_dict]],
+        }
+        buf = io.BytesIO()
+        _figure_worker._worker_main(missing_req, buf)
+        buf.seek(0)
+        r1 = _process.read_message(buf, 1 << 20)
+        r2 = _process.read_message(buf, 1 << 20)
+        assert r1 is not None and r1[:1] == _figure_worker._ERROR
+        assert r2 is not None and r2[:1] == _figure_worker._ERROR
+
+        # 5. apply_memory_cap failure fans out errors without opening PDF
+        monkeypatch.setattr(
+            _figure_worker, "apply_memory_cap", lambda _cap, _timeout: (_ for _ in ()).throw(RuntimeError("cap failed"))
+        )
+        buf = io.BytesIO()
+        _figure_worker._worker_main(missing_req, buf)
+        buf.seek(0)
+        r1 = _process.read_message(buf, 1 << 20)
+        assert r1 is not None and r1[:1] == _figure_worker._ERROR
+        assert b"cap failed" in r1
+
+    def test_render_worker_defensive_branches(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        import io
+
+        from datagrunt.pdf.render import RenderFailed, RenderRefused
+
+        pdf = _clean_pdf(tmp_path)
+
+        # _page_has_annotations fails closed on missing symbol or exception
+        with open_document(pdf) as handle, loaded_page(handle, 0) as (page, geometry):
+            monkeypatch.setattr(pdfium_c, "FPDFPage_GetAnnotCount", None)
+            assert _render_worker._page_has_annotations(page.raw) is True
+            monkeypatch.setattr(
+                pdfium_c, "FPDFPage_GetAnnotCount", lambda _p: (_ for _ in ()).throw(RuntimeError("boom"))
+            )
+            assert _render_worker._page_has_annotations(page.raw) is True
+            monkeypatch.undo()
+
+            # _check_pixel_cap raises MemoryError over cap
+            with pytest.raises(MemoryError, match="over 10-byte cap"):
+                _render_worker._check_pixel_cap(geometry, 72, 1, 10)
+
+            # draw_open_page_in_process: empty image_items with needs_sandbox=None stays in-process
+            drawn = _render_worker.draw_open_page_in_process(
+                page, geometry, [], [], None, pdf, dpi=72, needs_sandbox=None, annotations=False
+            )
+            assert drawn.px_width == 612
+
+            # draw_open_page_in_process: over _MAX_GUARD_OBJECTS refuses
+            monkeypatch.setattr(_render_worker, "_MAX_GUARD_OBJECTS", 0)
+            with pytest.raises(RenderRefused, match="over the walk's 0-object bound"):
+                _render_worker.draw_open_page_in_process(
+                    page,
+                    geometry,
+                    [(object(), -1)],
+                    [],
+                    None,
+                    pdf,
+                    dpi=72,  # type: ignore[list-item]
+                )
+            monkeypatch.undo()
+
+            # draw_open_page_in_process: generic error wrapped as RenderFailed
+            monkeypatch.setattr(
+                _render_worker, "_draw", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("draw boom"))
+            )
+            with pytest.raises(RenderFailed, match="draw boom"):
+                _render_worker.draw_open_page_in_process(
+                    page, geometry, [], [], None, pdf, dpi=72, needs_sandbox=False, annotations=False
+                )
+            monkeypatch.undo()
+
+        # draw_loaded_in_process rejects non-DocumentHandle and propagates RenderRefused
+        with pytest.raises(TypeError, match="DocumentHandle"):
+            _render_worker.draw_loaded_in_process("not-a-handle", pdf, 0, dpi=72)  # type: ignore[arg-type]
+
+        with open_document(pdf) as handle:
+            monkeypatch.setattr(
+                _render_worker,
+                "image_render_check",
+                lambda *a, **kw: ("refused by test", False),
+            )
+            with pytest.raises(RenderRefused, match="refused by test"):
+                _render_worker.draw_loaded_in_process(handle, pdf, 0, dpi=72)
+            monkeypatch.undo()
+
+        # _worker_main in-process: clean render sends _PIXELS, refusal sends _REFUSED
+        monkeypatch.setattr(_render_worker, "apply_memory_cap", lambda _cap, _timeout: None)
+        req = {
+            "source": str(pdf),
+            "page_index": 0,
+            "dpi": 72,
+            "password": None,
+            "memory_cap_bytes": 1 << 28,
+            "timeout_s": 10.0,
+            "annotations": False,
+        }
+        out = io.BytesIO()
+        _render_worker._worker_main(req, out)
+        out.seek(0)
+        head = _process.read_message(out, 1 << 20)
+        assert head is not None and head[:1] == render._PIXELS
+
+        monkeypatch.setattr(
+            _render_worker, "_render_guarded", lambda *a, **kw: (_ for _ in ()).throw(RenderRefused("refused"))
+        )
+        out2 = io.BytesIO()
+        _render_worker._worker_main(req, out2)
+        out2.seek(0)
+        head2 = _process.read_message(out2, 1 << 20)
+        assert head2 is not None and head2[:1] == render._REFUSED
+
+    def test_process_error_payload_and_env_edge_cases(self, monkeypatch: pytest.MonkeyPatch):
+        import json
+
+        from datagrunt.pdf import DatagruntPDFError
+
+        # _validated_tessdata_prefix handles OSError from os.path.isdir
+        monkeypatch.setattr(os.path, "isdir", lambda _p: (_ for _ in ()).throw(OSError("bad stat")))
+        assert _process._validated_tessdata_prefix("/tmp") is None
+        monkeypatch.undo()
+
+        # missing_extra_reply rejects non-extra ImportError
+        with pytest.raises(ValueError, match="not a missing"):
+            _process.missing_extra_reply(ImportError("no module", name="nonexistent_pkg"))
+
+        # Strict JSON error decoding rejects duplicate keys, NaN, bad metadata, extra fields
+        bad_payloads = [
+            b'{"module":"builtins","module":"builtins","type":"ValueError","message":"x"}',
+            b'{"module":"builtins","type":"ValueError","message":NaN}',
+            json.dumps({"module": 1, "type": "ValueError", "message": "x"}).encode(),
+            json.dumps(
+                {"module": "datagrunt.pdf.exceptions", "type": "PDFCorruptError", "message": "x", "errno": 1}
+            ).encode(),
+            json.dumps({"module": "builtins", "type": "OSError", "message": "x", "name": "bad"}).encode(),
+            json.dumps({"module": "builtins", "type": "OSError", "message": "x", "errno": "bad"}).encode(),
+            json.dumps({"module": "builtins", "type": "OSError", "message": "x", "strerror": 1}).encode(),
+            json.dumps({"module": "builtins", "type": "OSError", "message": "x", "filename": 1}).encode(),
+            json.dumps({"module": "builtins", "type": "ImportError", "message": "x", "errno": 1}).encode(),
+            json.dumps({"module": "builtins", "type": "ImportError", "message": "x", "name": 1}).encode(),
+            json.dumps({"module": "builtins", "type": "ValueError", "message": "x", "name": "extra"}).encode(),
+        ]
+        for payload in bad_payloads:
+            err = _process.read_error(payload, "worker")
+            assert isinstance(err, DatagruntPDFError)
+
+        # Message-only OSError reconstructs cleanly
+        os_err = _process.read_error(
+            json.dumps({"module": "builtins", "type": "OSError", "message": "plain os error"}).encode(), "worker"
+        )
+        assert isinstance(os_err, OSError) and str(os_err) == "plain os error"
+
+    def test_ocr_pdeathsig_preexec_normal_and_reparent_guard(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(ocr, "_PRCTL", None)
+        assert ocr._pdeathsig_preexec(1234) is None
+
+        prctl_calls: list[tuple[int, int]] = []
+        kill_calls: list[tuple[int, int]] = []
+
+        def fake_prctl(opt: int, arg2: int, _a3: int, _a4: int, _a5: int) -> int:
+            prctl_calls.append((opt, arg2))
+            return 0
+
+        monkeypatch.setattr(ocr, "_PRCTL", fake_prctl)
+        monkeypatch.setattr(os, "getppid", lambda: 999)
+        monkeypatch.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+
+        fn = ocr._pdeathsig_preexec(999)
+        assert fn is not None
+        fn()
+        assert prctl_calls == [(ocr._PR_SET_PDEATHSIG, int(signal.SIGKILL))]
+        assert kill_calls == []
+
+        # If parent already changed before prctl, self-SIGKILL fires.
+        fn_reparented = ocr._pdeathsig_preexec(888)
+        assert fn_reparented is not None
+        fn_reparented()
+        assert kill_calls == [(os.getpid(), signal.SIGKILL)]
+
+    def test_elements_asset_open_directory_and_growing_file_guards(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from datagrunt.pdf import DatagruntPDFError, elements
+
+        folder = tmp_path / "as_dir"
+        folder.mkdir()
+        with pytest.raises(DatagruntPDFError, match="not a regular file"):
+            elements._open_regular_asset(folder, "owner: ")
+
+        # Simulate Windows PermissionError when opening a directory
+        monkeypatch.setattr(os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+        with pytest.raises(DatagruntPDFError, match="not a regular file"):
+            elements._open_regular_asset(folder, "owner: ")
+        monkeypatch.undo()
+
+        # Simulate a file growing past _MAX_ASSET_BYTES between fstat and read
+        small = tmp_path / "growing.bin"
+        small.write_bytes(b"1234567890")
+        monkeypatch.setattr(elements, "_MAX_ASSET_BYTES", 10)
+        monkeypatch.setattr(elements, "_read_fd_capped", lambda fd, _cap: (os.close(fd), b"x" * 11)[1])
+        with pytest.raises(DatagruntPDFError, match="grew past"):
+            elements._read_asset_file(small)
+
+    def test_pipeline_facts_and_progress_validation_and_loaders_error_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from datagrunt.pdf import DatagruntPDFError, _loaders, pipeline
+        from datagrunt.pdf._image_facts import RawImage
+
+        # pipeline._facts_of and _started_index validation branches
+        with pytest.raises(DatagruntPDFError, match="before its facts"):
+            pipeline._facts_of(b"X{}")
+        with pytest.raises(DatagruntPDFError, match="without a page count"):
+            pipeline._facts_of(pipeline._FACTS + b"[1,2]")
+        with pytest.raises(DatagruntPDFError, match="without a page count"):
+            pipeline._facts_of(pipeline._FACTS + b'{"page_count": 0}')
+        with pytest.raises(DatagruntPDFError, match="not text"):
+            pipeline._facts_of(pipeline._FACTS + b'{"page_count": 1, "title": 42}')
+        with pytest.raises(DatagruntPDFError, match="progress message of"):
+            pipeline._started_index(pipeline._STARTED + b"\x00", (0,), "worker")
+        with pytest.raises(DatagruntPDFError, match="not one of its pages"):
+            pipeline._started_index(pipeline._STARTED + pipeline._INDEX.pack(5), (0, 1), "worker")
+
+        # _loaders defensive error branches
+        raw_img = RawImage(
+            bbox=(0.0, 0.0, 10.0, 10.0),
+            px_width=10,
+            px_height=10,
+            declared_px=(10, 10),
+            object_index=0,
+            raw_sha256="a" * 64,
+            filters=("FlateDecode",),
+            bits_per_pixel=8,
+            colorspace="DeviceGray",
+        )
+        missing_read = _loaders.FigureRead(source=tmp_path / "missing.pdf", page_index=0, image=raw_img, sandbox=False)
+        outcomes = list(_loaders._in_process_figure_outcomes([missing_read], "png"))
+        assert len(outcomes) == 1 and isinstance(outcomes[0], OSError)
+
+        sand_read = _loaders.FigureRead(source=tmp_path / "missing.pdf", page_index=0, image=raw_img, sandbox=True)
+        monkeypatch.setattr(_loaders, "worker_command", lambda: (_ for _ in ()).throw(_process.NoInterpreter("frozen")))
+        outcomes_no_interp = list(_loaders._worker_outcomes([sand_read], "png"))
+        assert len(outcomes_no_interp) == 1 and isinstance(outcomes_no_interp[0], DatagruntPDFError)
+        monkeypatch.undo()
+
+        monkeypatch.setattr(_loaders, "start_worker", lambda _cmd: (_ for _ in ()).throw(OSError("spawn fail")))
+        outcomes_spawn = list(_loaders._worker_outcomes([sand_read], "png"))
+        assert len(outcomes_spawn) == 1 and isinstance(outcomes_spawn[0], DatagruntPDFError)
+        monkeypatch.undo()
+
+        class DummyChild:
+            killed = False
+            stdin = None
+            stdout = None
+
+            def kill(self) -> None:
+                self.killed = True
+
+        dummy = DummyChild()
+        with pytest.raises(ValueError, match="stdin must be a pipe"):
+            _loaders._write_request(dummy, None, b"{}")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="stdout must be a pipe"):
+            list(_loaders._answers(dummy, None, [sand_read], 0.0))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(_loaders, "next_reply", lambda *_a, **_kw: (b"?", False))
+        lost = _loaders._answer(dummy, None, time.monotonic() + 5.0, 5.0)  # type: ignore[arg-type]
+        assert isinstance(lost, _loaders._Lost) and "unknown kind" in lost.why and dummy.killed
+
+        monkeypatch.setattr(
+            _loaders, "next_reply", lambda *_a, **_kw: (_ for _ in ()).throw(_process.MessageTooLong("huge"))
+        )
+        lost2 = _loaders._answer(dummy, None, time.monotonic() + 5.0, 5.0)  # type: ignore[arg-type]
+        assert isinstance(lost2, _loaders._Lost) and "huge" in lost2.why
