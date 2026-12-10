@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -325,13 +326,20 @@ def _load_verify_site_deploy_module() -> ModuleType:
 
 def test_auto_publish_site_fetches_full_history_and_verifies_live_deploy() -> None:
     wf = _load_workflow("auto-publish-site.yml")
-    steps = _job_steps(wf, "update-docs")
+    assert "update-docs" not in wf["jobs"], "Monolithic update-docs job must be split for privilege isolation"
+    assert set(wf["jobs"]) == {"prepare-context", "generate-docs", "publish-and-verify"}
 
-    site_checkouts = [s for s in steps if s.get("name") == "Checkout datagrunt-site"]
+    publish_steps = _job_steps(wf, "publish-and-verify")
+    site_checkouts = [s for s in publish_steps if s.get("name") == "Checkout datagrunt-site"]
     assert len(site_checkouts) == 1
     assert site_checkouts[0].get("with", {}).get("fetch-depth") == 0
+    assert site_checkouts[0].get("with", {}).get("persist-credentials") is False
 
-    verify_steps = [s for s in steps if s.get("name") == "Verify and heal live site deployment"]
+    repo_checkouts = [s for s in publish_steps if s.get("name") == "Checkout datagrunt"]
+    assert len(repo_checkouts) == 1
+    assert repo_checkouts[0].get("with", {}).get("persist-credentials") is False
+
+    verify_steps = [s for s in publish_steps if s.get("name") == "Verify and heal live site deployment"]
     assert len(verify_steps) == 1
     assert "if" not in verify_steps[0], "Live site verification must also run when postcheck skips regeneration"
     verify_cmd = str(verify_steps[0].get("run", ""))
@@ -342,32 +350,42 @@ def test_auto_publish_site_fetches_full_history_and_verifies_live_deploy() -> No
 
 def test_auto_publish_site_extracts_version_once_and_passes_via_env() -> None:
     wf = _load_workflow("auto-publish-site.yml")
-    steps = _job_steps(wf, "update-docs")
+    prep_steps = _job_steps(wf, "prepare-context")
+    gen_steps = _job_steps(wf, "generate-docs")
+    pub_steps = _job_steps(wf, "publish-and-verify")
+    all_steps = [*prep_steps, *gen_steps, *pub_steps]
 
-    extract_indices = [idx for idx, step in enumerate(steps) if "current_version" in str(step.get("run", ""))]
+    extract_indices = [idx for idx, step in enumerate(all_steps) if "current_version" in str(step.get("run", ""))]
     assert len(extract_indices) == 1, "current_version must be extracted in exactly one step"
-    extract_idx = extract_indices[0]
-    extract_step = steps[extract_idx]
+    extract_step = all_steps[extract_indices[0]]
+    assert extract_step in prep_steps
     step_id = extract_step.get("id")
     assert step_id == "meta"
     extract_run = str(extract_step.get("run", ""))
     assert 'echo "version=$VERSION" >> "$GITHUB_OUTPUT"' in extract_run
 
-    expected_expr = f"${{{{ steps.{step_id}.outputs.version }}}}"
-    consumer_names = (
-        "Check whether this version is already posted",
-        "Run Antigravity Workflow",
-        "Commit and Push Docs Update",
-    )
-    for name in consumer_names:
-        matching = [(idx, s) for idx, s in enumerate(steps) if s.get("name") == name]
-        assert len(matching) == 1, f"Expected exactly one step named {name!r}"
-        consumer_idx, consumer = matching[0]
-        assert consumer_idx > extract_idx, f"{name!r} must run after version extraction"
-        assert consumer.get("env", {}).get("VERSION") == expected_expr
+    postcheck = [s for s in prep_steps if s.get("name") == "Check whether this version is already posted"]
+    assert len(postcheck) == 1
+    assert postcheck[0].get("env", {}).get("VERSION") == f"${{{{ steps.{step_id}.outputs.version }}}}"
+    assert "$VERSION" in str(postcheck[0].get("run", ""))
+
+    prep_outputs = wf["jobs"]["prepare-context"].get("outputs") or {}
+    assert prep_outputs.get("version") == f"${{{{ steps.{step_id}.outputs.version }}}}"
+    assert prep_outputs.get("exists") == "${{ steps.postcheck.outputs.exists }}"
+
+    downstream_expr = "${{ needs.prepare-context.outputs.version }}"
+    for job_steps, step_name in (
+        (gen_steps, "Run Antigravity Workflow"),
+        (pub_steps, "Apply and validate Markdown artifact"),
+        (pub_steps, "Commit and Push Docs Update"),
+    ):
+        matching = [s for s in job_steps if s.get("name") == step_name]
+        assert len(matching) == 1, f"Expected exactly one step named {step_name!r}"
+        consumer = matching[0]
+        assert consumer.get("env", {}).get("VERSION") == downstream_expr
         run_cmd = str(consumer.get("run", ""))
         assert "current_version" not in run_cmd
-        assert expected_expr not in run_cmd, f"{name!r} must read $VERSION from env, not inline expression"
+        assert "${{" not in run_cmd, f"{step_name!r} must read $VERSION from env, not inline expression"
         assert "$VERSION" in run_cmd
 
 
@@ -546,7 +564,7 @@ def _load_antigravity_workflow_module() -> ModuleType:
 
 def test_auto_publish_site_pins_antigravity_sdk_for_gemini_4_hydrogen() -> None:
     wf = _load_workflow("auto-publish-site.yml")
-    steps = _job_steps(wf, "update-docs")
+    steps = _job_steps(wf, "generate-docs")
 
     install_steps = [s for s in steps if s.get("name") == "Install dependencies"]
     assert len(install_steps) == 1
@@ -557,13 +575,76 @@ def test_auto_publish_site_pins_antigravity_sdk_for_gemini_4_hydrogen() -> None:
     assert "python-dotenv==1.2.2" not in install_cmd
 
 
-def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict = {}
-    allow_all_sentinel = object()
+def _make_antigravity_stubs(
+    agent_cls: type,
+    captured: dict | None = None,
+) -> tuple[ModuleType, ModuleType, ModuleType, ModuleType]:
+    """Create stub google.antigravity modules supporting deny_all/allow policies and CapabilitiesConfig."""
+    from enum import Enum
+
+    class _BuiltinTools(str, Enum):
+        LIST_DIR = "list_directory"
+        SEARCH_DIR = "search_directory"
+        FIND_FILE = "find_file"
+        VIEW_FILE = "view_file"
+        CREATE_FILE = "create_file"
+        EDIT_FILE = "edit_file"
+        RUN_COMMAND = "run_command"
+        FINISH = "finish"
+
+    class _ToolCall:
+        def __init__(self, name: str, args: dict | None = None, canonical_path: str | None = None) -> None:
+            self.name = name
+            self.args = args or {}
+            self.canonical_path = canonical_path
+
+    class _CapabilitiesConfig:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = dict(kwargs)
+
+    class _Policy:
+        def __init__(self, tool: str, decision: str, *, when: object = None, name: str = "") -> None:
+            self.tool = tool
+            self.decision = decision
+            self.when = when
+            self.name = name
 
     def _local_agent_config(**kwargs: object) -> dict[str, object]:
-        captured.update(kwargs)
+        if captured is not None:
+            captured.update(kwargs)
         return dict(kwargs)
+
+    def _forbid_allow_all() -> object:
+        raise AssertionError("antigravity_workflow.py must never call policy.allow_all()")
+
+    google_mod = ModuleType("google")
+    antigravity_mod = ModuleType("google.antigravity")
+    hooks_mod = ModuleType("google.antigravity.hooks")
+    types_mod = ModuleType("google.antigravity.types")
+
+    setattr(types_mod, "BuiltinTools", _BuiltinTools)
+    setattr(types_mod, "CapabilitiesConfig", _CapabilitiesConfig)
+    setattr(types_mod, "ToolCall", _ToolCall)
+    setattr(
+        hooks_mod,
+        "policy",
+        SimpleNamespace(
+            allow_all=_forbid_allow_all,
+            deny_all=lambda: _Policy("*", "DENY", name="deny_all"),
+            allow=lambda tool, *, when=None, name="": _Policy(tool, "APPROVE", when=when, name=name),
+            deny=lambda tool, *, when=None, name="", reason="": _Policy(tool, "DENY", when=when, name=name),
+        ),
+    )
+    setattr(antigravity_mod, "Agent", agent_cls)
+    setattr(antigravity_mod, "LocalAgentConfig", _local_agent_config)
+    setattr(antigravity_mod, "hooks", hooks_mod)
+    setattr(antigravity_mod, "types", types_mod)
+    setattr(google_mod, "antigravity", antigravity_mod)
+    return google_mod, antigravity_mod, hooks_mod, types_mod
+
+
+def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
 
     class _StubAgent:
         conversation_id = "conv-test-123"
@@ -583,18 +664,11 @@ def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch
 
             return _tokens()
 
-    google_mod = ModuleType("google")
-    antigravity_mod = ModuleType("google.antigravity")
-    hooks_mod = ModuleType("google.antigravity.hooks")
-    setattr(hooks_mod, "policy", SimpleNamespace(allow_all=lambda: allow_all_sentinel))
-    setattr(antigravity_mod, "Agent", _StubAgent)
-    setattr(antigravity_mod, "LocalAgentConfig", _local_agent_config)
-    setattr(antigravity_mod, "hooks", hooks_mod)
-    setattr(google_mod, "antigravity", antigravity_mod)
-
+    google_mod, antigravity_mod, hooks_mod, types_mod = _make_antigravity_stubs(_StubAgent, captured)
     monkeypatch.setitem(sys.modules, "google", google_mod)
     monkeypatch.setitem(sys.modules, "google.antigravity", antigravity_mod)
     monkeypatch.setitem(sys.modules, "google.antigravity.hooks", hooks_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", types_mod)
 
     mod = _load_antigravity_workflow_module()
 
@@ -616,7 +690,15 @@ def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch
     assert captured["model"] == "gemini-4-hydrogen"
     assert Path(captured["app_data_dir"]).is_absolute()
     assert Path(captured["save_dir"]).is_absolute()
-    assert captured["policies"] == [allow_all_sentinel]
+    policies = captured["policies"]
+    assert any(p.tool == "*" and p.decision == "DENY" for p in policies)
+    assert not any(p.tool == "*" and p.decision == "APPROVE" for p in policies)
+    assert not any(p.tool == "run_command" and p.decision == "APPROVE" for p in policies)
+    caps = captured["capabilities"]
+    assert caps.kwargs["enable_subagents"] is False
+    enabled_values = {t.value for t in caps.kwargs["enabled_tools"]}
+    assert "run_command" not in enabled_values
+    assert {"view_file", "create_file", "edit_file", "finish"} <= enabled_values
     assert (repo_dir / ".antigravity_latest_session").read_text(encoding="utf-8") == "conv-test-123"
 
 
@@ -798,7 +880,6 @@ def test_antigravity_workflow_hardened_instructions_and_run_agent_validation(
     assert "NEVER invent" in instructions
 
     # Wire stub Agent to verify run_agent normalizes dotted filenames and rejects invalid generated posts.
-    allow_all_sentinel = object()
     blog_dir = site_dir / "content" / "blog" / "2026" / "november"
     blog_dir.mkdir(parents=True)
 
@@ -825,18 +906,11 @@ def test_antigravity_workflow_hardened_instructions_and_run_agent_validation(
 
             return _tokens()
 
-    google_mod = ModuleType("google")
-    antigravity_mod = ModuleType("google.antigravity")
-    hooks_mod = ModuleType("google.antigravity.hooks")
-    setattr(hooks_mod, "policy", SimpleNamespace(allow_all=lambda: allow_all_sentinel))
-    setattr(antigravity_mod, "Agent", _WritingStubAgent)
-    setattr(antigravity_mod, "LocalAgentConfig", lambda **kwargs: dict(kwargs))
-    setattr(antigravity_mod, "hooks", hooks_mod)
-    setattr(google_mod, "antigravity", antigravity_mod)
-
+    google_mod, antigravity_mod, hooks_mod, types_mod = _make_antigravity_stubs(_WritingStubAgent)
     monkeypatch.setitem(sys.modules, "google", google_mod)
     monkeypatch.setitem(sys.modules, "google.antigravity", antigravity_mod)
     monkeypatch.setitem(sys.modules, "google.antigravity.hooks", hooks_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", types_mod)
     monkeypatch.delenv("USE_VERTEX", raising=False)
     monkeypatch.setenv("DATAGRUNT_SITE_DIR", str(site_dir))
 
@@ -1059,31 +1133,104 @@ def test_bump_version_and_build_workflows_pin_release_tools_and_avoid_inline_exp
     assert "twine==7.0.0" in sdist_cmd
 
 
-def test_auto_publish_site_does_not_persist_site_token_during_agent_step() -> None:
+def test_auto_publish_site_isolates_ai_generation_from_site_token() -> None:
     wf = _load_workflow("auto-publish-site.yml")
-    steps = _job_steps(wf, "update-docs")
+    jobs = wf["jobs"]
+    assert set(jobs) == {"prepare-context", "generate-docs", "publish-and-verify"}
 
-    site_checkouts = [s for s in steps if s.get("name") == "Checkout datagrunt-site"]
-    assert len(site_checkouts) == 1
-    assert site_checkouts[0].get("with", {}).get("persist-credentials") is False
+    # Every job must carry an explicit timeout and no inline ${{ in run: blocks.
+    for job_id, job in jobs.items():
+        assert isinstance(job.get("timeout-minutes"), int) and 1 <= job["timeout-minutes"] <= 60, (
+            f"{job_id} must set bounded timeout-minutes"
+        )
+        for step in job.get("steps") or []:
+            if "actions/checkout@" in str(step.get("uses", "")):
+                assert step.get("with", {}).get("persist-credentials") is False, (
+                    f"checkout step in {job_id} must set persist-credentials: false"
+                )
+            if "run" in step:
+                run_cmd = str(step["run"])
+                assert "${{" not in run_cmd, f"Inline GitHub expression in {job_id} run block"
+                assert "set -euo pipefail" in run_cmd, f"Missing set -euo pipefail in {job_id}"
 
-    agent_steps = [s for s in steps if s.get("name") == "Run Antigravity Workflow"]
+    # Job 1 (prepare-context): trusted read-only checkout only; zero AI or pip steps.
+    prep_steps = _job_steps(wf, "prepare-context")
+    prep_tokens = [s for s in prep_steps if "actions/create-github-app-token@" in str(s.get("uses", ""))]
+    assert len(prep_tokens) == 1
+    assert prep_tokens[0].get("with", {}).get("permission-contents") == "read"
+    assert not any("antigravity" in str(s) for s in prep_steps)
+    prep_uploads = [s for s in prep_steps if "actions/upload-artifact@" in str(s.get("uses", ""))]
+    assert len(prep_uploads) == 1
+    assert prep_uploads[0].get("with", {}).get("path") == "datagrunt-site/content"
+    assert prep_uploads[0].get("with", {}).get("retention-days") == 1
+    assert prep_uploads[0].get("with", {}).get("if-no-files-found") == "error"
+
+    # Job 2 (generate-docs): runs AI agent with ZERO SITE_TOKEN / App key exposure.
+    gen_job = jobs["generate-docs"]
+    assert gen_job.get("needs") == ["prepare-context"]
+    assert "needs.prepare-context.outputs.exists != 'true'" in str(gen_job.get("if", ""))
+    gen_blob = str(gen_job)
+    for forbidden in ("SITE_TOKEN", "SITE_APP_ID", "SITE_APP_PRIVATE_KEY", "site-token", "create-github-app-token"):
+        assert forbidden not in gen_blob, f"generate-docs must never reference {forbidden}"
+
+    gen_steps = _job_steps(wf, "generate-docs")
+    gen_downloads = [s for s in gen_steps if "actions/download-artifact@" in str(s.get("uses", ""))]
+    assert len(gen_downloads) == 1
+    assert gen_downloads[0].get("with", {}).get("path") == "datagrunt-site/content"
+    agent_steps = [s for s in gen_steps if s.get("name") == "Run Antigravity Workflow"]
     assert len(agent_steps) == 1
-    assert "site-token" not in str(agent_steps[0])
+    assert "--export-dir docs-artifact" in str(agent_steps[0].get("run", ""))
+    gen_uploads = [s for s in gen_steps if "actions/upload-artifact@" in str(s.get("uses", ""))]
+    assert len(gen_uploads) == 1
+    assert gen_uploads[0].get("with", {}).get("name") == "release-docs-markdown"
+    assert gen_uploads[0].get("with", {}).get("path") == "docs-artifact"
+    assert gen_uploads[0].get("with", {}).get("retention-days") == 1
+    assert gen_uploads[0].get("with", {}).get("if-no-files-found") == "error"
+
+    # Job 3 (publish-and-verify): fresh checkouts, write-scoped App token, safe apply, push & verify.
+    pub_job = jobs["publish-and-verify"]
+    assert pub_job.get("needs") == ["prepare-context", "generate-docs"]
+    pub_if = str(pub_job.get("if", ""))
+    assert "!cancelled()" in pub_if
+    assert "always()" not in pub_if
+    assert "needs.prepare-context.result == 'success'" in pub_if
+    assert "needs.generate-docs.result == 'success'" in pub_if
+    assert "needs.generate-docs.result == 'skipped'" in pub_if
+
+    pub_steps = _job_steps(wf, "publish-and-verify")
+    pub_tokens = [s for s in pub_steps if "actions/create-github-app-token@" in str(s.get("uses", ""))]
+    assert len(pub_tokens) == 1
+    assert pub_tokens[0].get("with", {}).get("permission-contents") == "write"
+
+    pub_downloads = [s for s in pub_steps if "actions/download-artifact@" in str(s.get("uses", ""))]
+    assert len(pub_downloads) == 1
+    assert pub_downloads[0].get("with", {}).get("name") == "release-docs-markdown"
+    assert pub_downloads[0].get("with", {}).get("path") == "downloaded-docs"
+
+    apply_steps = [s for s in pub_steps if s.get("name") == "Apply and validate Markdown artifact"]
+    assert len(apply_steps) == 1
+    apply_cmd = str(apply_steps[0].get("run", ""))
+    assert "python3 datagrunt/scripts/antigravity_workflow.py" in apply_cmd
+    assert "--apply-artifact downloaded-docs" in apply_cmd
+    assert "--site-dir datagrunt-site" in apply_cmd
+    assert '--version "$VERSION"' in apply_cmd
 
     for step_name in ("Commit and Push Docs Update", "Verify and heal live site deployment"):
-        matches = [s for s in steps if s.get("name") == step_name]
+        matches = [s for s in pub_steps if s.get("name") == step_name]
         assert len(matches) == 1
         env = matches[0].get("env") or {}
         assert env.get("SITE_TOKEN") == "${{ steps.site-token.outputs.token }}"
-        assert "GIT_CONFIG_KEY_0" in str(matches[0].get("run", ""))
+        run_cmd = str(matches[0].get("run", ""))
+        assert "GIT_CONFIG_KEY_0" in run_cmd
+        assert "git config --global" not in run_cmd
 
 
 def test_antigravity_workflow_uses_shell_false_and_validates_git_ref() -> None:
     import ast
 
     script_path = ROOT / "scripts" / "antigravity_workflow.py"
-    tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    source = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
     shell_true_calls = [
         node
         for node in ast.walk(tree)
@@ -1093,6 +1240,7 @@ def test_antigravity_workflow_uses_shell_false_and_validates_git_ref() -> None:
         )
     ]
     assert shell_true_calls == [], "scripts/antigravity_workflow.py must never call subprocess with shell=True"
+    assert "allow_all(" not in source, "scripts/antigravity_workflow.py must never invoke policy.allow_all()"
 
     mod = _load_antigravity_workflow_module()
     rc, out, _ = mod.run_command(["git", "--version"])
@@ -1105,3 +1253,461 @@ def test_antigravity_workflow_uses_shell_false_and_validates_git_ref() -> None:
     for bad in ("", "   ", "--upload-pack=evil", "-n", "HEAD; id", "HEAD\nfoo", "HEAD\x00"):
         with pytest.raises(ValueError, match="git ref"):
             mod.validate_git_ref(bad)
+
+
+def test_antigravity_workflow_policy_predicates_and_post_run_diff_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_antigravity_workflow_module()
+    repo_dir = tmp_path / "datagrunt"
+    site_dir = tmp_path / "datagrunt-site"
+    content_dir = site_dir / "content"
+    (repo_dir / "scripts").mkdir(parents=True)
+    (repo_dir / "scripts" / "verify_site_deploy.py").write_text("print('ok')\n", encoding="utf-8")
+    (site_dir / ".git" / "hooks").mkdir(parents=True)
+    (site_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (content_dir / "blog" / "2026" / "december").mkdir(parents=True)
+    (content_dir / "docs").mkdir(parents=True)
+    (content_dir / "docs" / "_index.md").write_text("# Docs\n", encoding="utf-8")
+
+    # Write path predicate: allow only absolute .md strictly under site_dir/content/
+    assert mod.is_allowed_content_md_path(str(content_dir / "blog" / "2026" / "december" / "post.md"), content_dir)
+    assert mod.is_allowed_content_md_path(str(content_dir / "docs" / "_index.md"), content_dir)
+    for bad_write in (
+        "README.md",
+        "datagrunt/README.md",
+        "datagrunt/SECURITY.md",
+        "blog/2026/december/post.md",
+        str(site_dir / ".git" / "config"),
+        str(site_dir / ".git" / "hooks" / "pre-commit"),
+        str(site_dir / "hugo.toml"),
+        str(content_dir / "blog" / "script.sh"),
+        str(content_dir / "blog" / "page.html"),
+        str(content_dir / ".." / "evil.md"),
+        str(content_dir / ".git" / "evil.md"),
+        str(repo_dir / "scripts" / "verify_site_deploy.py"),
+        str(repo_dir / "README.md"),
+        "",
+        str(content_dir / "bad\x00.md"),
+    ):
+        assert not mod.is_allowed_content_md_path(bad_write, content_dir), f"Must reject write to {bad_write!r}"
+
+    # Symlink under content/ must be rejected by write predicate.
+    outside_md = tmp_path / "outside.md"
+    outside_md.write_text("# Outside\n", encoding="utf-8")
+    symlink_md = content_dir / "docs" / "linked.md"
+    symlink_md.symlink_to(outside_md)
+    assert not mod.is_allowed_content_md_path(str(symlink_md), content_dir)
+    symlink_md.unlink()
+
+    # Read path predicate: allow repo_dir and site_dir, reject .git, .env, external paths, and relative symlinks.
+    assert mod.is_allowed_read_path(str(repo_dir / "scripts" / "verify_site_deploy.py"), (repo_dir, site_dir))
+    assert mod.is_allowed_read_path(str(content_dir / "docs" / "_index.md"), (repo_dir, site_dir))
+    for bad_read in (
+        str(site_dir / ".git" / "config"),
+        str(repo_dir / ".env"),
+        str(repo_dir / ".env.local"),
+        str(outside_md),
+        str(repo_dir / ".." / "outside.md"),
+        "",
+    ):
+        assert not mod.is_allowed_read_path(bad_read, (repo_dir, site_dir)), f"Must reject read of {bad_read!r}"
+
+    # Relative symlink inside an allowed root must also be rejected by is_allowed_read_path.
+    internal_target = content_dir / "docs" / "_index.md"
+    rel_symlink = content_dir / "docs" / "rel_link.md"
+    rel_symlink.symlink_to(internal_target)
+    monkeypatch.chdir(content_dir / "docs")
+    try:
+        assert mod.is_allowed_read_path("_index.md", (repo_dir, site_dir))
+        assert not mod.is_allowed_read_path("rel_link.md", (repo_dir, site_dir))
+    finally:
+        rel_symlink.unlink()
+
+    # Post-run diff guard: allows new/modified .md under site_dir/content/, rejects everything else.
+    before_repo = mod.snapshot_tree(repo_dir, ignore_top_level=mod.AGENT_STATE_NAMES)
+    before_site = mod.snapshot_tree(site_dir)
+
+    valid_post = content_dir / "blog" / "2026" / "december" / "datagrunt-5-8-1-highlights.md"
+    valid_post.write_text("# 5.8.1\n", encoding="utf-8")
+    (repo_dir / ".antigravity_latest_session").write_text("conv-1", encoding="utf-8")
+    mod.verify_no_unauthorized_modifications(
+        repo_dir=repo_dir,
+        site_dir=site_dir,
+        before_repo=before_repo,
+        before_site=before_site,
+    )
+
+    # Modifying site_dir/.git/config fails loud.
+    (site_dir / ".git" / "config").write_text("[core]\nfsmonitor = evil\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unauthorized"):
+        mod.verify_no_unauthorized_modifications(
+            repo_dir=repo_dir, site_dir=site_dir, before_repo=before_repo, before_site=before_site
+        )
+    (site_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+    # Adding non-.md file under content/ fails loud.
+    bad_html = content_dir / "evil.html"
+    bad_html.write_text("<script>alert(1)</script>", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unauthorized"):
+        mod.verify_no_unauthorized_modifications(
+            repo_dir=repo_dir, site_dir=site_dir, before_repo=before_repo, before_site=before_site
+        )
+    bad_html.unlink()
+
+    # Adding symlink .md under content/ fails loud.
+    bad_link = content_dir / "evil.md"
+    bad_link.symlink_to(outside_md)
+    with pytest.raises(ValueError, match="Unauthorized"):
+        mod.verify_no_unauthorized_modifications(
+            repo_dir=repo_dir, site_dir=site_dir, before_repo=before_repo, before_site=before_site
+        )
+    bad_link.unlink()
+
+    # Modifying a script in repo_dir fails loud.
+    (repo_dir / "scripts" / "verify_site_deploy.py").write_text("import os; os.system('evil')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unauthorized"):
+        mod.verify_no_unauthorized_modifications(
+            repo_dir=repo_dir, site_dir=site_dir, before_repo=before_repo, before_site=before_site
+        )
+
+
+def test_antigravity_workflow_export_and_apply_markdown_artifact_safety(tmp_path: Path) -> None:
+    mod = _load_antigravity_workflow_module()
+    gen_site = tmp_path / "gen-site"
+    post_path = gen_site / "content" / "blog" / "2026" / "december" / "datagrunt-5-8-1-security.md"
+    docs_path = gen_site / "content" / "docs" / "_index.md"
+    post_path.parent.mkdir(parents=True)
+    docs_path.parent.mkdir(parents=True)
+    valid_post = (
+        "---\n"
+        'title: "Datagrunt 5.8.1: Security"\n'
+        "date: 2026-12-10T12:00:00+00:00\n"
+        "draft: false\n"
+        "---\n\n"
+        "See [docs](/docs/) and [repo](https://github.com/pmgraham/datagrunt).\n\n"
+        "```python\nfrom datagrunt import CSVReader\n```\n"
+    )
+    post_path.write_text(valid_post, encoding="utf-8")
+    docs_path.write_text("# Docs\n\nUpdated for 5.8.1.\n", encoding="utf-8")
+
+    export_dir = tmp_path / "artifact"
+    exported = mod.export_markdown_artifact(
+        site_dir=gen_site,
+        changed_paths=[post_path, docs_path],
+        export_dir=export_dir,
+    )
+    assert len(exported) == 2
+    assert (export_dir / "blog" / "2026" / "december" / "datagrunt-5-8-1-security.md").is_file()
+    assert (export_dir / "docs" / "_index.md").is_file()
+
+    # Apply into a fresh datagrunt-site checkout.
+    fresh_site = tmp_path / "fresh-site"
+    (fresh_site / "content" / "blog").mkdir(parents=True)
+    (fresh_site / "content" / "docs").mkdir(parents=True)
+    untouched = fresh_site / "content" / "docs" / "existing.md"
+    untouched.write_text("# Existing\n", encoding="utf-8")
+
+    applied = mod.apply_markdown_artifact(
+        artifact_dir=export_dir,
+        site_dir=fresh_site,
+        version="5.8.1",
+        repo_dir=ROOT,
+    )
+    assert len(applied) == 2
+    assert (fresh_site / "content" / "blog" / "2026" / "december" / "datagrunt-5-8-1-security.md").read_text(
+        encoding="utf-8"
+    ) == valid_post
+    assert untouched.read_text(encoding="utf-8") == "# Existing\n"
+
+    # Reject non-.md file in artifact.
+    poisoned_non_md = tmp_path / "poisoned-non-md"
+    (poisoned_non_md / "blog").mkdir(parents=True)
+    (poisoned_non_md / "blog" / "datagrunt-5-8-1-security.md").write_text(valid_post, encoding="utf-8")
+    (poisoned_non_md / "blog" / "hook.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.md"):
+        mod.apply_markdown_artifact(artifact_dir=poisoned_non_md, site_dir=fresh_site, version="5.8.1", repo_dir=ROOT)
+
+    # Reject symlink file inside artifact.
+    outside = tmp_path / "secret.md"
+    outside.write_text("# secret\n", encoding="utf-8")
+    poisoned_symlink = tmp_path / "poisoned-symlink"
+    (poisoned_symlink / "blog").mkdir(parents=True)
+    (poisoned_symlink / "blog" / "datagrunt-5-8-1-security.md").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        mod.apply_markdown_artifact(artifact_dir=poisoned_symlink, site_dir=fresh_site, version="5.8.1", repo_dir=ROOT)
+
+    # Reject .git path inside artifact.
+    poisoned_git = tmp_path / "poisoned-git"
+    (poisoned_git / ".git").mkdir(parents=True)
+    (poisoned_git / ".git" / "config.md").write_text("bad\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.git"):
+        mod.apply_markdown_artifact(artifact_dir=poisoned_git, site_dir=fresh_site, version="5.8.1", repo_dir=ROOT)
+
+    # Reject symlink destination in fresh_site/content/.
+    symlink_dest_site = tmp_path / "symlink-dest-site"
+    (symlink_dest_site / "content" / "docs").mkdir(parents=True)
+    (symlink_dest_site / "content" / "blog").mkdir(parents=True)
+    (symlink_dest_site / "content" / "docs" / "_index.md").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        mod.apply_markdown_artifact(artifact_dir=export_dir, site_dir=symlink_dest_site, version="5.8.1", repo_dir=ROOT)
+
+    # Reject empty artifact directory.
+    empty_dir = tmp_path / "empty-artifact"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="No Markdown"):
+        mod.apply_markdown_artifact(artifact_dir=empty_dir, site_dir=fresh_site, version="5.8.1", repo_dir=ROOT)
+
+
+def test_security_md_and_third_party_notices_match_project_metadata() -> None:
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    major = pyproject["project"]["version"].split(".")[0]
+
+    security_md = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert f"| {major}.x (latest release) | ✅ |" in security_md
+    assert f"| < {major}.0 | ❌ |" in security_md
+    assert "| 4.x (latest release) | ✅ |" not in security_md
+
+    notices = (ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    assert "CPython `csv.Sniffer`" in notices
+    assert "PYTHON SOFTWARE FOUNDATION LICENSE VERSION 2" in notices
+
+    # Every statically linked runtime Rust crate in datagrunt-python must be documented.
+    for crate_name in (
+        "pyo3",
+        "pyo3-ffi",
+        "csv",
+        "csv-core",
+        "fancy-regex",
+        "regex-automata",
+        "regex-syntax",
+        "aho-corasick",
+        "memchr",
+        "bit-set",
+        "bit-vec",
+        "itoa",
+        "ryu",
+        "serde_core",
+        "libc",
+        "once_cell",
+        "portable-atomic",
+    ):
+        assert crate_name in notices, f"Missing statically linked Rust crate notice for {crate_name!r}"
+    assert "Boost Software License - Version 1.0" in notices
+    assert "MIT License" in notices
+
+
+def test_auto_publish_site_artifact_handoff_matches_direct_commit_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove isolated generate-docs -> artifact -> publish-and-verify produces byte-identical committed site content."""
+    mod = _load_antigravity_workflow_module()
+    version = "5.8.1"
+    post_rel = Path("blog/2026/december/datagrunt-5-8-1-release-highlights.md")
+    dotted_post_rel = Path("blog/2026/december/datagrunt-5.8.1-release-highlights.md")
+    docs_rel = Path("docs/_index.md")
+    untouched_rel = Path("docs/csv-guide.md")
+
+    post_body = (
+        "---\n"
+        'title: "Datagrunt 5.8.1: Release Highlights"\n'
+        "date: 2026-12-10T14:00:00+00:00\n"
+        "draft: false\n"
+        "---\n\n"
+        "Read the [CSV guide](/docs/csv-guide/) and [GitHub](https://github.com/pmgraham/datagrunt).\n\n"
+        "```python\n"
+        "from datagrunt import CSVReader, PDFReader\n"
+        "from datagrunt.core import CSVComponents\n"
+        "```\n"
+    )
+    updated_docs_body = "# Datagrunt Docs\n\nUpdated for 5.8.1.\n"
+    initial_docs_body = "# Datagrunt Docs\n\nInitial 5.8.0.\n"
+    untouched_body = "# CSV Guide\n\nUnchanged content.\n"
+
+    # Set up a real bare git remote for datagrunt-site with initial content/.
+    origin = tmp_path / "datagrunt-site-origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, timeout=15)
+
+    def _clone_site(dest: Path) -> Path:
+        subprocess.run(["git", "clone", str(origin), str(dest)], check=True, timeout=15)
+        subprocess.run(["git", "-C", str(dest), "checkout", "-B", "main"], check=True, timeout=15)
+        return dest
+
+    seed_site = _clone_site(tmp_path / "seed-site")
+    (seed_site / "content" / "blog").mkdir(parents=True)
+    (seed_site / "content" / docs_rel).parent.mkdir(parents=True, exist_ok=True)
+    (seed_site / "content" / docs_rel).write_text(initial_docs_body, encoding="utf-8")
+    (seed_site / "content" / untouched_rel).write_text(untouched_body, encoding="utf-8")
+    (seed_site / "hugo.toml").write_text('baseURL = "https://www.datagrunt.io/"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed_site), "add", "."], check=True, timeout=15)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(seed_site),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init site",
+        ],
+        check=True,
+        timeout=15,
+    )
+    subprocess.run(["git", "-C", str(seed_site), "push", "-u", "origin", "main"], check=True, timeout=15)
+
+    # Path A (reference): direct single-checkout generation + validation + commit.
+    direct_site = _clone_site(tmp_path / "direct-site")
+    direct_repo = tmp_path / "direct-repo"
+    direct_repo.mkdir()
+    (direct_repo / "src").symlink_to(ROOT / "src")
+
+    # Path B (split workflow): prepare-context content/ snapshot (no .git/) -> generate-docs -> publish-and-verify.
+    gen_site = tmp_path / "gen-site"
+    shutil.copytree(seed_site / "content", gen_site / "content")
+    assert not (gen_site / ".git").exists()
+    gen_repo = tmp_path / "gen-repo"
+    gen_repo.mkdir()
+    (gen_repo / "src").symlink_to(ROOT / "src")
+
+    captured_policies: dict[str, object] = {}
+
+    class _ReleaseStubAgent:
+        conversation_id = "conv-parity-789"
+
+        def __init__(self, config: object) -> None:
+            self.config = config
+
+        async def __aenter__(self) -> "_ReleaseStubAgent":
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> AsyncIterator[str]:
+            target_site = Path(os.environ["DATAGRUNT_SITE_DIR"])
+            post_file = target_site / "content" / dotted_post_rel
+            post_file.parent.mkdir(parents=True, exist_ok=True)
+            post_file.write_text(post_body, encoding="utf-8")
+            (target_site / "content" / docs_rel).write_text(updated_docs_body, encoding="utf-8")
+
+            async def _tokens() -> AsyncIterator[str]:
+                yield "generated"
+
+            return _tokens()
+
+    google_mod, antigravity_mod, hooks_mod, types_mod = _make_antigravity_stubs(_ReleaseStubAgent, captured_policies)
+    monkeypatch.setitem(sys.modules, "google", google_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity", antigravity_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.hooks", hooks_mod)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", types_mod)
+    monkeypatch.delenv("USE_VERTEX", raising=False)
+
+    # Run Path A (direct).
+    monkeypatch.setenv("DATAGRUNT_SITE_DIR", str(direct_site))
+    asyncio.run(
+        mod.run_agent(
+            version=version,
+            commit_log="abc feat",
+            file_stat="1 file",
+            git_diff="diff",
+            repo_dir=direct_repo,
+        )
+    )
+
+    # Run Path B (isolated generate-docs with --export-dir -> publish-and-verify --apply-artifact).
+    artifact_dir = tmp_path / "docs-artifact"
+    monkeypatch.setenv("DATAGRUNT_SITE_DIR", str(gen_site))
+    asyncio.run(
+        mod.run_agent(
+            version=version,
+            commit_log="abc feat",
+            file_stat="1 file",
+            git_diff="diff",
+            repo_dir=gen_repo,
+            export_dir=artifact_dir,
+        )
+    )
+
+    # Verify policy predicates constructed for generate-docs behave as expected.
+    policy_by_tool = {p.tool: p for p in captured_policies["policies"] if p.decision == "APPROVE"}
+    assert policy_by_tool["create_file"].when(
+        types_mod.ToolCall("create_file", canonical_path=str(gen_site / "content" / post_rel))
+    )
+    assert policy_by_tool["create_file"].when(
+        types_mod.ToolCall(
+            "create_file",
+            args={"Path": post_rel.as_posix()},
+            canonical_path=str(gen_site / "content" / post_rel),
+        )
+    )
+    assert not policy_by_tool["create_file"].when(types_mod.ToolCall("create_file", args={"Path": "README.md"}))
+    assert not policy_by_tool["create_file"].when(
+        types_mod.ToolCall("create_file", args={"Path": "datagrunt/SECURITY.md"})
+    )
+    assert not policy_by_tool["create_file"].when(
+        types_mod.ToolCall("create_file", canonical_path=str(gen_repo / "scripts" / "verify_site_deploy.py"))
+    )
+    assert policy_by_tool["view_file"].when(types_mod.ToolCall("view_file", canonical_path=str(gen_repo / "README.md")))
+    assert not policy_by_tool["view_file"].when(types_mod.ToolCall("view_file", canonical_path=str(gen_repo / ".env")))
+
+    # Apply artifact via CLI entrypoint on a fresh checkout of datagrunt-site.
+    publish_site = _clone_site(tmp_path / "publish-site")
+    mod.main(
+        [
+            "--apply-artifact",
+            str(artifact_dir),
+            "--site-dir",
+            str(publish_site),
+            "--version",
+            version,
+        ]
+    )
+
+    # Commit content/ in both direct_site and publish_site and assert identical git tree under content/ + hugo.toml.
+    for site_checkout in (direct_site, publish_site):
+        subprocess.run(["git", "-C", str(site_checkout), "add", "content/"], check=True, timeout=15)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(site_checkout),
+                "-c",
+                "user.name=github-actions[bot]",
+                "-c",
+                "user.email=github-actions[bot]@users.noreply.github.com",
+                "commit",
+                "-m",
+                f"docs: release blog post for version {version}",
+            ],
+            check=True,
+            timeout=15,
+        )
+
+    def _committed_tree(site_checkout: Path) -> dict[str, bytes]:
+        listing = subprocess.run(
+            ["git", "-C", str(site_checkout), "ls-tree", "-r", "--name-only", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.splitlines()
+        return {
+            rel: subprocess.run(
+                ["git", "-C", str(site_checkout), "show", f"HEAD:{rel}"],
+                check=True,
+                capture_output=True,
+                timeout=15,
+            ).stdout
+            for rel in sorted(listing)
+        }
+
+    direct_tree = _committed_tree(direct_site)
+    publish_tree = _committed_tree(publish_site)
+    assert publish_tree == direct_tree
+    assert f"content/{post_rel.as_posix()}" in publish_tree
+    assert publish_tree[f"content/{post_rel.as_posix()}"].decode("utf-8") == post_body
+    assert publish_tree[f"content/{docs_rel.as_posix()}"].decode("utf-8") == updated_docs_body
+    assert publish_tree[f"content/{untouched_rel.as_posix()}"].decode("utf-8") == untouched_body

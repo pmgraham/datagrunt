@@ -79,3 +79,131 @@ products or services of Licensee, or any third party.
 8. By copying, installing or otherwise using Python, Licensee
 agrees to be bound by the terms and conditions of this License
 Agreement.
+
+
+2. Statically Linked Rust Crates (Binary Wheels)
+------------------------------------------------
+
+Pre-built binary wheels for datagrunt statically link the compiled Rust
+extension module (`datagrunt._native`, built from `rust/datagrunt-python` and
+`rust/datagrunt-core`). The third-party runtime Rust crates linked into the
+distributed binary extension (derived from `rust/Cargo.lock`,
+`rust/datagrunt-core/Cargo.toml`, and `rust/datagrunt-python/Cargo.toml`) are
+listed below with their SPDX license expressions, upstream repositories, and
+applicable copyright notices:
+
+  - aho-corasick 1.1.4 — Unlicense OR MIT (elected: MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/aho-corasick
+
+  - bit-set 0.8.0 — Apache-2.0 OR MIT (elected: MIT)
+    Copyright (c) 2023 The Rust Project Developers
+    https://github.com/contain-rs/bit-set
+
+  - bit-vec 0.8.0 — Apache-2.0 OR MIT (elected: MIT)
+    Copyright (c) 2023 The Rust Project Developers
+    https://github.com/contain-rs/bit-vec
+
+  - csv 1.4.0 — Unlicense OR MIT (elected: MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/rust-csv
+
+  - csv-core 0.1.13 — Unlicense OR MIT (elected: MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/rust-csv
+
+  - fancy-regex 0.20.2 — MIT
+    Copyright 2015 The Fancy Regex Authors
+    https://github.com/fancy-regex/fancy-regex
+
+  - itoa 1.0.18 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) David Tolnay
+    https://github.com/dtolnay/itoa
+
+  - libc 0.2.186 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) The Rust Project Developers
+    https://github.com/rust-lang/libc
+
+  - memchr 2.8.2 — Unlicense OR MIT (elected: MIT)
+    Copyright (c) 2015 Andrew Gallant
+    https://github.com/BurntSushi/memchr
+
+  - once_cell 1.21.4 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) Aleksey Kladov
+    https://github.com/matklad/once_cell
+
+  - portable-atomic 1.13.1 — Apache-2.0 OR MIT (elected: MIT)
+    Copyright (c) Taiki Endo and portable-atomic contributors
+    https://github.com/taiki-e/portable-atomic
+
+  - pyo3 0.30.1 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) 2017-present PyO3 Project and Contributors
+    https://github.com/pyo3/pyo3
+
+  - pyo3-ffi 0.30.1 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) 2017-present PyO3 Project and Contributors
+    https://github.com/pyo3/pyo3
+
+  - regex-automata 0.4.16 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/regex
+
+  - regex-syntax 0.8.11 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) 2014 The Rust Project Developers
+    https://github.com/rust-lang/regex
+
+  - ryu 1.0.23 — Apache-2.0 OR BSL-1.0 (elected: BSL-1.0)
+    Copyright (c) David Tolnay
+    https://github.com/dtolnay/ryu
+
+  - serde_core 1.0.228 — MIT OR Apache-2.0 (elected: MIT)
+    Copyright (c) Erick Tryzelaar and David Tolnay
+    https://github.com/serde-rs/serde
+
+
+MIT License
+-----------
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+Boost Software License - Version 1.0 - August 17th, 2003
+--------------------------------------------------------
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

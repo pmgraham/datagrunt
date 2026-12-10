@@ -6,8 +6,8 @@ Only the latest release line receives security fixes.
 
 | Version | Supported |
 |---------|-----------|
-| 4.x (latest release) | ✅ |
-| < 4.0 | ❌ |
+| 5.x (latest release) | ✅ |
+| < 5.0 | ❌ |
 
 ## Reporting a vulnerability
 
