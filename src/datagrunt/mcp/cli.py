@@ -225,6 +225,35 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
         help="Allowed Origin header for DNS rebinding protection (repeatable, or DATAGRUNT_MCP_ALLOWED_ORIGINS).",
     )
     http_group.add_argument(
+        "--allow-unrestricted-hosts",
+        action="store_true",
+        default=_env_bool(environ, "DATAGRUNT_MCP_ALLOW_UNRESTRICTED_HOSTS", False),
+        help=(
+            "Explicitly opt in to disabling DNS-rebinding Host/Origin validation on non-loopback binds "
+            "when no --allowed-host or --allowed-origin is set (e.g. behind a reverse proxy enforcing Host)."
+        ),
+    )
+    http_group.add_argument(
+        "--trust-proxy-headers",
+        action="store_true",
+        default=_env_bool(environ, "DATAGRUNT_MCP_TRUST_PROXY_HEADERS", False),
+        help=(
+            "Trust X-Forwarded-For from --trusted-proxy peers for per-client rate limiting "
+            "(requires --trusted-proxy or DATAGRUNT_MCP_TRUSTED_PROXIES)."
+        ),
+    )
+    http_group.add_argument(
+        "--trusted-proxy",
+        dest="trusted_proxies",
+        action="append",
+        default=None,
+        metavar="IP_OR_CIDR",
+        help=(
+            "Trusted reverse-proxy IP or CIDR allowed to supply X-Forwarded-For "
+            "(repeatable, or comma-separated DATAGRUNT_MCP_TRUSTED_PROXIES)."
+        ),
+    )
+    http_group.add_argument(
         "--rate-limit-rpm",
         type=int,
         default=None,
@@ -297,6 +326,9 @@ def config_from_args(
     allowed_origins = tuple(
         args.allowed_origins if args.allowed_origins else _env_list(environ, "DATAGRUNT_MCP_ALLOWED_ORIGINS", sep=",")
     )
+    trusted_proxies = tuple(
+        args.trusted_proxies if args.trusted_proxies else _env_list(environ, "DATAGRUNT_MCP_TRUSTED_PROXIES", sep=",")
+    )
 
     http_settings = HTTPSettings(
         host=args.host,
@@ -304,6 +336,9 @@ def config_from_args(
         path=args.path,
         auth_token=auth_token,
         allow_insecure_no_auth=bool(args.allow_insecure_no_auth),
+        allow_unrestricted_hosts=bool(args.allow_unrestricted_hosts),
+        trust_proxy_headers=bool(args.trust_proxy_headers),
+        trusted_proxies=trusted_proxies,
         stateless_http=bool(args.stateless_http),
         json_response=bool(args.json_response),
         allowed_hosts=allowed_hosts,

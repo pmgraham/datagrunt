@@ -25,7 +25,7 @@ from starlette.routing import Route
 from datagrunt import __version__
 from datagrunt.mcp import tools as mcp_tools
 from datagrunt.mcp.config import HTTPSettings, MCPServerConfig, is_loopback_host
-from datagrunt.mcp.exceptions import DatagruntMCPError
+from datagrunt.mcp.exceptions import ConfigurationError, DatagruntMCPError
 from datagrunt.mcp.http_security import ASGIApp, wrap_http_security
 from datagrunt.mcp.sandbox import PathSandbox
 
@@ -379,6 +379,18 @@ def _healthz(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+def _host_pattern_is_loopback(host_pat: str) -> bool:
+    """Return True when a ``Host`` allowlist pattern (e.g. ``127.0.0.1:*``, ``[::1]:*``) targets loopback."""
+    cleaned = host_pat.strip()
+    if cleaned.startswith("["):
+        end_bracket = cleaned.find("]")
+        if end_bracket == -1:
+            return False
+        return is_loopback_host(cleaned[: end_bracket + 1])
+    host_only = cleaned.rsplit(":", 1)[0] if ":" in cleaned else cleaned
+    return is_loopback_host(host_only)
+
+
 def _build_transport_security(http_cfg: HTTPSettings) -> TransportSecuritySettings | None:
     """Build DNS-rebinding protection settings covering all loopback aliases and partial configs."""
     if http_cfg.allowed_hosts or http_cfg.allowed_origins:
@@ -391,9 +403,11 @@ def _build_transport_security(http_cfg: HTTPSettings) -> TransportSecuritySettin
                 if netloc and netloc not in hosts:
                     hosts.append(netloc)
         if not origins:
-            # Derive matching HTTP/HTTPS origins from configured allowed Host entries.
+            # Derive HTTPS-only origins for non-loopback hosts (never plaintext http://);
+            # allow both http/https only for explicit loopback host entries.
             for host_pat in hosts:
-                for scheme in ("http", "https"):
+                schemes = ("http", "https") if _host_pattern_is_loopback(host_pat) else ("https",)
+                for scheme in schemes:
                     candidate = f"{scheme}://{host_pat}"
                     if candidate not in origins:
                         origins.append(candidate)
@@ -417,6 +431,19 @@ def _build_transport_security(http_cfg: HTTPSettings) -> TransportSecuritySettin
             allowed_origins=origins,
         )
 
+    if not http_cfg.allow_unrestricted_hosts:
+        raise ConfigurationError(
+            f"Refusing to bind Streamable HTTP to non-loopback host {http_cfg.host!r} without "
+            "allowed_hosts or allowed_origins configured for DNS-rebinding protection. "
+            "Pass --allowed-host (or DATAGRUNT_MCP_ALLOWED_HOSTS), bind to 127.0.0.1, or explicitly "
+            "opt in with --allow-unrestricted-hosts when running behind a proxy enforcing Host/Origin checks."
+        )
+
+    logger.warning(
+        "Streamable HTTP bound to non-loopback host %r with allow_unrestricted_hosts=True and no "
+        "allowed_hosts/allowed_origins; DNS-rebinding Host/Origin validation is disabled.",
+        http_cfg.host,
+    )
     return None
 
 
@@ -447,6 +474,8 @@ def create_streamable_http_app(config: MCPServerConfig | None = None) -> ASGIApp
         app,
         auth_token=http_cfg.auth_token,
         rate_limit_rpm=http_cfg.rate_limit_rpm,
+        trust_proxy_headers=http_cfg.trust_proxy_headers,
+        trusted_proxies=http_cfg.trusted_proxies,
     )
 
 

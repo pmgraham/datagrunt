@@ -11,7 +11,9 @@ Every function in this module:
 
 from __future__ import annotations
 
+import struct
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,7 +26,7 @@ from datagrunt.mcp._cache import (
     sheet_cache_key,
 )
 from datagrunt.mcp._json import json_safe_value
-from datagrunt.mcp.config import MCPServerConfig
+from datagrunt.mcp.config import MAX_ALLOWED_OFFSET, MCPServerConfig
 from datagrunt.mcp.exceptions import DatagruntMCPError, PathAccessError
 from datagrunt.mcp.sandbox import PathSandbox, detect_format
 
@@ -59,14 +61,122 @@ _PDF_FORMAT_SUFFIXES: dict[str, frozenset[str]] = {
     "parquet": frozenset({".parquet"}),
     "csv": frozenset({".csv"}),
 }
-_ZIP_EXCEL_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"})
+_ZIP_EXCEL_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xlsb", ".xltx", ".xltm"})
+_MAX_ZIP_ENTRIES = 10_000
+_ZIP_STREAM_CHUNK_BYTES = 65_536
+_ZIP_RATIO_THRESHOLD_BYTES = 10 * 1024 * 1024
+_ZIP_MAX_COMPRESSION_RATIO = 100
 _PDF_OCR_MODES = frozenset({"auto", "always", "never"})
 _PDF_ELEMENT_KINDS = frozenset({"heading", "paragraph", "key_value", "table", "list", "figure"})
 _SQL_ALIAS = "data"
 
 
+def _verify_zip_excel_budget(resolved: Path, budget: int) -> None:
+    """Verify ZIP-backed Excel archives (.xlsx/.xlsm/.xlsb/.xltx/.xltm) via bounded streaming."""
+    compressed_size = max(1, resolved.stat().st_size)
+    with resolved.open("rb") as raw_fp:
+        try:
+            zf = zipfile.ZipFile(raw_fp, "r")
+        except zipfile.BadZipFile:
+            return
+        with zf:
+            infos = zf.infolist()
+            if len(infos) > _MAX_ZIP_ENTRIES:
+                raise PathAccessError(
+                    f"Uncompressed Excel archive entry count ({len(infos)}) exceeds safety limit ({_MAX_ZIP_ENTRIES})"
+                )
+            total_declared = sum(info.file_size for info in infos)
+            if total_declared > budget:
+                raise PathAccessError(
+                    f"Uncompressed Excel archive size ({total_declared} bytes) exceeds max_file_bytes ({budget} bytes)"
+                )
+            # Detect overlapping ZIP entries (classic overlapping-entry zip bomb structure).
+            data_entries = sorted(
+                (info for info in infos if not info.is_dir() and info.compress_size > 0),
+                key=lambda item: item.header_offset,
+            )
+            prev_end = -1
+            for info in data_entries:
+                if info.header_offset < prev_end:
+                    raise PathAccessError("Uncompressed Excel archive contains overlapping ZIP entries")
+                name_len = len(info.filename.encode("utf-8", errors="replace"))
+                prev_end = info.header_offset + 30 + name_len + info.compress_size
+
+            # Stream-verify actual decompressed bytes to defeat spoofed info.file_size/compress_size headers.
+            actual_total = 0
+
+            def _account_bytes(nbytes: int) -> None:
+                nonlocal actual_total
+                actual_total += nbytes
+                if actual_total > budget:
+                    raise PathAccessError(
+                        f"Uncompressed Excel archive size (>{budget} bytes) exceeds max_file_bytes ({budget} bytes)"
+                    )
+                if (
+                    actual_total > _ZIP_RATIO_THRESHOLD_BYTES
+                    and actual_total > compressed_size * _ZIP_MAX_COMPRESSION_RATIO
+                ):
+                    raise PathAccessError(
+                        f"Uncompressed Excel archive size ({actual_total} bytes) exceeds "
+                        f"compression ratio safety limit ({_ZIP_MAX_COMPRESSION_RATIO}:1)"
+                    )
+
+            for info in infos:
+                if info.is_dir():
+                    continue
+                if info.compress_type == zipfile.ZIP_STORED:
+                    _account_bytes(max(info.file_size, info.compress_size))
+                    continue
+                if info.compress_type == zipfile.ZIP_DEFLATED:
+                    raw_fp.seek(info.header_offset)
+                    lhdr = raw_fp.read(30)
+                    if len(lhdr) < 30 or lhdr[:4] != b"PK\x03\x04":
+                        raise PathAccessError("Uncompressed Excel archive contains a malformed ZIP local header")
+                    fname_len, extra_len = struct.unpack("<HH", lhdr[26:30])
+                    data_offset = info.header_offset + 30 + fname_len + extra_len
+                    raw_fp.seek(data_offset)
+                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                    remaining = max(0, compressed_size - data_offset)
+                    try:
+                        while not decomp.eof and remaining > 0:
+                            comp_chunk = raw_fp.read(min(_ZIP_STREAM_CHUNK_BYTES, remaining))
+                            if not comp_chunk:
+                                break
+                            remaining -= len(comp_chunk)
+                            to_feed = comp_chunk
+                            while to_feed:
+                                max_out = min(_ZIP_STREAM_CHUNK_BYTES, budget - actual_total + 1)
+                                out = decomp.decompress(to_feed, max_out)
+                                if out:
+                                    _account_bytes(len(out))
+                                if decomp.eof:
+                                    break
+                                to_feed = decomp.unconsumed_tail
+                        while True:
+                            max_out = min(_ZIP_STREAM_CHUNK_BYTES, budget - actual_total + 1)
+                            tail = decomp.flush(max_out)
+                            if not tail:
+                                break
+                            _account_bytes(len(tail))
+                    except zlib.error as exc:
+                        raise PathAccessError("Uncompressed Excel archive contains a corrupt deflate stream") from exc
+                    continue
+
+                # Non-DEFLATED compression method (e.g. BZIP2/LZMA): stream via ZipFile and fail closed on corruption.
+                try:
+                    with zf.open(info, "r") as member:
+                        while True:
+                            max_out = min(_ZIP_STREAM_CHUNK_BYTES, budget - actual_total + 1)
+                            chunk = member.read(max_out)
+                            if not chunk:
+                                break
+                            _account_bytes(len(chunk))
+                except (zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
+                    raise PathAccessError("Uncompressed Excel archive failed decompression safety check") from exc
+
+
 def _check_uncompressed_budget(resolved: Path, fmt: str, config: MCPServerConfig) -> None:
-    """Guard against Parquet RLE/dictionary bombs and XLSX zip bombs before full materialization."""
+    """Guard against Parquet RLE/dictionary bombs and XLSX/XLSB zip bombs before full materialization."""
     budget = config.max_file_bytes
     if fmt == "parquet" and resolved.stat().st_size > 0:
         import pyarrow.parquet as pq
@@ -85,15 +195,7 @@ def _check_uncompressed_budget(resolved: Path, fmt: str, config: MCPServerConfig
                 f"exceeds max_file_bytes ({budget} bytes)"
             )
     elif fmt == "excel" and resolved.suffix.lower() in _ZIP_EXCEL_SUFFIXES and resolved.stat().st_size > 0:
-        try:
-            with zipfile.ZipFile(resolved, "r") as zf:
-                total_uncompressed = sum(info.file_size for info in zf.infolist())
-        except zipfile.BadZipFile:
-            return
-        if total_uncompressed > budget:
-            raise PathAccessError(
-                f"Uncompressed Excel archive size ({total_uncompressed} bytes) exceeds max_file_bytes ({budget} bytes)"
-            )
+        _verify_zip_excel_budget(resolved, budget)
 
 
 def _require_positive_int(name: str, value: object, *, maximum: int | None = None) -> int:
@@ -104,9 +206,11 @@ def _require_positive_int(name: str, value: object, *, maximum: int | None = Non
     return value
 
 
-def _require_non_negative_int(name: str, value: object) -> int:
+def _require_non_negative_int(name: str, value: object, *, maximum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
     return value
 
 
@@ -157,6 +261,7 @@ def server_info(config: MCPServerConfig, sandbox: PathSandbox) -> dict[str, Any]
             "max_chars": config.max_chars,
             "max_file_bytes": config.max_file_bytes,
             "max_sql_memory": config.max_sql_memory,
+            "max_sql_result_bytes": config.max_sql_result_bytes,
         },
         "supported_formats": ["csv", "tsv", "excel", "parquet", "pdf", "pdf_bundle"],
     }
@@ -448,7 +553,7 @@ def read_sample(
 ) -> dict[str, Any]:
     """Read a bounded sample or page of rows from a CSV, Excel, or Parquet file."""
     effective_rows = _require_positive_int("n_rows", n_rows, maximum=config.max_rows)
-    effective_offset = _require_non_negative_int("offset", offset)
+    effective_offset = _require_non_negative_int("offset", offset, maximum=MAX_ALLOWED_OFFSET)
     resolved = sandbox.resolve_read(path, allow_dir=False)
     fmt = detect_format(resolved)
     if fmt not in ("csv", "excel", "parquet"):
@@ -620,6 +725,7 @@ def query_file(
         sql,
         max_rows=limit,
         max_memory=config.max_sql_memory,
+        max_result_bytes=config.max_sql_result_bytes,
         timeout_s=config.sql_timeout_s,
         alias=_SQL_ALIAS,
     )
@@ -923,7 +1029,7 @@ def pdf_extract_elements(
         raise ValueError(f"kind must be one of {sorted(_PDF_ELEMENT_KINDS)} or None, got {kind!r}")
     if not isinstance(include_hidden, bool):
         raise ValueError(f"include_hidden must be a bool, got {type(include_hidden).__name__}")
-    effective_offset = _require_non_negative_int("offset", offset)
+    effective_offset = _require_non_negative_int("offset", offset, maximum=MAX_ALLOWED_OFFSET)
     effective_limit = _require_positive_int("limit", limit, maximum=config.max_rows)
 
     resolved = sandbox.resolve_read(path, allow_dir=True)

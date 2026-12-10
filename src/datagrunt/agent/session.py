@@ -8,9 +8,11 @@ future schema versions.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
+import stat
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,12 +24,16 @@ from datagrunt.agent.exceptions import SessionError
 from datagrunt.agent.types import SESSION_FORMAT_VERSION, AgentMessage, AgentStep, TokenUsage
 
 __all__ = [
+    "MAX_SESSION_BYTES",
     "SESSION_MIGRATIONS",
     "SessionData",
     "atomic_write_private_text",
     "load_session",
     "save_session",
 ]
+
+MAX_SESSION_BYTES = 16 * 1024 * 1024
+"""Maximum allowed persisted session file size in bytes (16 MiB)."""
 
 SESSION_MIGRATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {}
 """Explicit version-to-version migration registry; unknown/future versions fail closed."""
@@ -218,13 +224,62 @@ def save_session(session: SessionData, path: str | Path) -> Path:
     return atomic_write_private_text(target, text)
 
 
-def load_session(path: str | Path) -> SessionData:
-    """Load, migrate (if registered), and validate a persisted session JSON file (I18)."""
-    target = Path(path)
+def _read_session_bytes(target: Path, *, max_bytes: int) -> bytes:
+    """Read a regular, non-symlink session file up to ``max_bytes`` without TOCTOU."""
+    if target.is_symlink():
+        raise SessionError(f"Refusing to read symlink session file: {target}")
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        fd = os.open(str(target), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SessionError(f"Refusing to read symlink session file: {target}") from exc
+        raise SessionError(f"Could not read session file {target}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SessionError(f"Session path is not a regular file: {target}")
+        if st.st_size > max_bytes:
+            raise SessionError(
+                f"Session file {target} size ({st.st_size} bytes) exceeds maximum allowed size ({max_bytes} bytes)"
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = 65_536
+        while True:
+            remaining = max_bytes - total + 1
+            chunk = os.read(fd, min(chunk_size, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise SessionError(f"Session file {target} exceeds maximum allowed size ({max_bytes} bytes)")
+            chunks.append(chunk)
+        return b"".join(chunks)
     except OSError as exc:
         raise SessionError(f"Could not read session file {target}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def load_session(path: str | Path, *, max_bytes: int = MAX_SESSION_BYTES) -> SessionData:
+    """Load, migrate (if registered), and validate a persisted session JSON file (I18)."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    target = Path(path)
+    raw_bytes = _read_session_bytes(target, max_bytes=max_bytes)
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SessionError(f"Session file {target} is not valid UTF-8: {exc}") from exc
 
     try:
         raw_data = json.loads(raw_text)

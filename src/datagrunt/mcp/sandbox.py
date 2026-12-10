@@ -61,6 +61,14 @@ def _is_within_any(path: Path, roots: tuple[Path, ...]) -> bool:
     return any(path.is_relative_to(root) for root in roots)
 
 
+def _lexical_normalize(path: Path) -> Path:
+    return Path(os.path.normpath(str(path)))
+
+
+def _uniform_read_error(raw_path: str) -> PathAccessError:
+    return PathAccessError(f"Access denied or path not found: {raw_path!r}")
+
+
 class PathSandbox:
     """Confines every read, list, and write path strictly within configured canonical roots."""
 
@@ -87,13 +95,27 @@ class PathSandbox:
         text = _validate_raw_path(raw_path, label="path")
         candidate = self._anchor_candidate(text, self._roots, mode="read")
 
+        # Check lexical (for relative paths) and non-strict canonical containment BEFORE
+        # resolve(strict=True) so out-of-root probes cannot distinguish existing vs missing host paths.
+        if not Path(text).is_absolute():
+            if not _is_within_any(_lexical_normalize(candidate), self._roots):
+                raise _uniform_read_error(raw_path)
+
+        try:
+            non_strict = candidate.resolve(strict=False)
+        except OSError as exc:
+            raise _uniform_read_error(raw_path) from exc
+
+        if not _is_within_any(non_strict, self._roots):
+            raise _uniform_read_error(raw_path)
+
         try:
             resolved = candidate.resolve(strict=True)
         except OSError as exc:
-            raise PathAccessError(f"Path not found or inaccessible: {raw_path!r}") from exc
+            raise _uniform_read_error(raw_path) from exc
 
         if not _is_within_any(resolved, self._roots):
-            raise PathAccessError(f"Access denied: path {raw_path!r} is outside allowed roots")
+            raise _uniform_read_error(raw_path)
 
         try:
             st = resolved.stat()
@@ -146,6 +168,10 @@ class PathSandbox:
 
         text = _validate_raw_path(raw_path, label="output_path")
         candidate = self._anchor_candidate(text, self._write_roots, mode="write")
+
+        # Reject lexically escaping relative paths before probing the filesystem.
+        if not Path(text).is_absolute() and not _is_within_any(_lexical_normalize(candidate), self._write_roots):
+            raise PathAccessError(f"Write denied: output path {raw_path!r} is outside allowed write roots")
 
         # Never follow an existing symlink at the target itself.
         if candidate.is_symlink():
@@ -349,14 +375,31 @@ class PathSandbox:
         if len(roots) == 1:
             return roots[0] / raw
         if mode == "read":
-            matches = [root / raw for root in roots if (root / raw).exists()]
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
+            matches: list[Path] = []
+            for root in roots:
+                cand = root / raw
+                if not _lexical_normalize(cand).is_relative_to(root):
+                    continue
+                try:
+                    non_strict = cand.resolve(strict=False)
+                except OSError:
+                    continue
+                if not _is_within_any(non_strict, roots):
+                    continue
+                try:
+                    resolved = cand.resolve(strict=True)
+                except OSError:
+                    continue
+                if _is_within_any(resolved, roots):
+                    matches.append(resolved)
+            unique_matches = list(dict.fromkeys(matches))
+            if len(unique_matches) == 1:
+                return unique_matches[0]
+            if len(unique_matches) > 1:
                 raise PathAccessError(
                     f"Relative path {text!r} is ambiguous across multiple configured roots; pass an absolute path."
                 )
-            raise PathAccessError(f"Path not found in any configured root: {text!r}")
+            raise _uniform_read_error(text)
         raise PathAccessError(
             f"Relative output path {text!r} is ambiguous across multiple write roots; pass an absolute path."
         )

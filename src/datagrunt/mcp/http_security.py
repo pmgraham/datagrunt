@@ -14,7 +14,7 @@ import json
 import math
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, MutableMapping, Sequence
 from typing import Any
 
 __all__ = [
@@ -66,6 +66,11 @@ def _get_header(scope: MutableMapping[str, Any], name: bytes) -> bytes | None:
         if key.lower() == target:
             return value
     return None
+
+
+def _get_all_headers(scope: MutableMapping[str, Any], name: bytes) -> list[bytes]:
+    target = name.lower()
+    return [value for key, value in scope.get("headers", ()) if key.lower() == target]
 
 
 class SecurityHeadersMiddleware:
@@ -162,20 +167,95 @@ class BearerAuthMiddleware:
         await self._app(scope, receive, send)
 
 
-def _normalize_client_bucket(client: Any) -> str:
-    """Return a rate-limit key for ``scope['client']``, grouping IPv6 addresses by /64."""
-    if not client or len(client) < 1:
-        return "unknown"
-    raw = str(client[0]).strip()
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_ip(raw: str) -> _IPAddress | None:
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
     try:
-        addr = ipaddress.ip_address(raw)
+        addr = ipaddress.ip_address(cleaned)
     except ValueError:
-        return raw or "unknown"
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _normalize_ip_bucket(addr: _IPAddress) -> str:
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             return str(addr.ipv4_mapped)
         return str(ipaddress.IPv6Network((addr, 64), strict=False))
     return str(addr)
+
+
+def _normalize_client_bucket(client: Any) -> str:
+    """Return a rate-limit key for ``scope['client']``, grouping IPv6 addresses by /64."""
+    if not client or len(client) < 1:
+        return "unknown"
+    raw = str(client[0]).strip()
+    parsed = _parse_ip(raw)
+    if parsed is None:
+        return raw or "unknown"
+    return _normalize_ip_bucket(parsed)
+
+
+def _ip_in_networks(addr: _IPAddress, networks: tuple[_IPNetwork, ...]) -> bool:
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
+def _parse_trusted_proxies(trusted_proxies: Sequence[str]) -> tuple[_IPNetwork, ...]:
+    parsed: list[_IPNetwork] = []
+    for entry in trusted_proxies:
+        cleaned = str(entry).strip()
+        if not cleaned:
+            continue
+        parsed.append(ipaddress.ip_network(cleaned, strict=False))
+    return tuple(parsed)
+
+
+def _extract_client_bucket(
+    scope: MutableMapping[str, Any],
+    *,
+    trust_proxy_headers: bool,
+    trusted_networks: tuple[_IPNetwork, ...],
+) -> str:
+    """Resolve client rate-limit bucket, honoring X-Forwarded-For only from trusted proxies."""
+    client = scope.get("client")
+    if not trust_proxy_headers or not trusted_networks:
+        return _normalize_client_bucket(client)
+    if not client or len(client) < 1:
+        return "unknown"
+    peer_ip = _parse_ip(str(client[0]))
+    if peer_ip is None or not _ip_in_networks(peer_ip, trusted_networks):
+        return _normalize_client_bucket(client)
+
+    raw_xff_headers = _get_all_headers(scope, b"x-forwarded-for")
+    if not raw_xff_headers:
+        return _normalize_ip_bucket(peer_ip)
+
+    tokens: list[str] = []
+    for hdr in raw_xff_headers:
+        text = hdr.decode("latin-1")
+        for part in text.split(","):
+            stripped = part.strip()
+            if stripped:
+                tokens.append(stripped)
+
+    last_valid_trusted: _IPAddress | None = None
+    for token in reversed(tokens):
+        parsed = _parse_ip(token)
+        if parsed is None:
+            return _normalize_ip_bucket(last_valid_trusted or peer_ip)
+        if _ip_in_networks(parsed, trusted_networks):
+            last_valid_trusted = parsed
+            continue
+        return _normalize_ip_bucket(parsed)
+
+    return _normalize_ip_bucket(last_valid_trusted or peer_ip)
 
 
 class RateLimitMiddleware:
@@ -189,14 +269,21 @@ class RateLimitMiddleware:
         window_seconds: float = 60.0,
         max_tracked_clients: int = 4096,
         clock: Callable[[], float] = time.monotonic,
+        trust_proxy_headers: bool = False,
+        trusted_proxies: Sequence[str] = (),
     ) -> None:
         if requests_per_minute < 1:
             raise ValueError("requests_per_minute must be >= 1")
+        parsed_proxies = _parse_trusted_proxies(trusted_proxies)
+        if trust_proxy_headers and not parsed_proxies:
+            raise ValueError("trusted_proxies must be non-empty when trust_proxy_headers is True")
         self._app = app
         self._limit = requests_per_minute
         self._window = window_seconds
         self._max_clients = max_tracked_clients
         self._clock = clock
+        self._trust_proxy_headers = trust_proxy_headers
+        self._trusted_networks = parsed_proxies
         self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     async def __call__(self, scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
@@ -204,7 +291,11 @@ class RateLimitMiddleware:
             await self._app(scope, receive, send)
             return
 
-        client_key = _normalize_client_bucket(scope.get("client"))
+        client_key = _extract_client_bucket(
+            scope,
+            trust_proxy_headers=self._trust_proxy_headers,
+            trusted_networks=self._trusted_networks,
+        )
         now = self._clock()
         cutoff = now - self._window
 
@@ -240,6 +331,8 @@ def wrap_http_security(
     auth_token: str | None = None,
     rate_limit_rpm: int = 120,
     clock: Callable[[], float] = time.monotonic,
+    trust_proxy_headers: bool = False,
+    trusted_proxies: Sequence[str] = (),
 ) -> ASGIApp:
     """Wrap an ASGI app with security headers, rate limiting, and optional bearer auth.
 
@@ -253,6 +346,12 @@ def wrap_http_security(
     if auth_token is not None:
         wrapped = BearerAuthMiddleware(wrapped, auth_token)
     if rate_limit_rpm > 0:
-        wrapped = RateLimitMiddleware(wrapped, requests_per_minute=rate_limit_rpm, clock=clock)
+        wrapped = RateLimitMiddleware(
+            wrapped,
+            requests_per_minute=rate_limit_rpm,
+            clock=clock,
+            trust_proxy_headers=trust_proxy_headers,
+            trusted_proxies=trusted_proxies,
+        )
     wrapped = SecurityHeadersMiddleware(wrapped)
     return wrapped
