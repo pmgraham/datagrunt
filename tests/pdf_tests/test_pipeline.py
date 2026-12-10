@@ -1377,8 +1377,8 @@ class TestExtractDocument:
 
         size = path.stat().st_size
         assert metadata.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
-        # Exactly the size at open, in full chunks and one last partial one.
-        assert reads == [1000] * (size // 1000) + ([size % 1000] if size % 1000 else [])
+        # Exactly the size at open, in full chunks, one last partial one, and the trailing 1-byte EOF check.
+        assert reads == [1000] * (size // 1000) + ([size % 1000] if size % 1000 else []) + [1]
 
     def test_a_file_that_shrinks_while_it_is_hashed_fails_loud(self, tmp_path, monkeypatch):
         path = build_pdf(tmp_path / "doc.pdf", [mixed_page()])
@@ -1425,7 +1425,7 @@ class TestExtractDocument:
         with pytest.raises(PDFSourceChangedError) as caught:
             extract_document(path)
 
-        assert str(caught.value) == changed(path, "when pdfium opened it", before, identity_of(path), "size", "mtime")
+        assert str(caught.value) == f"{path} grew past {before.size} bytes while it was hashed"
 
     def test_a_corrupt_page_is_an_error_page_and_the_rest_extract(self, tmp_path):
         path = break_page(build_pdf(tmp_path / "doc.pdf", [mixed_page(), mixed_page(), mixed_page()]), 2)

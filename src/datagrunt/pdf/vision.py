@@ -715,6 +715,7 @@ def _drawn(
                 password=password,
                 memory_cap_bytes=options.memory_cap_bytes,
                 annotations=True,
+                timeout_s=min(options.render_timeout_s, left),
             )
         else:
             page = render_page(
@@ -724,6 +725,7 @@ def _drawn(
                 password=password,
                 memory_cap_bytes=options.memory_cap_bytes,
                 timeout_s=min(options.render_timeout_s, left),
+                **({"annotations": True} if render_page is _default_render_page else {}),
             )
     except (RenderRefused, RenderFailed) as exc:
         return _Drawn(None, 0, f"the page was not rendered: {exc}")

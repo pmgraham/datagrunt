@@ -64,7 +64,6 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from datagrunt.pdf.elements import (
-    _MAX_ASSET_BYTES,
     BBox,
     BulletList,
     DocumentElement,
@@ -115,8 +114,8 @@ VERSION = 2
 # The versions read, oldest first: each with exactly its own page keys (_PAGE_KEYS_BY_VERSION).
 READ_VERSIONS = (1, 2)
 
-# The most JSON bytes read: A1's asset limit.
-_MAX_JSON_BYTES = _MAX_ASSET_BYTES
+# The most structured document JSON bytes read (128 MiB; generous for huge multi-thousand-page documents).
+_MAX_JSON_BYTES = 128 << 20
 
 # A path part may not hold these (or a control character): ":" is a drive or an NTFS alternate data stream.
 _FORBIDDEN_CHARS = frozenset(":\\")

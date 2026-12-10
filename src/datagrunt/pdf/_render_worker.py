@@ -21,7 +21,7 @@ import pypdfium2.raw as pdfium_c
 
 from datagrunt.pdf import pdfium_engine as _eng
 from datagrunt.pdf._memory_cap import CAP_EXIT, apply_memory_cap
-from datagrunt.pdf._options import MEMORY_CAP_BYTES
+from datagrunt.pdf._options import _RENDER_TIMEOUT_S, MEMORY_CAP_BYTES
 from datagrunt.pdf._pdfium_images import read_filters
 from datagrunt.pdf._process import send_message as _send
 from datagrunt.pdf._validate import int_at_least, positive_float, strict_bool
@@ -33,7 +33,7 @@ from datagrunt.pdf.pdfium_engine import (
     WalkBoundHit,
     _checked_password,
     _checked_path,
-    image_refusal,
+    image_render_check,
     loaded_page,
     open_document,
 )
@@ -52,6 +52,7 @@ from datagrunt.pdf.render import (
     _BatchRequest,
     _checked_pages,
     _Request,
+    render_page,
     render_size,
 )
 
@@ -99,11 +100,23 @@ def _guarded_page(
         yield loaded
 
 
+def _page_has_annotations(page_raw: pdfium_c.FPDF_PAGE) -> bool:
+    """True when ``page_raw`` has any annotations; fail closed (True) if the symbol is missing or returns < 0."""
+    getter = getattr(pdfium_c, "FPDFPage_GetAnnotCount", None)
+    if not callable(getter):
+        return True
+    try:
+        count = getter(page_raw)
+    except Exception:
+        return True
+    return not isinstance(count, int) or isinstance(count, bool) or count != 0
+
+
 @contextmanager
 def _guarded_with_objects(
     handle: DocumentHandle, page_index: int
-) -> Iterator[tuple[pdfium.PdfPage, PageGeometry, list[tuple[pdfium_c.FPDF_PAGEOBJECT, int]]]]:
-    """Load ``page_index``, walk its objects once for the guard, and yield ``(page, geometry, objects)``."""
+) -> Iterator[tuple[pdfium.PdfPage, PageGeometry, list[tuple[pdfium_c.FPDF_PAGEOBJECT, int]], bool]]:
+    """Load ``page_index``, walk its objects once for the guard, and yield page, geometry, objects, and sandbox flag."""
     with loaded_page(handle, page_index) as (page, geometry):
         try:
             objects = _eng._page_objects(page.raw, max_objects=_MAX_GUARD_OBJECTS)
@@ -111,16 +124,16 @@ def _guarded_with_objects(
             raise RenderRefused(f"page {geometry.page_number}: {exc}; the page is not rendered") from exc
         except PdfiumFailure as exc:
             raise RenderRefused(f"page {geometry.page_number}: pdfium cannot {exc}; the page is not rendered") from exc
-        refusal = image_refusal(page, geometry, max_objects=_MAX_GUARD_OBJECTS, objects=objects)
+        refusal, needs_sandbox = image_render_check(page, geometry, max_objects=_MAX_GUARD_OBJECTS, objects=objects)
         if refusal is not None:
             raise RenderRefused(f"page {geometry.page_number}: {refusal}; the page is not rendered")
-        yield page, geometry, objects
+        yield page, geometry, objects, needs_sandbox
 
 
 @contextmanager
 def _guarded(handle: DocumentHandle, page_index: int) -> Iterator[tuple[pdfium.PdfPage, PageGeometry]]:
     """The page at ``page_index`` of the open document, loaded, once the image guard passes it; closed on leaving."""
-    with _guarded_with_objects(handle, page_index) as (page, geometry, _objects):
+    with _guarded_with_objects(handle, page_index) as (page, geometry, _objects, _needs_sandbox):
         yield page, geometry
 
 
@@ -144,7 +157,14 @@ def _image_items_of(
     ]
 
 
-def _render_guarded(source: str | os.PathLike[str], page_index: int, dpi: int, password: str | None) -> _Bitmap:
+def _render_guarded(
+    source: str | os.PathLike[str],
+    page_index: int,
+    dpi: int,
+    password: str | None,
+    *,
+    annotations: bool = False,
+) -> _Bitmap:
     """Guard the page, then draw it at ``dpi`` from the same load and single object walk, in this process."""
     with (
         open_document(source, password=password) as handle,
@@ -152,9 +172,10 @@ def _render_guarded(source: str | os.PathLike[str], page_index: int, dpi: int, p
             page,
             geometry,
             objects,
+            _needs_sandbox,
         ),
     ):
-        return _draw(page, geometry, dpi, image_items=_image_items_of(objects))
+        return _draw(page, geometry, dpi, annotations=annotations, image_items=_image_items_of(objects))
 
 
 def _draw(
@@ -218,13 +239,21 @@ def _decode_jbig2_first(
     return decoded
 
 
-def _render_loaded(handle: DocumentHandle, page_index: int, dpi: int, *, colour: bool, without_text: bool) -> _Bitmap:
+def _render_loaded(
+    handle: DocumentHandle,
+    page_index: int,
+    dpi: int,
+    *,
+    colour: bool,
+    without_text: bool,
+    annotations: bool = False,
+) -> _Bitmap:
     """Guard the page of the open document, remove its text if asked, then draw it from the same single walk."""
-    with _guarded_with_objects(handle, page_index) as (page, geometry, objects):
+    with _guarded_with_objects(handle, page_index) as (page, geometry, objects, _needs_sandbox):
         images = _image_items_of(objects)
         if without_text:
             _remove_text(page, geometry.page_number, objects=objects)
-        return _draw(page, geometry, dpi, colour=colour, image_items=images)
+        return _draw(page, geometry, dpi, colour=colour, annotations=annotations, image_items=images)
 
 
 def _remove_text(
@@ -279,7 +308,9 @@ def _worker_main(message: object, replies: IO[bytes]) -> None:
     try:
         request = _request_from(message)
         apply_memory_cap(request.memory_cap_bytes, request.timeout_s)
-        bitmap = _render_guarded(request.source, request.page_index, request.dpi, request.password)
+        bitmap = _render_guarded(
+            request.source, request.page_index, request.dpi, request.password, annotations=request.annotations
+        )
     except MemoryError:
         os._exit(CAP_EXIT)
     except RenderRefused as exc:
@@ -325,7 +356,14 @@ def _send_page(replies: IO[bytes], handle: DocumentHandle, index: int, dpi: int,
     A MemoryError (the cap) is raised: it ends the worker.
     """
     try:
-        bitmap = _render_loaded(handle, index, dpi, colour=request.colour, without_text=request.without_text)
+        bitmap = _render_loaded(
+            handle,
+            index,
+            dpi,
+            colour=request.colour,
+            without_text=request.without_text,
+            annotations=request.annotations,
+        )
     except MemoryError:
         raise
     except RenderRefused as exc:
@@ -357,6 +395,7 @@ def _request_from(message: object) -> _Request:
         password=_checked_password(message["password"]),
         memory_cap_bytes=int_at_least("memory_cap_bytes", message["memory_cap_bytes"], 1),
         timeout_s=positive_float("timeout_s", message["timeout_s"]),
+        annotations=strict_bool("annotations", message["annotations"]),
     )
 
 
@@ -372,6 +411,7 @@ def _batch_request_from(message: dict[str, object]) -> _BatchRequest:
         timeout_s=positive_float("timeout_s", message["timeout_s"]),
         colour=strict_bool("colour", message["colour"]),
         without_text=strict_bool("without_text", message["without_text"]),
+        annotations=strict_bool("annotations", message["annotations"]),
     )
 
 
@@ -390,8 +430,9 @@ def draw_page_in_process(
     memory_cap_bytes: int = MEMORY_CAP_BYTES,
     colour: bool = False,
     annotations: bool = True,
+    timeout_s: float = _RENDER_TIMEOUT_S,
 ) -> RenderedPage:
-    """Guard and draw ``page_index`` of ``source`` in this process under ``_PDFIUM_LOCK``."""
+    """Guard and draw ``page_index`` of ``source`` in-process, escalating hazardous pages to a capped render worker."""
     checked_source = str(_checked_path(source, "source"))
     int_at_least("page_index", page_index, 0)
     int_at_least("dpi", dpi, 1)
@@ -399,22 +440,41 @@ def draw_page_in_process(
     int_at_least("memory_cap_bytes", memory_cap_bytes, 1)
     strict_bool("colour", colour)
     strict_bool("annotations", annotations)
+    positive_float("timeout_s", timeout_s)
     where = f"{checked_source}: page {page_index + 1}"
     channels = BGR_CHANNELS if colour else GRAY_CHANNELS
+    escalate = False
+    bitmap: _Bitmap | None = None
     try:
         with (
             _PDFIUM_LOCK,
             open_document(checked_source, password=checked_password) as handle,
-            _guarded_with_objects(handle, page_index) as (page, geometry, objects),
+            _guarded_with_objects(handle, page_index) as (page, geometry, objects, needs_sandbox),
         ):
             _check_pixel_cap(geometry, dpi, channels, memory_cap_bytes)
-            bitmap = _draw(
-                page, geometry, dpi, colour=colour, annotations=annotations, image_items=_image_items_of(objects)
-            )
+            if needs_sandbox or (annotations and _page_has_annotations(page.raw)):
+                escalate = True
+            else:
+                bitmap = _draw(
+                    page, geometry, dpi, colour=colour, annotations=False, image_items=_image_items_of(objects)
+                )
     except RenderRefused as exc:
         raise RenderRefused(f"{checked_source}: {exc}") from exc
     except Exception as exc:
         raise RenderFailed(f"{where}: the render worker failed: {type(exc).__name__}: {exc}") from exc
+    if escalate:
+        return render_page(
+            checked_source,
+            page_index,
+            dpi=dpi,
+            password=checked_password,
+            memory_cap_bytes=memory_cap_bytes,
+            timeout_s=timeout_s,
+            colour=colour,
+            without_text=False,
+            annotations=annotations,
+        )
+    assert bitmap is not None
     with bitmap.pixels:
         raw = bytes(bitmap.pixels)
     return RenderedPage(pixels=raw, px_width=bitmap.width, px_height=bitmap.height, channels=bitmap.channels)
@@ -430,8 +490,10 @@ def draw_loaded_in_process(
     colour: bool = False,
     without_text: bool = False,
     annotations: bool = False,
+    password: str | None = None,
+    timeout_s: float = _RENDER_TIMEOUT_S,
 ) -> RenderedPage:
-    """Guard and draw ``page_index`` of an already-open ``handle`` in this process under ``_PDFIUM_LOCK``."""
+    """Guard and draw ``page_index`` of an open ``handle`` in-process, escalating hazardous pages to a worker."""
     if not isinstance(handle, DocumentHandle):
         raise TypeError(f"handle must be a DocumentHandle, got {type(handle).__name__}")
     checked_source = str(_checked_path(source, "source"))
@@ -441,19 +503,39 @@ def draw_loaded_in_process(
     strict_bool("colour", colour)
     strict_bool("without_text", without_text)
     strict_bool("annotations", annotations)
+    checked_password = _checked_password(password)
+    positive_float("timeout_s", timeout_s)
     where = f"{checked_source}: page {page_index + 1}"
     channels = BGR_CHANNELS if colour else GRAY_CHANNELS
+    escalate = False
+    bitmap: _Bitmap | None = None
     try:
-        with _PDFIUM_LOCK, _guarded_with_objects(handle, page_index) as (page, geometry, objects):
+        with _PDFIUM_LOCK, _guarded_with_objects(handle, page_index) as (page, geometry, objects, needs_sandbox):
             _check_pixel_cap(geometry, dpi, channels, memory_cap_bytes)
-            images = _image_items_of(objects)
-            if without_text:
-                _remove_text(page, geometry.page_number, objects=objects)
-            bitmap = _draw(page, geometry, dpi, colour=colour, annotations=annotations, image_items=images)
+            if needs_sandbox or (annotations and _page_has_annotations(page.raw)):
+                escalate = True
+            else:
+                images = _image_items_of(objects)
+                if without_text:
+                    _remove_text(page, geometry.page_number, objects=objects)
+                bitmap = _draw(page, geometry, dpi, colour=colour, annotations=False, image_items=images)
     except RenderRefused as exc:
         raise RenderRefused(f"{checked_source}: {exc}") from exc
     except Exception as exc:
         raise RenderFailed(f"{where}: the render worker failed: {type(exc).__name__}: {exc}") from exc
+    if escalate:
+        return render_page(
+            checked_source,
+            page_index,
+            dpi=dpi,
+            password=checked_password,
+            memory_cap_bytes=memory_cap_bytes,
+            timeout_s=timeout_s,
+            colour=colour,
+            without_text=without_text,
+            annotations=annotations,
+        )
+    assert bitmap is not None
     with bitmap.pixels:
         raw = bytes(bitmap.pixels)
     return RenderedPage(pixels=raw, px_width=bitmap.width, px_height=bitmap.height, channels=bitmap.channels)
@@ -472,8 +554,11 @@ def draw_open_page_in_process(
     colour: bool = False,
     without_text: bool = False,
     annotations: bool = False,
+    needs_sandbox: bool | None = None,
+    password: str | None = None,
+    timeout_s: float = _RENDER_TIMEOUT_S,
 ) -> RenderedPage:
-    """Draw an already-open ``page`` reusing its pre-walked ``objects`` and ``first_render_refusal``."""
+    """Draw an already-open ``page`` reusing its pre-walked ``objects``; escalate hazardous pages to a capped worker."""
     if not isinstance(page, pdfium.PdfPage) or not isinstance(geometry, PageGeometry):
         raise TypeError("page must be a PdfPage and geometry a PageGeometry")
     checked_source = str(_checked_path(source, "source"))
@@ -482,8 +567,14 @@ def draw_open_page_in_process(
     strict_bool("colour", colour)
     strict_bool("without_text", without_text)
     strict_bool("annotations", annotations)
+    if needs_sandbox is not None:
+        strict_bool("needs_sandbox", needs_sandbox)
+    checked_password = _checked_password(password)
+    positive_float("timeout_s", timeout_s)
     where = f"{checked_source}: page {geometry.page_number}"
     channels = BGR_CHANNELS if colour else GRAY_CHANNELS
+    escalate = False
+    bitmap: _Bitmap | None = None
     try:
         with _PDFIUM_LOCK:
             if len(objects) > _MAX_GUARD_OBJECTS:
@@ -492,13 +583,41 @@ def draw_open_page_in_process(
             if first_render_refusal is not None:
                 raise RenderRefused(f"page {geometry.page_number}: {first_render_refusal}; the page is not rendered")
             _check_pixel_cap(geometry, dpi, channels, memory_cap_bytes)
-            if without_text:
-                _remove_text(page, geometry.page_number, objects=objects)
-            bitmap = _draw(page, geometry, dpi, colour=colour, annotations=annotations, image_items=image_items)
+            if needs_sandbox is None:
+                if image_items:
+                    refusal, computed_sandbox = image_render_check(
+                        page, geometry, max_objects=_MAX_GUARD_OBJECTS, objects=list(objects)
+                    )
+                    if refusal is not None:
+                        raise RenderRefused(f"page {geometry.page_number}: {refusal}; the page is not rendered")
+                    must_sandbox = computed_sandbox
+                else:
+                    must_sandbox = False
+            else:
+                must_sandbox = needs_sandbox
+            if must_sandbox or (annotations and _page_has_annotations(page.raw)):
+                escalate = True
+            else:
+                if without_text:
+                    _remove_text(page, geometry.page_number, objects=objects)
+                bitmap = _draw(page, geometry, dpi, colour=colour, annotations=False, image_items=image_items)
     except RenderRefused as exc:
         raise RenderRefused(f"{checked_source}: {exc}") from exc
     except Exception as exc:
         raise RenderFailed(f"{where}: the render worker failed: {type(exc).__name__}: {exc}") from exc
+    if escalate:
+        return render_page(
+            checked_source,
+            geometry.page_number - 1,
+            dpi=dpi,
+            password=checked_password,
+            memory_cap_bytes=memory_cap_bytes,
+            timeout_s=timeout_s,
+            colour=colour,
+            without_text=without_text,
+            annotations=annotations,
+        )
+    assert bitmap is not None
     with bitmap.pixels:
         raw = bytes(bitmap.pixels)
     return RenderedPage(pixels=raw, px_width=bitmap.width, px_height=bitmap.height, channels=bitmap.channels)

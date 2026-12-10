@@ -57,6 +57,8 @@ from datagrunt.pdf._validate import int_at_least
 
 # The most bytes a decoder hands on at once (and reads at once from the raw stream).
 _CHUNK = 1 << 16
+# Maximum number of filters in a single image stream's /Filter chain.
+_MAX_FILTERS = 16
 
 # An earlier filter's output (encoded data for the next filter) may be this many times the limit, and this much more.
 _ENCODED_GROWTH = 2
@@ -158,6 +160,8 @@ def _check(raw: object, filters: object, limit: object) -> None:
         raise TypeError(f"filters must be a sequence of filter names, got {type(filters).__name__}")
     if not filters:
         raise ValueError("filters must name at least one filter")
+    if len(filters) > _MAX_FILTERS:
+        raise Unchecked(f"it has {len(filters)} filters; the check decodes at most {_MAX_FILTERS}")
     if not all(isinstance(name, str) for name in filters):
         raise TypeError("filters must hold only str names")
     int_at_least("limit", limit, 1)

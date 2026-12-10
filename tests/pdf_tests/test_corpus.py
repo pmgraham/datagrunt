@@ -394,14 +394,16 @@ class TestBatchExtractionAndLoading:
         pdf_a, pdf_b = sample_pdfs
         with PageWorkerPool() as pool:
             doc_a = extract_document(pdf_a, dpi=72, vision_dpi=72, _worker_pool=pool)
-            assert len(pool._idle) == 1
-            first_pid = pool._idle[0][0].pid
+            idle_a = [entry for bucket in pool._idle.values() for entry in bucket]
+            assert len(idle_a) == 1
+            first_pid = idle_a[0][0].pid
             doc_b = extract_document(pdf_b, dpi=72, vision_dpi=72, _worker_pool=pool)
-            assert len(pool._idle) == 1
-            assert pool._idle[0][0].pid == first_pid
+            idle_b = [entry for bucket in pool._idle.values() for entry in bucket]
+            assert len(idle_b) == 1
+            assert idle_b[0][0].pid == first_pid
         assert doc_a.page_count == 1
         assert doc_b.page_count == 2
-        assert pool._idle == []
+        assert pool._idle == {}
 
     def test_extract_corpus_render_pages_vision_only(self, tmp_path, sample_pdfs, monkeypatch):
         from datagrunt.pdf import pipeline
@@ -581,7 +583,6 @@ class TestSinglePassAndParallelCorpusLoading:
             "_resolve_inputs",
             "_partition_reusable_items",
             "_run_spawn_batch",
-            "_verified_bundle_doc_raw",
             "_reused_entry",
             "_file_stat",
             "_bundle_artifact_paths",
@@ -605,7 +606,7 @@ class TestSinglePassAndParallelCorpusLoading:
 
 
 class TestWave2Rank6ManifestFirstAndParallelReuse:
-    def test_manifest_first_reused_entry_skips_artifacts_on_mismatch_and_skips_full_doc_decode_on_hit(
+    def test_manifest_first_reused_entry_skips_artifacts_on_mismatch_and_verifies_full_doc_on_hit(
         self, tmp_path, sample_pdfs, monkeypatch
     ):
         from datagrunt.pdf import codec
@@ -645,7 +646,7 @@ class TestWave2Rank6ManifestFirstAndParallelReuse:
         assert verified_calls == []
         assert decode_calls == []
 
-        # 2. Clean match: SHA-256-verifies artifacts via _verified, but skips full document_from_json_bytes decode!
+        # 2. Clean match: SHA-256-verifies artifacts AND performs full document_from_json_bytes via _loaded.
         opts_match = corpus_module.PipelineOptions(dpi=72, vision_dpi=72)
         _, exp_match = corpus_module._expected_params_for(opts_match, include_images=True, render_pages=True)
         reused = [corpus_module._reused_entry(out / it.doc_id, it, it.doc_id, exp_match) for it in items]
@@ -654,7 +655,7 @@ class TestWave2Rank6ManifestFirstAndParallelReuse:
             (e.doc_id, e.page_count, e.degraded_pages) for e in first.entries
         ]
         assert any(p.endswith(".png") for p in verified_calls)
-        assert decode_calls == []
+        assert len(decode_calls) == 2
 
     def test_reused_entry_preserves_sha256_symlink_and_metadata_tamper_rejections(self, tmp_path, sample_pdfs):
         pdf_a, pdf_b = sample_pdfs

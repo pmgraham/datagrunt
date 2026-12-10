@@ -174,6 +174,8 @@ def _stream_sha256(stream: BinaryIO, size: int, path: Path) -> str:
         raise PDFSourceChangedError(
             f"{path} changed while it was hashed: {size - remaining} of its {size} bytes could be read"
         )
+    if _read_chunk(stream, 1):
+        raise PDFSourceChangedError(f"{path} grew past {size} bytes while it was hashed")
     return digest.hexdigest()
 
 

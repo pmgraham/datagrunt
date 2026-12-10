@@ -134,6 +134,10 @@ class Lifetime:
         """Move the end to ``seconds`` from now, if that is later than it is."""
         self._ends = max(self._ends, time.monotonic() + positive_float("seconds", seconds))
 
+    def reset(self, seconds: float) -> None:
+        """Set the end to ``seconds`` from now (may shorten an idle deadline)."""
+        self._ends = time.monotonic() + positive_float("seconds", seconds)
+
 
 def apply_memory_cap(cap_bytes: int, timeout_s: float) -> Lifetime:
     """Cap this worker's peak RSS at ``cap_bytes`` over its peak now; call it in a worker only.
@@ -319,7 +323,9 @@ class _MemoryCounters(ctypes.Structure):
 
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9  # JOBOBJECTINFOCLASS
 _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _SIZE_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
+_JOB_HANDLES: list[int] = []
 
 
 def _memory_counters() -> _MemoryCounters:
@@ -362,7 +368,7 @@ def _cap_commit(backstop_bytes: int) -> None:
     kernel32.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
     process = kernel32.GetCurrentProcess()
     limits = _ExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY | _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     limits.ProcessMemoryLimit = _commit_limit(_memory_counters().PrivateUsage, backstop_bytes, _SIZE_MAX)
     job = kernel32.CreateJobObjectW(None, None)
     if not job:
@@ -374,3 +380,4 @@ def _cap_commit(backstop_bytes: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
     if not kernel32.AssignProcessToJobObject(job, process):
         raise ctypes.WinError(ctypes.get_last_error())
+    _JOB_HANDLES.append(job)

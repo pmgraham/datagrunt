@@ -98,9 +98,11 @@ from datagrunt.pdf._process import (
     request_payload,
     start_worker,
     worker_command,
+    write_with_timeout,
 )
 from datagrunt.pdf._source import SourceIdentity, _opened_source, _stream_sha256, check_binding
 from datagrunt.pdf._validate import checked_password, checked_path, int_at_least, positive_float, strict_bool
+from datagrunt.pdf.codec import parse_json
 from datagrunt.pdf.elements import _MAX_ASSET_BYTES, Figure
 from datagrunt.pdf.exceptions import DatagruntPDFError, PDFSourceChangedError
 from datagrunt.pdf.ocr import Band, bands, normalized, rotated
@@ -134,14 +136,14 @@ _MAX_TOTAL_CONTENT_INFLATE = 16 << 20
 _UNIQUE_KEY = object()
 _DISQUALIFYING_TOKENS = (b"/Encrypt", b"/DefaultGray", b"/DefaultRGB", b"/DefaultCMYK")
 _DICT_TOKEN_RE = re.compile(rb"<<|>>|[%(]")
-_OBJ_HEADER_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+(\d+)\s+obj(?=[\s\[\]()<>/{}%])")
-_INT_OBJ_RE = re.compile(rb"(?:^|[\r\n\s])(\d+)\s+(\d+)\s+obj\s+(\d+)\s+endobj(?=[\s\r\n]|$)")
+_OBJ_HEADER_RE = re.compile(rb"(?:^|[\r\n\s])(\d{1,18})\s+(\d{1,18})\s+obj(?=[\s\[\]()<>/{}%])")
+_INT_OBJ_RE = re.compile(rb"(?:^|[\r\n\s])(\d{1,18})\s+(\d{1,18})\s+obj\s+(\d{1,18})\s+endobj(?=[\s\r\n]|$)")
 _STREAM_START_RE = re.compile(rb"stream(?:\r\n|\n)")
-_LENGTH_DIRECT_RE = re.compile(rb"/Length\s+(\d+)(?!\d)")
-_LENGTH_INDIRECT_RE = re.compile(rb"/Length\s+(\d+)\s+(\d+)\s+R(?![A-Za-z0-9_])")
-_LENGTH_ANY_RE = re.compile(rb"/Length\s+(?:\d+\s+\d+\s+R|\d+)")
+_LENGTH_DIRECT_RE = re.compile(rb"/Length\s+(\d{1,18})(?!\d)")
+_LENGTH_INDIRECT_RE = re.compile(rb"/Length\s+(\d{1,18})\s+(\d{1,18})\s+R(?![A-Za-z0-9_])")
+_LENGTH_ANY_RE = re.compile(rb"/Length\s+(?:\d{1,18}\s+\d{1,18}\s+R|\d{1,18})")
 _SUBTYPE_IMAGE_RE = re.compile(rb"/Subtype\s*/Image(?![A-Za-z0-9_#.-])")
-_SUBTYPE_REF_RE = re.compile(rb"/Subtype\s+\d+\s+\d+\s+R(?![A-Za-z0-9_])")
+_SUBTYPE_REF_RE = re.compile(rb"/Subtype\s+\d{1,18}\s+\d{1,18}\s+R(?![A-Za-z0-9_])")
 _FILTER_KEY_RE = re.compile(rb"/Filter(?=[\s/\[\(<>])")
 _SINGLE_FLATE_RE = re.compile(rb"/Filter\s*(?:/FlateDecode|\[\s*/FlateDecode\s*\])(?![A-Za-z0-9_#.-])")
 _ASCII85_FLATE_RE = re.compile(rb"/Filter\s*\[\s*/ASCII85Decode\s+/FlateDecode\s*\](?![A-Za-z0-9_#.-])")
@@ -158,7 +160,7 @@ _FIGURE_START_S = 60.0
 _FIGURE_READ_S = 60.0
 _EXIT_GRACE_S = 1.0  # a worker whose replies ended early is given this to exit
 # A figure worker's replies: the bytes (this kind, then the bytes as a second message), or the read's error, pickled.
-_BYTES, _ERROR = b"B", b"E"
+_BYTES, _DEDUP, _ERROR = b"B", b"D", b"E"
 _KINDS = ("png", "raw")
 Kind = Literal["png", "raw"]
 # Why a page image of a file that is not its document's is refused: each PDFSourceChangedError of a draw ends so.
@@ -331,6 +333,8 @@ class PageDraw:
             dpi=self.dpi,
             memory_cap_bytes=self.memory_cap_bytes,
             annotations=True,
+            password=self.password,
+            timeout_s=self.timeout_s,
         )
         _check_unchanged(self.source, before, f"while {image} was drawn")
         if (page.px_width, page.px_height) != self.size:
@@ -375,6 +379,7 @@ def _bound_render(loader: PageRender | PageDraw) -> RenderedPage:
             password=loader.password,
             memory_cap_bytes=loader.memory_cap_bytes,
             annotations=True,
+            timeout_s=loader.timeout_s,
         )
     else:
         page = render_page(
@@ -384,6 +389,7 @@ def _bound_render(loader: PageRender | PageDraw) -> RenderedPage:
             password=loader.password,
             memory_cap_bytes=loader.memory_cap_bytes,
             timeout_s=loader.timeout_s,
+            **({"annotations": True} if render_page is _default_render_page else {}),
         )
     _check_unchanged(loader.source, before, f"while {image} was drawn")
     return page
@@ -744,11 +750,14 @@ def _canonical_image_dict(dict_bytes: bytes) -> bytes:
 
 def _resolve_stream_length(top: bytes, int_objs: dict[tuple[int, int], int]) -> int | None:
     """Resolve top-level ``/Length`` (direct integer or indirect ``N G R``); None if missing or unknown."""
-    indirect = _LENGTH_INDIRECT_RE.search(top)
-    if indirect is not None:
-        return int_objs.get((int(indirect.group(1)), int(indirect.group(2))))
-    direct = _LENGTH_DIRECT_RE.search(top)
-    return None if direct is None else int(direct.group(1))
+    try:
+        indirect = _LENGTH_INDIRECT_RE.search(top)
+        if indirect is not None:
+            return int_objs.get((int(indirect.group(1)), int(indirect.group(2))))
+        direct = _LENGTH_DIRECT_RE.search(top)
+        return None if direct is None else int(direct.group(1))
+    except ValueError:
+        return None
 
 
 def _stream_end_after(data: bytes, stream_start: int, length: int) -> int:
@@ -825,7 +834,10 @@ def _dedupable_streams(source: Path, candidate_shas: frozenset[str]) -> frozense
     data = _read_scan_bytes(source)
     if data is None or any(token in data for token in _DISQUALIFYING_TOKENS):
         return frozenset()
-    int_objs = {(int(m.group(1)), int(m.group(2))): int(m.group(3)) for m in _INT_OBJ_RE.finditer(data)}
+    try:
+        int_objs = {(int(m.group(1)), int(m.group(2))): int(m.group(3)) for m in _INT_OBJ_RE.finditer(data)}
+    except ValueError:
+        return frozenset()
     dicts_by_sha: dict[str, set[bytes]] = {}
     seen_objs: set[tuple[int, int]] = set()
     inflate_budget = [_MAX_TOTAL_CONTENT_INFLATE]
@@ -834,7 +846,10 @@ def _dedupable_streams(source: Path, candidate_shas: frozenset[str]) -> frozense
         match = _OBJ_HEADER_RE.search(data, pos)
         if match is None:
             return frozenset(sha for sha, dicts in dicts_by_sha.items() if len(dicts) == 1)
-        obj_id = (int(match.group(1)), int(match.group(2)))
+        try:
+            obj_id = (int(match.group(1)), int(match.group(2)))
+        except ValueError:
+            return frozenset()
         if obj_id in seen_objs:
             return frozenset()
         seen_objs.add(obj_id)
@@ -882,19 +897,77 @@ def _inspect_object_stream(
     return after_endstream if _content_stream_safe(top, payload, inflate_budget) else -1
 
 
+def _dedupable_streams_in_worker(
+    source: Path, candidate_shas: frozenset[str], *, memory_cap_bytes: int
+) -> frozenset[str]:
+    """Run :func:`_dedupable_streams` inside a memory-capped, timeout-bounded figure worker (fail-closed)."""
+    if not candidate_shas:
+        return frozenset()
+    try:
+        command = worker_command()
+        request = {
+            "source": str(source),
+            "candidate_shas": sorted(candidate_shas),
+            "memory_cap_bytes": memory_cap_bytes,
+            "timeout_s": _FIGURE_START_S,
+        }
+        payload = request_payload("figures", request, MAX_REQUEST_BYTES)
+        child, stderr = start_worker(command)
+    except (NoInterpreter, ValueError, OSError, RuntimeError):
+        return frozenset()
+    reply: bytes | None = None
+    expired = False
+    try:
+        if child.stdin is None or child.stdout is None:
+            return frozenset()
+        if not write_with_timeout(child, child.stdin, payload, _FIGURE_START_S, close=True):
+            return frozenset()
+        reply, expired = next_reply(child, child.stdout, _FIGURE_START_S, MAX_REQUEST_BYTES)
+    except (MessageTooLong, OSError):
+        return frozenset()
+    finally:
+        if reply is None or expired:
+            child.kill()
+        close_pipes(child)
+        reaped(child, REAP_TIMEOUT_S)
+        stderr.finish(REAP_TIMEOUT_S)
+    if reply is None or expired or reply[:1] != _DEDUP:
+        return frozenset()
+    try:
+        parsed = parse_json(reply[1:], "figure dedup reply")
+    except ValueError:
+        return frozenset()
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        return frozenset()
+    return frozenset(item for item in parsed if item in candidate_shas)
+
+
 def resolved_picture_keys(reads: Sequence[FigureRead]) -> tuple[object, ...]:
     """Return one deduplication key per read in ``reads``; equal keys are proven to decode to identical PNGs."""
     raw_keys = [None if read.picture_key is None else (_worker_key(read), read.picture_key) for read in reads]
     counts = Counter(key for key in raw_keys if key is not None)
-    candidates_by_source: dict[Path, set[str]] = {}
+    candidates_by_key: dict[tuple[Path, bool], set[str]] = {}
+    caps_by_key: dict[tuple[Path, bool], int] = {}
     for read, raw_key in zip(reads, raw_keys, strict=True):
         if raw_key is not None and counts[raw_key] >= 2:
-            candidates_by_source.setdefault(read.source, set()).add(read.raw_sha256)
-    if not candidates_by_source:
+            group = (read.source, read.sandbox)
+            candidates_by_key.setdefault(group, set()).add(read.raw_sha256)
+            prev_cap = caps_by_key.get(group)
+            caps_by_key[group] = read.memory_cap_bytes if prev_cap is None else min(prev_cap, read.memory_cap_bytes)
+    if not candidates_by_key:
         return tuple((_UNIQUE_KEY, idx) for idx in range(len(reads)))
-    dedupable = {src: _dedupable_streams(src, frozenset(shas)) for src, shas in candidates_by_source.items()}
+    dedupable: dict[tuple[Path, bool], frozenset[str]] = {}
+    for (src, is_sandbox), shas in candidates_by_key.items():
+        if is_sandbox:
+            dedupable[(src, is_sandbox)] = _dedupable_streams_in_worker(
+                src, frozenset(shas), memory_cap_bytes=caps_by_key[(src, is_sandbox)]
+            )
+        else:
+            dedupable[(src, is_sandbox)] = _dedupable_streams(src, frozenset(shas))
     return tuple(
-        raw_key if raw_key is not None and read.raw_sha256 in dedupable.get(read.source, ()) else (_UNIQUE_KEY, idx)
+        raw_key
+        if raw_key is not None and read.raw_sha256 in dedupable.get((read.source, read.sandbox), ())
+        else (_UNIQUE_KEY, idx)
         for idx, (read, raw_key) in enumerate(zip(reads, raw_keys, strict=True))
     )
 
@@ -1147,7 +1220,7 @@ def _worker_outcomes(reads: list[FigureRead], kind: Kind) -> Iterator[bytes | Ex
         return
     answered = 0
     try:
-        _write_request(child.stdin, payload)
+        _write_request(child, child.stdin, payload)
         for outcome in _answers(child, stderr, reads, started):  # bounded: one outcome a read
             answered += 1
             yield outcome
@@ -1159,15 +1232,11 @@ def _worker_outcomes(reads: list[FigureRead], kind: Kind) -> Iterator[bytes | Ex
         stderr.finish(REAP_TIMEOUT_S)
 
 
-def _write_request(stdin: IO[bytes] | None, payload: bytes) -> None:
-    """Write the request to the worker's stdin and close it; a worker that ended at once is reported by its replies."""
+def _write_request(child: "subprocess.Popen[bytes]", stdin: IO[bytes] | None, payload: bytes) -> None:
+    """Write the request to the worker's stdin under a timeout and close it."""
     if stdin is None:
         raise ValueError("the worker's stdin must be a pipe")
-    try:
-        stdin.write(payload)
-        stdin.close()
-    except OSError:  # it ended at once: its replies end, and its exit code and stderr say why
-        pass
+    write_with_timeout(child, stdin, payload, _FIGURE_START_S, close=True)
 
 
 class _Lost(NamedTuple):

@@ -1399,6 +1399,40 @@ def loaded_page(handle: DocumentHandle, index: int) -> Iterator[tuple[pdfium.Pdf
             page.close()
 
 
+def image_render_check(
+    page: pdfium.PdfPage,
+    geometry: PageGeometry,
+    *,
+    max_objects: int,
+    objects: list[tuple[pdfium_c.FPDF_PAGEOBJECT, int]] | None = None,
+) -> tuple[str | None, bool]:
+    """Return ``(refusal, needs_sandbox)`` for ``page`` in one pass over its image objects.
+
+    ``refusal`` is non-None when rendering must be refused altogether; ``needs_sandbox``
+    is True when rendering must be escalated to a memory-capped worker (an ``overlong``
+    image stream or a non-in-process codec such as ``JBIG2Decode``).
+    """
+    if not isinstance(page, pdfium.PdfPage):
+        raise TypeError(f"page must be a pypdfium2 PdfPage, got {type(page).__name__}")
+    if not isinstance(geometry, PageGeometry):
+        raise TypeError(f"geometry must be a PageGeometry, got {type(geometry).__name__}")
+    int_at_least("max_objects", max_objects, 1)
+    needs_sandbox = False
+    with _PDFIUM_LOCK:
+        placed = _placed_objects(page.raw, pdfium_c.FPDF_PAGEOBJ_IMAGE, max_objects=max_objects, objects=objects)
+        try:
+            for outcome in image_outcomes(placed, page.raw, geometry.page_box, _display_mapping(geometry)):
+                if outcome.render_refusal is not None:
+                    return outcome.render_refusal, False
+                if outcome.needs_sandbox:
+                    needs_sandbox = True
+        except WalkBoundHit as exc:
+            return str(exc), False
+        except PdfiumFailure as exc:
+            return f"pdfium cannot {exc}", False
+        return None, needs_sandbox
+
+
 def image_refusal(
     page: pdfium.PdfPage,
     geometry: PageGeometry,
@@ -1436,22 +1470,8 @@ def image_refusal(
             PageGeometry, or ``max_objects`` not an int (bool rejected).
         ValueError: If ``max_objects`` is under 1.
     """
-    if not isinstance(page, pdfium.PdfPage):
-        raise TypeError(f"page must be a pypdfium2 PdfPage, got {type(page).__name__}")
-    if not isinstance(geometry, PageGeometry):
-        raise TypeError(f"geometry must be a PageGeometry, got {type(geometry).__name__}")
-    int_at_least("max_objects", max_objects, 1)
-    with _PDFIUM_LOCK:
-        placed = _placed_objects(page.raw, pdfium_c.FPDF_PAGEOBJ_IMAGE, max_objects=max_objects, objects=objects)
-        try:
-            for outcome in image_outcomes(placed, page.raw, geometry.page_box, _display_mapping(geometry)):
-                if outcome.render_refusal is not None:
-                    return outcome.render_refusal
-        except WalkBoundHit as exc:
-            return str(exc)
-        except PdfiumFailure as exc:
-            return f"pdfium cannot {exc}"
-        return None
+    refusal, _needs_sandbox = image_render_check(page, geometry, max_objects=max_objects, objects=objects)
+    return refusal
 
 
 _SINGLE_GLYPH_MAX_PT = 16.0
@@ -2456,12 +2476,13 @@ class _PageStageGuardInfo(NamedTuple):
     objects: list[tuple[pdfium_c.FPDF_PAGEOBJECT, int]]
     image_items: list[tuple[int, pdfium_c.FPDF_PAGEOBJECT]]
     first_render_refusal: str | None
+    needs_sandbox: bool = False
 
 
 def _read_stages_with_guard(
     page: pdfium.PdfPage, page_number: int, *, allow_segment_overflow: bool = False
 ) -> _PageStageGuardInfo | PageFailure:
-    """Read a loaded page stage by stage and retain ``(objects, image_items, first_render_refusal)``."""
+    """Read a loaded page stage by stage and retain ``(objects, image_items, first_render_refusal, needs_sandbox)``."""
     stage: PageStage = "page"
     try:
         geometry = _read_geometry(page, page_number)
@@ -2485,7 +2506,16 @@ def _read_stages_with_guard(
         image_occluders=image_occluders,
     )
     image_items = [(idx, obj) for idx, obj, _outer in image_entries]
-    return _PageStageGuardInfo(raw=raw, objects=objects, image_items=image_items, first_render_refusal=first_refusal)
+    needs_sandbox = images.stats.skipped_overlong_images > 0 or any(
+        "JBIG2Decode" in img.filters for img in images.images
+    )
+    return _PageStageGuardInfo(
+        raw=raw,
+        objects=objects,
+        image_items=image_items,
+        first_render_refusal=first_refusal,
+        needs_sandbox=needs_sandbox,
+    )
 
 
 def _read_stages(

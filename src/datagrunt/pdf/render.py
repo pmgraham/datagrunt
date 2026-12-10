@@ -248,6 +248,7 @@ class _Request:
     password: str | None = field(repr=False)
     memory_cap_bytes: int
     timeout_s: float
+    annotations: bool = False
 
 
 _REQUEST_FIELDS = tuple(item.name for item in fields(_Request))
@@ -268,6 +269,7 @@ class _BatchRequest:
     timeout_s: float
     colour: bool
     without_text: bool
+    annotations: bool = False
 
 
 _BATCH_FIELDS = tuple(item.name for item in fields(_BatchRequest))
@@ -295,6 +297,7 @@ def render_page(
     timeout_s: float,
     colour: bool = False,
     without_text: bool = False,
+    annotations: bool = False,
 ) -> RenderedPage:
     """Render the page at 0-based ``page_index`` at ``dpi``, in a capped worker process: in 8-bit gray by default.
 
@@ -336,10 +339,11 @@ def render_page(
         password=_checked_password(password),
         memory_cap_bytes=int_at_least("memory_cap_bytes", memory_cap_bytes, 1),
         timeout_s=positive_float("timeout_s", timeout_s),
+        annotations=strict_bool("annotations", annotations),
     )
     modes = (strict_bool("colour", colour), strict_bool("without_text", without_text))
     if any(modes):
-        return _one_page_batch(request, colour=colour, without_text=without_text)
+        return _one_page_batch(request, colour=colour, without_text=without_text, annotations=request.annotations)
     where = f"{request.source}: page {request.page_index + 1}"
     command = _worker_command(where)
     payload = _request_payload(request)
@@ -353,7 +357,7 @@ def render_page(
     return _outcome(reply, timed_out, exitcode, request, "" if reply is not None else tail)
 
 
-def _one_page_batch(request: _Request, *, colour: bool, without_text: bool) -> RenderedPage:
+def _one_page_batch(request: _Request, *, colour: bool, without_text: bool, annotations: bool = False) -> RenderedPage:
     """The page of ``request`` drawn as a one-page batch in the modes asked for; its refusal or failure raised."""
     (result,) = render_pages(
         request.source,
@@ -363,6 +367,7 @@ def _one_page_batch(request: _Request, *, colour: bool, without_text: bool) -> R
         timeout_s=request.timeout_s,
         colour=colour,
         without_text=without_text,
+        annotations=annotations,
     )
     if isinstance(result, RenderedPage):
         return result
@@ -378,6 +383,7 @@ def render_pages(
     timeout_s: float,
     colour: bool = False,
     without_text: bool = False,
+    annotations: bool = False,
 ) -> tuple[RenderedPage | RenderRefused | RenderFailed, ...]:
     """Render several pages of one PDF in one capped worker process: each page's outcome, in order.
 
@@ -410,6 +416,7 @@ def render_pages(
         timeout_s=positive_float("timeout_s", timeout_s),
         colour=strict_bool("colour", colour),
         without_text=strict_bool("without_text", without_text),
+        annotations=strict_bool("annotations", annotations),
     )
     try:
         replies, timed_out, exitcode, tail = _run_batch(request)

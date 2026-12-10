@@ -351,13 +351,14 @@ class TestPageImageReadsBounded:
             _page_image(band_paths=paths).read_bands()
 
     def test_band_files_growing_past_limit_while_read_rejected(self, tmp_path, monkeypatch):
-        # stat() understates the size: the running cap must still stop the read.
-        class _StaleStatPath(type(tmp_path)):
-            def stat(self, *args, **kwargs):
-                return os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-
+        # fstat() understates the size: the running cap must still stop the read.
+        monkeypatch.setattr(
+            elements_module.os,
+            "fstat",
+            lambda _fd: os.stat_result((0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0)),
+        )
         monkeypatch.setattr(elements_module, "_MAX_ASSET_BYTES", len(BANDS[0]) + 1)
-        paths = tuple(_StaleStatPath(_write(tmp_path, f"b{i}.png", band)) for i, band in enumerate(BANDS))
+        paths = tuple(_write(tmp_path, f"b{i}.png", band) for i, band in enumerate(BANDS))
         with pytest.raises(DatagruntPDFError, match="page image 1: band files grew past the 9-byte asset limit"):
             _page_image(band_paths=paths).read_bands()
 

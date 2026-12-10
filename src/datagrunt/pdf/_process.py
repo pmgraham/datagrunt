@@ -62,7 +62,7 @@ import struct
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import MappingProxyType
 from typing import IO, Any
 
@@ -98,10 +98,41 @@ __all__ = [
     "read_message",
     "reaped",
     "request_payload",
+    "sanitized_sys_path",
     "send_message",
     "start_worker",
     "worker_command",
+    "worker_env",
+    "write_with_timeout",
 ]
+
+_WORKER_PGID_ENV = "_DATAGRUNT_PDF_WORKER_PGID"
+_BASE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LANGUAGE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TZ",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "XDG_RUNTIME_DIR",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+    }
+)
 
 REAP_TIMEOUT_S = 5.0  # a child that finished, or was killed, is reaped within this
 _MAX_STDERR_TAIL = 4096  # the bytes of a child's stderr kept: its last
@@ -143,6 +174,8 @@ message = json.loads(data)
 path = message["sys_path"]
 if not isinstance(path, list) or not all(isinstance(entry, str) for entry in path):
     raise SystemExit("the worker request's sys_path is not a list of str")
+if not all(entry and os.path.isabs(entry) for entry in path):
+    raise SystemExit("the worker request's sys_path entries must be absolute paths")
 workers = {dict(WORKERS)!r}
 name = message.get("worker")
 if not isinstance(name, str) or name not in workers:
@@ -197,8 +230,8 @@ def _run_frozen_worker() -> None:
     if stdin is None:
         raise SystemExit("the worker has no binary stdin stream")
     with _redirect_stdout_to_stderr() as replies:
-        path, name, request = _read_worker_request(stdin, MAX_REQUEST_BYTES)
-        _install_sys_path(path)
+        _path, name, request = _read_worker_request(stdin, MAX_REQUEST_BYTES)
+        # Frozen binaries bundle their own modules; ignore untrusted stdin sys_path.
         entry = _load_worker_entry(name, replies)
         if entry is None:
             return
@@ -239,15 +272,51 @@ def _read_worker_request(stream: IO[bytes], bound: int) -> tuple[list[str], str,
 
 
 def _install_sys_path(path: list[str]) -> None:
-    """Install the caller's ``sys.path`` while keeping a PyInstaller child's own ``_MEIPASS`` entries first."""
+    """Install sanitized absolute ``sys.path`` entries; in frozen mode ignore untrusted stdin ``sys_path``."""
+    if getattr(sys, "frozen", False):
+        return
+    clean = sanitized_sys_path(path)
     meipass = getattr(sys, "_MEIPASS", None)
     if isinstance(meipass, str) and meipass:
         prefix = meipass + os.sep
         own = [entry for entry in sys.path if entry == meipass or entry.startswith(prefix)]
-        extra = [entry for entry in path if entry not in own]
+        extra = [entry for entry in clean if entry not in own]
         sys.path[:] = [*own, *extra]
         return
-    sys.path[:] = path
+    sys.path[:] = clean
+
+
+def sanitized_sys_path(paths: Sequence[str] | None = None) -> list[str]:
+    """Return only non-empty absolute directory entries from ``paths`` (default ``sys.path``)."""
+    source = sys.path if paths is None else paths
+    return [entry for entry in source if isinstance(entry, str) and entry and os.path.isabs(entry)]
+
+
+def _validated_tessdata_prefix(raw: str | None) -> str | None:
+    """Return ``raw`` if it is a safe, existing absolute directory path for ``TESSDATA_PREFIX``, else None."""
+    if not raw or "\x00" in raw or not os.path.isabs(raw):
+        return None
+    try:
+        return raw if os.path.isdir(raw) else None
+    except OSError:
+        return None
+
+
+def worker_env(*, own_group: bool = False, for_ocr: bool = False) -> dict[str, str]:
+    """Build a minimal allowlisted environment for PDF workers and ``tesseract`` (no ambient secrets/loaders)."""
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _BASE_ENV_KEYS or key.startswith("LC_"):
+            env[key] = value
+    tessdata = _validated_tessdata_prefix(os.environ.get("TESSDATA_PREFIX"))
+    if tessdata is not None:
+        env["TESSDATA_PREFIX"] = tessdata
+    if for_ocr:
+        env["OMP_THREAD_LIMIT"] = "1"
+        env.pop(_WORKER_PGID_ENV, None)
+    elif own_group or os.environ.get(_WORKER_PGID_ENV) == "1":
+        env[_WORKER_PGID_ENV] = "1"
+    return env
 
 
 def _load_worker_entry(name: str, replies: IO[bytes]) -> Callable[[object, IO[bytes]], None] | None:
@@ -297,7 +366,7 @@ def request_payload(worker: str, request: object, bound: int) -> bytes:
     """
     if worker not in WORKERS:
         raise ValueError(f"worker must be one of {tuple(WORKERS)!r}, got {worker!r}")
-    payload = json.dumps({"sys_path": list(sys.path), "worker": worker, "request": request}).encode("ascii")
+    payload = json.dumps({"sys_path": sanitized_sys_path(), "worker": worker, "request": request}).encode("ascii")
     if len(payload) > bound:
         raise ValueError(f"the {worker} request is {len(payload)} bytes, over the {bound}-byte bound")
     return payload
@@ -319,6 +388,7 @@ def start_worker(command: list[str], *, own_group: bool = False) -> tuple["subpr
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=worker_env(own_group=own_group),
     )
     return child, drained(child)
 
@@ -430,6 +500,38 @@ def _expire(
     """The timer's: the child's reply is past its bound; ``kill`` it."""
     expired.set()
     kill(child)
+
+
+def write_with_timeout(
+    child: "subprocess.Popen[bytes]",
+    stream: IO[bytes],
+    data: bytes,
+    bound_s: float,
+    *,
+    close: bool = False,
+    framed: bool = False,
+    kill: Callable[["subprocess.Popen[bytes]"], None] = _kill,
+) -> bool:
+    """Write ``data`` to ``stream`` with a watchdog timer that kills ``child`` after ``bound_s`` seconds."""
+    expired = threading.Event()
+    killer = threading.Timer(max(0.0, bound_s), _expire, args=(child, expired, kill))
+    killer.daemon = True
+    killer.start()
+    try:
+        if framed:
+            send_message(stream, data)
+        else:
+            stream.write(data)
+            if close:
+                stream.close()
+            else:
+                stream.flush()
+        return not expired.is_set()
+    except OSError:
+        return False
+    finally:
+        killer.cancel()
+        killer.join(REAP_TIMEOUT_S)
 
 
 # Explicit allowlist of exception classes that may cross worker IPC as JSON (zero pickle).

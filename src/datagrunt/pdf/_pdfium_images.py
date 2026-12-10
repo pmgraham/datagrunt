@@ -169,6 +169,8 @@ class TooManyPixels(DecodeRefused):
 # PDF names are at most 127 bytes in practice (PDF 32000-1, Annex C); this
 # bound, NUL included, only stops a hostile length from sizing the buffer.
 _MAX_FILTER_NAME_BYTES = 4096
+# Maximum number of filters in a single image stream's /Filter chain.
+_MAX_IMAGE_FILTERS = 16
 
 # The most pixels one image is decoded to: 1 GiB / 4 / 3, which is Pillow's
 # default Image.MAX_IMAGE_PIXELS (its decompression-bomb bound), pinned here
@@ -282,11 +284,14 @@ class ImageOutcome(NamedTuple):
     is not finite (its decode size is then never read, and its
     ``cover_fraction`` is 0.0). ``refusal`` is None when pdfium may decode
     the image; else the ImageStats count it adds to and why, naming it.
+    ``in_process`` is False when pdfium must not decode the image outside a
+    memory-capped worker (e.g. JBIG2Decode).
     """
 
     image: RawImage | None
     cover_fraction: float
     refusal: Refusal | None
+    in_process: bool = True
 
     @property
     def render_refusal(self) -> str | None:
@@ -294,6 +299,11 @@ class ImageOutcome(NamedTuple):
         if self.refusal is None or self.refusal[0] in _IN_PROCESS_ONLY:
             return None
         return self.refusal[1]
+
+    @property
+    def needs_sandbox(self) -> bool:
+        """True when rendering this image requires a memory-capped worker (overlong or non-in-process codec)."""
+        return (self.refusal is not None and self.refusal[0] in _IN_PROCESS_ONLY) or not self.in_process
 
 
 class PixelFacts(NamedTuple):
@@ -395,14 +405,14 @@ def image_outcomes(
         except NonFiniteGeometry as exc:
             yield ImageOutcome(None, 0.0, ("nonfinite", f"object {index}: {exc}"))
             continue
-        recorded, refusal = _page_image(image, page_raw, index, placement.bbox, budget)
-        yield ImageOutcome(recorded, placement.cover_fraction, refusal)
+        recorded, refusal, in_process = _page_image(image, page_raw, index, placement.bbox, budget)
+        yield ImageOutcome(recorded, placement.cover_fraction, refusal, in_process)
 
 
 def _page_image(
     image: pdfium_c.FPDF_PAGEOBJECT, page_raw: pdfium_c.FPDF_PAGE, index: int, bbox: Box, budget: _PageBudget
-) -> tuple[RawImage, Refusal | None]:
-    """Image object ``index`` as a RawImage, and the ImageStats count it adds to with why (None for none)."""
+) -> tuple[RawImage, Refusal | None, bool]:
+    """Image object ``index`` as a RawImage, its ImageStats refusal (if any), and whether in-process decode is safe."""
     label = f"object {index}"
     filters = read_filters(image, label)
     declared = declared_size(image, label)
@@ -417,20 +427,21 @@ def _page_image(
         bits_per_pixel=None,
         colorspace=None,
     )
+    in_process_default = _JBIG2 not in filters
     if budget.remaining == 0:
-        return unread, _over_budget(label)
+        return unread, _over_budget(label), in_process_default
     size = pdfium_c.FPDFImageObj_GetImageDataRaw(image, None, 0)  # copies the stream, so it is charged
     fits = budget.charge(size)
     if size > _MAX_ASSET_BYTES:
-        return unread, ("oversized", _oversized_stream(size, label))
+        return unread, ("oversized", _oversized_stream(size, label)), in_process_default
     if not fits:
-        return unread, _over_budget(label)
+        return unread, _over_budget(label), in_process_default
     raw = _copied_raw_stream(image, size, label)
     wrapped = partial(wrapped_codestream, image, filters, raw, label, budget.charge)
     try:
         facts = pixel_facts(image, page_raw, label, filters, declared, raw, wrapped, budget.charge)
     except BudgetSpent:
-        return unread, _over_budget(label)
+        return unread, _over_budget(label), in_process_default
     icc_sha256 = (
         _icc_profile_sha256(image, page_raw, budget) if facts.read_metadata and facts.colorspace == "ICCBased" else None
     )
@@ -447,8 +458,8 @@ def _page_image(
         icc_sha256=icc_sha256,
     )
     if facts.stream_refusal is not None:
-        return recorded, ("overlong", facts.stream_refusal)
-    return recorded, facts.refusal
+        return recorded, ("overlong", facts.stream_refusal), facts.in_process
+    return recorded, facts.refusal, facts.in_process
 
 
 def _over_budget(label: str) -> Refusal:
@@ -623,6 +634,8 @@ def read_filters(image: pdfium_c.FPDF_PAGEOBJECT, label: str) -> tuple[str, ...]
     count = pdfium_c.FPDFImageObj_GetImageFilterCount(image)
     if count < 0:
         raise PdfiumFailure(f"count the filters of {label}")
+    if count > _MAX_IMAGE_FILTERS:
+        raise PdfiumFailure(f"read filters of {label} ({count} filters; the bound is {_MAX_IMAGE_FILTERS})")
     names = []
     for index in range(count):
         size = pdfium_c.FPDFImageObj_GetImageFilter(image, index, None, 0)

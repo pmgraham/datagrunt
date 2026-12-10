@@ -275,6 +275,18 @@ from datagrunt.pdf._bundle_load import (
     _MAX_ARTIFACT_BYTES as _MAX_ARTIFACT_BYTES,
 )
 from datagrunt.pdf._bundle_load import (
+    _MAX_ARTIFACTS as _MAX_ARTIFACTS,
+)
+from datagrunt.pdf._bundle_load import (
+    _MAX_DOCUMENT_JSON_BYTES as _MAX_DOCUMENT_JSON_BYTES,
+)
+from datagrunt.pdf._bundle_load import (
+    _MAX_MANIFEST_BYTES as _MAX_MANIFEST_BYTES,
+)
+from datagrunt.pdf._bundle_load import (
+    _MAX_TOTAL_ARTIFACT_BYTES as _MAX_TOTAL_ARTIFACT_BYTES,
+)
+from datagrunt.pdf._bundle_load import (
     _PARAM_KEYS,
     BUNDLE_FORMAT_VERSION,
     DOCUMENT_JSON,
@@ -500,7 +512,7 @@ def _write_bundle_internal(
     if reused is not None:
         return reused
     staging = target.parent / f"{_STAGING_PREFIX}{uuid.uuid4().hex}"
-    staging.mkdir()
+    staging.mkdir(mode=0o700)
     try:
         written, notices = _staged(
             document,
@@ -519,7 +531,7 @@ def _write_bundle_internal(
         if os.path.lexists(staging):  # gone once _publish renamed it: the error raised is the one to keep
             shutil.rmtree(staging)
         raise
-    if aside is not None:
+    if aside is not None and not aside.is_symlink() and aside.is_dir() and _holds_bundle(aside):
         shutil.rmtree(aside)
     for notice in notices:
         warnings.warn(notice, UserWarning, stacklevel=warn_stacklevel)
@@ -685,6 +697,16 @@ def _publish(staging: Path, target: Path, replace: bool) -> Path | None:
         return None
     aside = target.parent / f"{_ASIDE_PREFIX}{uuid.uuid4().hex}"
     os.replace(target, aside)
+    if aside.is_symlink() or not aside.is_dir() or not _holds_bundle(aside):
+        try:
+            os.replace(aside, target)
+        except OSError:
+            pass
+        raise FileExistsError(
+            errno.EEXIST,
+            "output_dir was concurrently replaced with a non-bundle directory: refusing to overwrite or remove it",
+            str(target),
+        )
     try:
         os.replace(staging, target)
     except BaseException:
@@ -1329,6 +1351,7 @@ def _drawn(
                 dpi=dpi,
                 memory_cap_bytes=_MEMORY_CAP_BYTES,
                 annotations=True,
+                password=source.password,
             )
             return dpi, drawn
         drawn = _render_worker.draw_page_in_process(
@@ -1347,6 +1370,7 @@ def _drawn(
         password=source.password,
         memory_cap_bytes=_MEMORY_CAP_BYTES,
         timeout_s=_RENDER_TIMEOUT_S,
+        **({"annotations": True} if render_page is _default_render_page else {}),
     )
     return dpi, drawn
 
