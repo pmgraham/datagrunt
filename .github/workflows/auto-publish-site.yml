@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 # Read-only on THIS repo — the datagrunt-site push uses the scoped App token
-# minted below, never the workflow's GITHUB_TOKEN.
+# minted only in the isolated publish-and-verify job, never GITHUB_TOKEN.
 permissions:
   contents: read
 
@@ -35,8 +35,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  update-docs:
-    runs-on: ubuntu-latest
+  # Job 1 (trusted, read-only): check out datagrunt and private datagrunt-site
+  # using a downscoped contents:read App token, extract version, check whether
+  # the release post already exists, and export a read-only content/ snapshot
+  # (with no .git directory) for the unprivileged AI generation job.
+  prepare-context:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     # Post only for the automated release chain: the publish run must have
     # succeeded AND itself been workflow_run-triggered (i.e. the real-PyPI
     # path off Bump Version). Manual publish dispatches — e.g. TestPyPI
@@ -46,38 +51,41 @@ jobs:
       ${{ github.event_name != 'workflow_run' ||
           (github.event.workflow_run.conclusion == 'success' &&
            github.event.workflow_run.event == 'workflow_run') }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      exists: ${{ steps.postcheck.outputs.exists }}
     steps:
       - name: Checkout datagrunt
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           path: datagrunt
-          fetch-depth: 0
+          persist-credentials: false
 
-      # Mint a short-lived token for the sister datagrunt-site repo from a
-      # dedicated GitHub App (contents:write on datagrunt-site) instead of a
-      # long-lived PAT (#271). The default GITHUB_TOKEN cannot write another repo.
-      - name: Mint a GitHub App token for datagrunt-site
-        id: site-token
+      # Downscoped read-only App token so this context-preparation job can read
+      # the private datagrunt-site repo without holding write permission.
+      - name: Mint read-only GitHub App token for datagrunt-site
+        id: site-read-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.SITE_APP_ID }}
           private-key: ${{ secrets.SITE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: datagrunt-site
+          permission-contents: read
 
-      - name: Checkout datagrunt-site
+      - name: Checkout datagrunt-site (read-only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           repository: pmgraham/datagrunt-site
-          token: ${{ steps.site-token.outputs.token }}
+          token: ${{ steps.site-read-token.outputs.token }}
           path: datagrunt-site
-          fetch-depth: 0
-          # Never persist the write token in .git/config while the AI agent runs.
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Extract version
         id: meta
         run: |
+          set -euo pipefail
           VERSION=$(grep -m1 '^current_version = ' datagrunt/pyproject.toml | cut -d'"' -f2)
           if [ -z "$VERSION" ]; then
             echo "::error::Could not extract current_version from datagrunt/pyproject.toml"
@@ -98,6 +106,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          set -euo pipefail
           V_SLUG=$(echo "$VERSION" | tr . -)
           if find datagrunt-site/content/blog -type f -name "datagrunt-${V_SLUG}-*.md" -print -quit | grep -q .; then
             echo "Release post for $VERSION already exists; skipping regeneration."
@@ -106,8 +115,38 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Setup uv
+      - name: Upload read-only site content snapshot
         if: steps.postcheck.outputs.exists != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-content-snapshot
+          path: datagrunt-site/content
+          retention-days: 1
+          if-no-files-found: error
+
+  # Job 2 (unprivileged): runs the AI documentation agent with ZERO access to
+  # datagrunt-site credentials or .git metadata. Exports only validated changed
+  # Markdown files under content/ as an artifact for Job 3.
+  generate-docs:
+    needs: [prepare-context]
+    if: needs.prepare-context.outputs.exists != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout datagrunt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          path: datagrunt
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download read-only site content snapshot
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-content-snapshot
+          path: datagrunt-site/content
+
+      - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -118,43 +157,114 @@ jobs:
           activate-environment: true
 
       - name: Install dependencies
-        if: steps.postcheck.outputs.exists != 'true'
-        # Pinned: these feed an AI agent that commits to datagrunt-site, so an
-        # unpinned install is a supply-chain soft spot. Inline `uv pip install`
+        # Pinned: these feed an AI agent that drafts docs for datagrunt-site, so
+        # an unpinned install is a supply-chain soft spot. Inline `uv pip install`
         # pins are not tracked by Dependabot and must be bumped manually.
         run: |
+          set -euo pipefail
           uv pip install google-antigravity==0.1.24 python-dotenv==1.2.4
 
       - name: Run Antigravity Workflow
-        if: steps.postcheck.outputs.exists != 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare-context.outputs.version }}
         # Diff against the previous release tag so the post covers the whole
         # release, not just the commit before HEAD. Tags for the version being
         # released are excluded so a backfill run (HEAD already tagged) still
         # finds the prior release; with no prior tag, fall back to HEAD~1.
         run: |
+          set -euo pipefail
           PREV_TAG=$(git -C datagrunt describe --tags --abbrev=0 \
             --exclude="$VERSION" --exclude="v$VERSION" HEAD 2>/dev/null || echo "HEAD~1")
           echo "Documenting version $VERSION (diff base: $PREV_TAG)"
-          python datagrunt/scripts/antigravity_workflow.py --pre-merge-commit "$PREV_TAG"
+          python datagrunt/scripts/antigravity_workflow.py \
+            --pre-merge-commit "$PREV_TAG" \
+            --export-dir docs-artifact
+
+      - name: Upload validated Markdown artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-docs-markdown
+          path: docs-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  # Job 3 (privileged, isolated runner): checks out fresh datagrunt and fresh
+  # datagrunt-site, validates and copies only verified .md files from the
+  # artifact into content/, commits & pushes with a scoped write App token, and
+  # verifies live deployment using the fresh datagrunt checkout.
+  publish-and-verify:
+    needs: [prepare-context, generate-docs]
+    if: >-
+      ${{ !cancelled() &&
+          needs.prepare-context.result == 'success' &&
+          (needs.generate-docs.result == 'success' || needs.generate-docs.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout datagrunt
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          path: datagrunt
+          persist-credentials: false
+
+      # Mint a short-lived write token for the sister datagrunt-site repo from a
+      # dedicated GitHub App (contents:write on datagrunt-site) instead of a
+      # long-lived PAT (#271). Never minted in the AI generation job.
+      - name: Mint a GitHub App token for datagrunt-site
+        id: site-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.SITE_APP_ID }}
+          private-key: ${{ secrets.SITE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: datagrunt-site
+          permission-contents: write
+
+      - name: Checkout datagrunt-site
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          repository: pmgraham/datagrunt-site
+          token: ${{ steps.site-token.outputs.token }}
+          path: datagrunt-site
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download validated Markdown artifact
+        if: needs.prepare-context.outputs.exists != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-docs-markdown
+          path: downloaded-docs
+
+      - name: Apply and validate Markdown artifact
+        if: needs.prepare-context.outputs.exists != 'true'
+        env:
+          VERSION: ${{ needs.prepare-context.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 datagrunt/scripts/antigravity_workflow.py \
+            --apply-artifact downloaded-docs \
+            --site-dir datagrunt-site \
+            --version "$VERSION"
 
       - name: Commit and Push Docs Update
-        if: steps.postcheck.outputs.exists != 'true'
+        if: needs.prepare-context.outputs.exists != 'true'
         working-directory: datagrunt-site
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.prepare-context.outputs.version }}
           SITE_TOKEN: ${{ steps.site-token.outputs.token }}
         run: |
+          set -euo pipefail
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SITE_TOKEN" | base64 | tr -d '\n')"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add content/
-          git diff-index --quiet HEAD || git commit -m "docs: release blog post for version $VERSION"
+          git diff-index --quiet HEAD || git \
+            -c user.name="github-actions[bot]" \
+            -c user.email="github-actions[bot]@users.noreply.github.com" \
+            commit -m "docs: release blog post for version $VERSION"
           # Belt-and-braces for any writer that lands between our clone and
           # push (#328): one rebase-retry. A conflicting rebase still fails,
           # which is the correct outcome for a genuine content collision.
@@ -170,6 +280,7 @@ jobs:
         env:
           SITE_TOKEN: ${{ steps.site-token.outputs.token }}
         run: |
+          set -euo pipefail
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SITE_TOKEN" | base64 | tr -d '\n')"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
@@ -177,4 +288,3 @@ jobs:
           python3 datagrunt/scripts/verify_site_deploy.py \
             --site-dir datagrunt-site \
             --pyproject datagrunt/pyproject.toml
-

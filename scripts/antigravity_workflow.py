@@ -9,13 +9,16 @@ import asyncio
 import hashlib
 import os
 import re
+import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import textwrap
 from collections.abc import Iterable, Sequence
 from datetime import datetime
-from pathlib import Path
-from typing import Final
+from pathlib import Path, PurePath
+from typing import Any, Final
 
 # Try importing dotenv
 try:
@@ -54,6 +57,20 @@ _RAW_FORBIDDEN_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
 
 _GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/@~^][A-Za-z0-9._/@~^-]*$")
 _GIT_TIMEOUT_SECONDS: Final[float] = 30.0
+AGENT_STATE_NAMES: Final[frozenset[str]] = frozenset(
+    {".antigravity_sessions", ".antigravity_brain", ".antigravity_latest_session"}
+)
+MAX_TREE_ENTRIES: Final[int] = 20_000
+MAX_ARTIFACT_FILES: Final[int] = 100
+MAX_ARTIFACT_FILE_BYTES: Final[int] = 2 * 1024 * 1024
+_PATH_ARG_KEY_FRAGMENTS: Final[tuple[str, ...]] = ("path", "file", "dir", "target", "root", "dest", "src")
+_READ_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "view_file",
+    "list_directory",
+    "search_directory",
+    "find_file",
+)
+_WRITE_TOOL_NAMES: Final[tuple[str, ...]] = ("create_file", "edit_file")
 
 
 def validate_git_ref(ref: str) -> str:
@@ -673,6 +690,479 @@ def validate_site_changes(
     return normalized_changed
 
 
+def _has_symlink_component(path: Path, stop_at: Path) -> bool:
+    """Return True if `path` or any ancestor down to `stop_at` is a symlink."""
+    cur = path
+    while True:
+        if os.path.islink(cur):
+            return True
+        if cur == stop_at or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _has_forbidden_segment(parts: Sequence[str]) -> bool:
+    return any(part == ".." or part.lower() == ".git" for part in parts)
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    lowered = name.lower()
+    return lowered == ".env" or lowered.startswith(".env.")
+
+
+def is_allowed_content_md_path(raw_path: str, content_dir: Path) -> bool:
+    """Return True only when `raw_path` is an absolute, non-symlink `.md` path strictly inside `content_dir`."""
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return False
+    pure = PurePath(raw_path)
+    if _has_forbidden_segment(pure.parts):
+        return False
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return False
+    resolved_content = content_dir.resolve()
+    if _has_symlink_component(candidate, resolved_content):
+        return False
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return False
+    if resolved == resolved_content or not resolved.is_relative_to(resolved_content):
+        return False
+    rel_parts = resolved.relative_to(resolved_content).parts
+    if not rel_parts or _has_forbidden_segment(rel_parts):
+        return False
+    return resolved.suffix == ".md"
+
+
+def is_allowed_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> bool:
+    """Return True only when `raw_path` stays inside `allowed_roots` without symlinks and avoids `.git` / `.env`."""
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        return False
+    pure = PurePath(raw_path)
+    if _has_forbidden_segment(pure.parts):
+        return False
+    if any(_is_sensitive_env_name(part) for part in pure.parts):
+        return False
+    candidate = Path(raw_path)
+    abs_candidate = candidate if candidate.is_absolute() else (Path.cwd() / candidate)
+    try:
+        resolved = abs_candidate.resolve(strict=False)
+    except OSError:
+        return False
+    for root in allowed_roots:
+        resolved_root = root.resolve()
+        if resolved.is_relative_to(resolved_root):
+            if _has_symlink_component(abs_candidate, resolved_root):
+                return False
+            rel_parts = resolved.relative_to(resolved_root).parts
+            if _has_forbidden_segment(rel_parts) or any(_is_sensitive_env_name(part) for part in rel_parts):
+                return False
+            return True
+    return False
+
+
+def _extract_arg_paths(tool_call_or_args: Any) -> list[str]:
+    """Extract filesystem path values from a ToolCall's `args` dict or a raw argument dict."""
+    paths: list[str] = []
+    raw_args = getattr(tool_call_or_args, "args", tool_call_or_args)
+    if isinstance(raw_args, dict):
+        for key, value in raw_args.items():
+            if not isinstance(key, str):
+                continue
+            low = key.lower()
+            if not any(frag in low for frag in _PATH_ARG_KEY_FRAGMENTS):
+                continue
+            if isinstance(value, str) and value:
+                paths.append(value)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    if isinstance(item, str) and item:
+                        paths.append(item)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in paths:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique
+
+
+def build_agent_policies(
+    *,
+    repo_dir: Path,
+    site_dir: Path,
+    policy_mod: Any,
+    types_mod: Any | None = None,
+) -> list[Any]:
+    """Build deny-by-default tool policies restricting writes strictly to `site_dir/content/**/*.md`."""
+    resolved_repo = repo_dir.resolve()
+    resolved_site = site_dir.resolve()
+    content_dir = (resolved_site / "content").resolve()
+    allowed_read_roots = (resolved_repo, resolved_site)
+
+    def _allow_read(tool_call: Any) -> bool:
+        canonical = getattr(tool_call, "canonical_path", None)
+        arg_paths = _extract_arg_paths(tool_call)
+        if isinstance(canonical, str) and canonical:
+            if not is_allowed_read_path(canonical, allowed_read_roots):
+                return False
+            for p in arg_paths:
+                if Path(p).is_absolute():
+                    if not is_allowed_read_path(p, allowed_read_roots):
+                        return False
+                else:
+                    if "\x00" in p:
+                        return False
+                    parts = PurePath(p).parts
+                    if _has_forbidden_segment(parts) or any(_is_sensitive_env_name(part) for part in parts):
+                        return False
+            return True
+        return bool(arg_paths) and all(is_allowed_read_path(p, allowed_read_roots) for p in arg_paths)
+
+    def _allow_write_md(tool_call: Any) -> bool:
+        canonical = getattr(tool_call, "canonical_path", None)
+        arg_paths = _extract_arg_paths(tool_call)
+        if isinstance(canonical, str) and canonical:
+            if not is_allowed_content_md_path(canonical, content_dir):
+                return False
+            for p in arg_paths:
+                if Path(p).is_absolute():
+                    if not is_allowed_content_md_path(p, content_dir):
+                        return False
+                else:
+                    if "\x00" in p:
+                        return False
+                    pure = PurePath(p)
+                    if _has_forbidden_segment(pure.parts) or pure.suffix != ".md":
+                        return False
+            return True
+        return bool(arg_paths) and all(is_allowed_content_md_path(p, content_dir) for p in arg_paths)
+
+    tool_call_cls = getattr(types_mod, "ToolCall", None) if types_mod is not None else None
+    if isinstance(tool_call_cls, type):
+        _allow_read.__annotations__ = {"tool_call": tool_call_cls, "return": bool}
+        _allow_write_md.__annotations__ = {"tool_call": tool_call_cls, "return": bool}
+
+    policies: list[Any] = [policy_mod.deny_all()]
+    for tool_name in _READ_TOOL_NAMES:
+        policies.append(policy_mod.allow(tool_name, when=_allow_read, name=f"allow_{tool_name}_scoped"))
+    for tool_name in _WRITE_TOOL_NAMES:
+        policies.append(policy_mod.allow(tool_name, when=_allow_write_md, name=f"allow_{tool_name}_content_md"))
+    policies.append(policy_mod.allow("finish", name="allow_finish"))
+    return policies
+
+
+def build_agent_capabilities(types_mod: Any) -> Any | None:
+    """Build a minimal CapabilitiesConfig disabling shell, network, and subagent tools."""
+    caps_cls = getattr(types_mod, "CapabilitiesConfig", None)
+    tools_enum = getattr(types_mod, "BuiltinTools", None)
+    if caps_cls is None or tools_enum is None:
+        return None
+    enabled = [
+        tools_enum.VIEW_FILE,
+        tools_enum.LIST_DIR,
+        tools_enum.SEARCH_DIR,
+        tools_enum.FIND_FILE,
+        tools_enum.CREATE_FILE,
+        tools_enum.EDIT_FILE,
+        tools_enum.FINISH,
+    ]
+    return caps_cls(enable_subagents=False, enabled_tools=enabled)
+
+
+def snapshot_tree(
+    root: Path,
+    *,
+    ignore_top_level: frozenset[str] = frozenset(),
+) -> dict[str, tuple[str, bytes]]:
+    """Snapshot every file and symlink under `root` without following symlinks."""
+    if not root.exists():
+        return {}
+    if os.path.islink(root):
+        raise ValueError(f"Refusing to snapshot symlink root: {root}")
+
+    entries: dict[str, tuple[str, bytes]] = {}
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(root)
+        is_root_level = rel_dir == Path(".")
+
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if is_root_level and dname in ignore_top_level:
+                continue
+            full_dir = current_dir / dname
+            rel_key = (rel_dir / dname).as_posix() if not is_root_level else dname
+            if os.path.islink(full_dir):
+                scanned += 1
+                if scanned > MAX_TREE_ENTRIES:
+                    raise RuntimeError(f"Exceeded MAX_TREE_ENTRIES ({MAX_TREE_ENTRIES}) snapshotting {root}")
+                entries[rel_key] = ("symlink", os.readlink(full_dir).encode("utf-8", errors="surrogateescape"))
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if is_root_level and fname in ignore_top_level:
+                continue
+            scanned += 1
+            if scanned > MAX_TREE_ENTRIES:
+                raise RuntimeError(f"Exceeded MAX_TREE_ENTRIES ({MAX_TREE_ENTRIES}) snapshotting {root}")
+            full_path = current_dir / fname
+            rel_key = (rel_dir / fname).as_posix() if not is_root_level else fname
+            st = os.lstat(full_path)
+            if stat.S_ISLNK(st.st_mode):
+                entries[rel_key] = ("symlink", os.readlink(full_path).encode("utf-8", errors="surrogateescape"))
+            elif stat.S_ISREG(st.st_mode):
+                entries[rel_key] = ("file", hashlib.sha256(full_path.read_bytes()).digest())
+            else:
+                entries[rel_key] = ("other", str(st.st_mode).encode("ascii"))
+
+    return entries
+
+
+def verify_no_unauthorized_modifications(
+    *,
+    repo_dir: Path,
+    site_dir: Path,
+    before_repo: dict[str, tuple[str, bytes]],
+    before_site: dict[str, tuple[str, bytes]],
+) -> None:
+    """Fail loud if the AI agent modified anything outside `site_dir/content/**/*.md`."""
+    violations: list[str] = []
+
+    after_repo = snapshot_tree(repo_dir, ignore_top_level=AGENT_STATE_NAMES)
+    for rel_key in sorted(set(before_repo) | set(after_repo)):
+        if before_repo.get(rel_key) != after_repo.get(rel_key):
+            violations.append(f"datagrunt/{rel_key}")
+
+    after_site = snapshot_tree(site_dir)
+    for rel_key in sorted(set(before_site) | set(after_site)):
+        before_val = before_site.get(rel_key)
+        after_val = after_site.get(rel_key)
+        if before_val == after_val:
+            continue
+        rel_path = PurePath(rel_key)
+        parts = rel_path.parts
+        is_allowed_target = (
+            len(parts) >= 2
+            and parts[0] == "content"
+            and not _has_forbidden_segment(parts)
+            and rel_path.suffix == ".md"
+            and after_val is not None
+            and after_val[0] == "file"
+        )
+        if not is_allowed_target:
+            violations.append(f"datagrunt-site/{rel_key}")
+
+    if violations:
+        details = "\n".join(f"  - {item}" for item in violations)
+        raise ValueError(f"Unauthorized filesystem modifications detected:\n{details}")
+
+
+def _validate_relative_md_path(rel: Path) -> Path:
+    """Validate that `rel` is a safe relative `.md` path with no traversal, `.git`, or NUL bytes."""
+    if rel.is_absolute():
+        raise ValueError(f"Refusing absolute path in Markdown artifact: {rel}")
+    parts = rel.parts
+    if not parts:
+        raise ValueError("Refusing empty path in Markdown artifact")
+    for part in parts:
+        if not part or part in (".", "..") or "\x00" in part:
+            raise ValueError(f"Refusing unsafe path segment {part!r} in Markdown artifact: {rel}")
+        if part.lower() == ".git":
+            raise ValueError(f"Refusing .git path in Markdown artifact: {rel}")
+    if rel.suffix != ".md":
+        raise ValueError(f"Refusing non-.md file in Markdown artifact: {rel}")
+    return rel
+
+
+def _ensure_safe_parent_dir(root_dir: Path, rel_parent: Path) -> Path:
+    """Create nested directories under `root_dir`, refusing any symlink component."""
+    if os.path.islink(root_dir):
+        raise ValueError(f"Refusing symlink root directory: {root_dir}")
+    cur = root_dir
+    for part in rel_parent.parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            raise ValueError(f"Refusing symlink directory component: {cur}")
+        if cur.exists():
+            if not cur.is_dir():
+                raise ValueError(f"Expected directory but found non-directory: {cur}")
+        else:
+            cur.mkdir(mode=0o755)
+    return cur
+
+
+def _write_bytes_atomic_nofollow(dest: Path, data: bytes, root_dir: Path) -> None:
+    """Atomically write `data` to `dest` under `root_dir`, refusing symlink ancestors or leaf."""
+    rel = dest.relative_to(root_dir)
+    parent = _ensure_safe_parent_dir(root_dir, rel.parent)
+    target = parent / rel.name
+    if os.path.islink(target):
+        raise ValueError(f"Refusing symlink destination: {target}")
+    resolved_root = root_dir.resolve()
+    resolved_target = target.resolve(strict=False)
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(f"Refusing destination outside {resolved_root}: {resolved_target}")
+
+    tmp_path = parent / f".{rel.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o644)
+    fd_owned = True
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+            fd_owned = False
+            with handle:
+                handle.write(data)
+                handle.flush()
+        finally:
+            if fd_owned:
+                os.close(fd)
+        if os.path.islink(target):
+            raise ValueError(f"Refusing symlink destination: {target}")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def export_markdown_artifact(
+    *,
+    site_dir: Path,
+    changed_paths: Sequence[Path],
+    export_dir: Path,
+) -> list[Path]:
+    """Export only validated changed/new `.md` files under `site_dir/content/` into `export_dir`."""
+    if not changed_paths:
+        raise ValueError("No changed Markdown files to export")
+    if len(changed_paths) > MAX_ARTIFACT_FILES:
+        raise ValueError(f"Refusing to export more than {MAX_ARTIFACT_FILES} Markdown files")
+    if os.path.islink(export_dir):
+        raise ValueError(f"Refusing symlink export directory: {export_dir}")
+
+    content_dir = (site_dir / "content").resolve()
+    if not content_dir.is_dir():
+        raise ValueError(f"Missing Hugo content directory: {content_dir}")
+
+    if export_dir.exists():
+        shutil.rmtree(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    resolved_export = export_dir.resolve()
+
+    exported: list[Path] = []
+    for raw_src in changed_paths:
+        src = Path(raw_src)
+        if _has_symlink_component(src, content_dir):
+            raise ValueError(f"Refusing symlink in changed Markdown path: {src}")
+        resolved_src = src.resolve()
+        if not resolved_src.is_relative_to(content_dir):
+            raise ValueError(f"Refusing changed path outside content/: {resolved_src}")
+        rel = _validate_relative_md_path(resolved_src.relative_to(content_dir))
+        st = os.lstat(resolved_src)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {resolved_src}")
+        if st.st_size > MAX_ARTIFACT_FILE_BYTES:
+            raise ValueError(f"Markdown file exceeds {MAX_ARTIFACT_FILE_BYTES} bytes: {resolved_src}")
+        data = resolved_src.read_bytes()
+        dest = resolved_export / rel
+        _write_bytes_atomic_nofollow(dest, data, resolved_export)
+        exported.append(dest)
+
+    return exported
+
+
+def apply_markdown_artifact(
+    *,
+    artifact_dir: Path,
+    site_dir: Path,
+    version: str,
+    repo_dir: Path | None = None,
+) -> list[Path]:
+    """Safely validate and copy verified `.md` artifact files into `site_dir/content/`."""
+    if not isinstance(artifact_dir, Path) or not artifact_dir.exists() or os.path.islink(artifact_dir):
+        raise ValueError(f"Invalid or symlink artifact directory: {artifact_dir}")
+    if not artifact_dir.is_dir():
+        raise ValueError(f"Artifact path is not a directory: {artifact_dir}")
+    if not isinstance(site_dir, Path) or not site_dir.is_dir() or os.path.islink(site_dir):
+        raise ValueError(f"Invalid or symlink site directory: {site_dir}")
+
+    content_dir = site_dir / "content"
+    if os.path.islink(content_dir) or not content_dir.is_dir():
+        raise ValueError(f"Missing or symlink Hugo content directory: {content_dir}")
+    resolved_content = content_dir.resolve()
+    resolved_artifact = artifact_dir.resolve()
+    src_root = _resolve_datagrunt_src_root(repo_dir)
+
+    staged: list[tuple[Path, bytes]] = []
+    validation_errors: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(resolved_artifact, followlinks=False):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(resolved_artifact)
+
+        for dname in sorted(dirnames):
+            full_dir = current_dir / dname
+            if os.path.islink(full_dir):
+                raise ValueError(f"Refusing symlink directory in Markdown artifact: {full_dir}")
+            if dname.lower() == ".git" or dname in (".", "..") or "\x00" in dname:
+                raise ValueError(f"Refusing unsafe directory {dname!r} in Markdown artifact: {full_dir}")
+
+        for fname in sorted(filenames):
+            full_path = current_dir / fname
+            if os.path.islink(full_path):
+                raise ValueError(f"Refusing symlink file in Markdown artifact: {full_path}")
+            st = os.lstat(full_path)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing non-regular file in Markdown artifact: {full_path}")
+            rel = _validate_relative_md_path((rel_dir / fname) if rel_dir != Path(".") else Path(fname))
+            if len(staged) >= MAX_ARTIFACT_FILES:
+                raise ValueError(f"Markdown artifact exceeds MAX_ARTIFACT_FILES ({MAX_ARTIFACT_FILES})")
+            if st.st_size > MAX_ARTIFACT_FILE_BYTES:
+                raise ValueError(f"Artifact file exceeds {MAX_ARTIFACT_FILE_BYTES} bytes: {rel}")
+
+            data = full_path.read_bytes()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"Artifact file is not valid UTF-8 ({rel}): {exc}") from exc
+
+            file_errors = validate_generated_markdown(text, allow_import_check=True, src_root=src_root)
+            for err in file_errors:
+                validation_errors.append(f"{rel}: {err}")
+            staged.append((rel, data))
+
+    if not staged:
+        raise ValueError(f"No Markdown files found in artifact directory: {resolved_artifact}")
+    if validation_errors:
+        details = "\n".join(f"  - {err}" for err in validation_errors)
+        raise ValueError(f"Markdown artifact failed validation:\n{details}")
+
+    # Pre-check every destination path before mutating site_dir.
+    for rel, _ in staged:
+        dest = resolved_content / rel
+        if _has_symlink_component(dest, resolved_content):
+            raise ValueError(f"Refusing symlink destination in site content: {dest}")
+        if not dest.resolve(strict=False).is_relative_to(resolved_content):
+            raise ValueError(f"Refusing destination outside content/: {dest}")
+
+    written: list[Path] = []
+    for rel, data in staged:
+        dest = resolved_content / rel
+        _write_bytes_atomic_nofollow(dest, data, resolved_content)
+        written.append(dest)
+
+    normalize_and_find_release_posts(site_dir, version, changed_files=written)
+    return written
+
+
 def build_system_instructions(
     version: str,
     repo_dir: Path,
@@ -734,9 +1224,17 @@ def build_system_instructions(
     )
 
 
-async def run_agent(version, commit_log, file_stat, git_diff, repo_dir):
+async def run_agent(
+    version: str,
+    commit_log: str,
+    file_stat: str,
+    git_diff: str,
+    repo_dir: Path,
+    *,
+    export_dir: Path | None = None,
+) -> list[Path]:
     """Run the Antigravity Agent to update docs and write the blog post."""
-    from google.antigravity import Agent, LocalAgentConfig
+    from google.antigravity import Agent, LocalAgentConfig, types
     from google.antigravity.hooks import policy
 
     # Define directories
@@ -762,14 +1260,20 @@ async def run_agent(version, commit_log, file_stat, git_diff, repo_dir):
     gcp_project = os.getenv("GCP_PROJECT")
     gcp_location = os.getenv("GCP_LOCATION", "us-central1")
 
+    policies = build_agent_policies(repo_dir=repo_dir, site_dir=site_dir, policy_mod=policy, types_mod=types)
+    capabilities = build_agent_capabilities(types)
+
     config_kwargs: dict[str, object] = {
         "model": "gemini-4-hydrogen",
         "system_instructions": system_instructions,
         "app_data_dir": app_data_dir,
         "save_dir": save_dir,
-        # Allow all tools so we can read and write files in both repos and run git log
-        "policies": [policy.allow_all()],
+        "workspaces": [str(repo_dir.resolve()), str(site_dir)],
+        # Deny-by-default: read-only repo/site access and writes strictly under site_dir/content/**/*.md.
+        "policies": policies,
     }
+    if capabilities is not None:
+        config_kwargs["capabilities"] = capabilities
     if use_vertex:
         config_kwargs["vertex"] = True
         if gcp_project:
@@ -794,6 +1298,8 @@ Please process the release changes for Datagrunt version {version}.
 
     content_dir = site_dir / "content"
     before_snapshot = _snapshot_markdown_files(content_dir)
+    before_repo = snapshot_tree(repo_dir, ignore_top_level=AGENT_STATE_NAMES)
+    before_site = snapshot_tree(site_dir)
 
     print("[*] Starting Antigravity Agent...")
     async with Agent(config) as agent:
@@ -815,16 +1321,31 @@ Please process the release changes for Datagrunt version {version}.
         print("  python scripts/review_blog.py")
         print("================================================================================")
 
+    verify_no_unauthorized_modifications(
+        repo_dir=repo_dir,
+        site_dir=site_dir,
+        before_repo=before_repo,
+        before_site=before_site,
+    )
+
+    changed_paths: list[Path] = []
     if content_dir.is_dir():
-        validate_site_changes(
+        changed_paths = validate_site_changes(
             site_dir=site_dir,
             version=version,
             before_snapshot=before_snapshot,
             repo_dir=repo_dir,
         )
+    if export_dir is not None:
+        export_markdown_artifact(
+            site_dir=site_dir,
+            changed_paths=changed_paths,
+            export_dir=export_dir,
+        )
+    return changed_paths
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run Antigravity Agent to write docs and blog post draft based on git changes."
     )
@@ -838,9 +1359,48 @@ def main():
         action="store_true",
         help="Simulate the script (analyze git but do not call the Agent).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--export-dir",
+        type=Path,
+        default=None,
+        help="Export validated changed/new Markdown files into this directory for artifact upload.",
+    )
+    parser.add_argument(
+        "--apply-artifact",
+        type=Path,
+        default=None,
+        help="Validate and safely copy Markdown files from a downloaded artifact directory into --site-dir/content/.",
+    )
+    parser.add_argument(
+        "--site-dir",
+        type=Path,
+        default=None,
+        help="Path to the datagrunt-site checkout (used with --apply-artifact).",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="Release version string (used with --apply-artifact; defaults to pyproject.toml version).",
+    )
+    args = parser.parse_args(argv)
 
     repo_dir = Path(__file__).parent.parent.resolve()
+
+    if args.apply_artifact is not None:
+        site_dir = (
+            args.site_dir.resolve()
+            if args.site_dir is not None
+            else Path(os.environ.get("DATAGRUNT_SITE_DIR", repo_dir.parent / "datagrunt-site")).resolve()
+        )
+        version = args.version or get_version(repo_dir)
+        written = apply_markdown_artifact(
+            artifact_dir=args.apply_artifact,
+            site_dir=site_dir,
+            version=version,
+            repo_dir=repo_dir,
+        )
+        print(f"[+] Safely applied and validated {len(written)} Markdown file(s) into {site_dir / 'content'}.")
+        return
 
     # Load version
     version = get_version(repo_dir)
@@ -886,6 +1446,7 @@ def main():
             file_stat=file_stat,
             git_diff=git_diff,
             repo_dir=repo_dir,
+            export_dir=args.export_dir,
         )
     )
 
