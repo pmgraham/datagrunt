@@ -13,8 +13,13 @@ The module imports only the standard library, pydantic, the PDF model and its si
 ``datagrunt.core``, and no import inside a function (invariant 9).
 """
 
+import contextlib
+import errno
+import os
+import secrets
 import stat
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from os import PathLike
@@ -83,6 +88,9 @@ BATCH_LINE_MAX_BYTES = 16 * 1024 * 1024
 
 BATCH_MAX_LINES = 1_000_000
 """Maximum physical lines read from a single batch JSONL output file."""
+
+CUSTOM_ID_MAX_CHARS = 256
+"""Maximum characters allowed for a batch JSONL ``custom_id`` string."""
 
 _GEMINI_KINDS = frozenset({"gemini", "google-cloud-gemini"})
 _ANTHROPIC_KINDS = frozenset({"anthropic", "google-cloud-anthropic"})
@@ -211,6 +219,71 @@ def _matches_export(item: BatchItem, model_id: str | None, kinds: frozenset[str]
     return item.provider_kind in kinds
 
 
+def _unlink_quietly(path: Path) -> None:
+    """Best-effort unlink of a staging file during error cleanup."""
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
+def _fsync_parent_dir(directory: Path) -> None:
+    """Best-effort fsync of ``directory`` on POSIX without following symlinks."""
+    if sys.platform == "win32":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dir_fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def _write_jsonl_lines_atomic(out_path: Path, lines: Iterable[str]) -> int:
+    """Atomically stream JSONL ``lines`` to ``out_path`` with 0o600 permissions, ``O_NOFOLLOW``, and ``fsync``."""
+    if not isinstance(out_path, Path):
+        raise TypeError(f"out_path must be a Path, got {type(out_path).__name__}")
+    if out_path.is_symlink():
+        raise RationalizationError(f"refusing to write batch JSONL to symlink destination {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    staging = out_path.parent / f".{out_path.name}.tmp_{secrets.token_hex(16)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    created = False
+    written = 0
+    try:
+        fd = os.open(staging, flags, 0o600)
+        created = True
+        try:
+            if sys.platform != "win32":
+                os.fchmod(fd, 0o600)
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream as handle:
+            for line in lines:
+                handle.write(line)
+                handle.write("\n")
+                written += 1
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, out_path)
+        _fsync_parent_dir(out_path.parent)
+    except OSError as exc:
+        if created:
+            _unlink_quietly(staging)
+        raise RationalizationError(f"failed to write batch JSONL to {out_path}: {type(exc).__name__}") from exc
+    except BaseException:
+        if created:
+            _unlink_quietly(staging)
+        raise
+    return written
+
+
 @dataclass(frozen=True, slots=True)
 class BatchPlan:
     """Prepared offline batch plan returned by :func:`prepare_batch` (#464).
@@ -259,22 +332,19 @@ class BatchPlan:
         *,
         model_id: str | None = None,
     ) -> int:
-        """Stream Vertex AI (``generateContent``) batch prediction JSONL lines to ``path``."""
+        """Atomically stream Vertex AI (``generateContent``) batch prediction JSONL lines to ``path`` (0o600)."""
         out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         snapshots_by_id = {snap.model_id: snap for snap in self._snapshots}
-        b64_cache: ImageB64Cache | None = None
-        written = 0
-        with out_path.open("w", encoding="utf-8") as handle:
+
+        def _iter_lines() -> Iterable[str]:
+            b64_cache: ImageB64Cache | None = None
             for item in self.items:
                 if not _matches_export(item, model_id, _GEMINI_KINDS):
                     continue
                 body, b64_cache = _vertex_request_body(item, snapshots_by_id[item.model_id], b64_cache)
-                record = {"custom_id": item.custom_id, "request": body}
-                handle.write(canonical_json(record, subject="vertex batch item"))
-                handle.write("\n")
-                written += 1
-        return written
+                yield canonical_json({"custom_id": item.custom_id, "request": body}, subject="vertex batch item")
+
+        return _write_jsonl_lines_atomic(out_path, _iter_lines())
 
     def to_anthropic_jsonl(
         self,
@@ -282,22 +352,19 @@ class BatchPlan:
         *,
         model_id: str | None = None,
     ) -> int:
-        """Stream Anthropic Message Batches JSONL lines to ``path``."""
+        """Atomically stream Anthropic Message Batches JSONL lines to ``path`` (0o600)."""
         out_path = Path(path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         snapshots_by_id = {snap.model_id: snap for snap in self._snapshots}
-        b64_cache: ImageB64Cache | None = None
-        written = 0
-        with out_path.open("w", encoding="utf-8") as handle:
+
+        def _iter_lines() -> Iterable[str]:
+            b64_cache: ImageB64Cache | None = None
             for item in self.items:
                 if not _matches_export(item, model_id, _ANTHROPIC_KINDS):
                     continue
                 params, b64_cache = _anthropic_request_params(item, snapshots_by_id[item.model_id], b64_cache)
-                record = {"custom_id": item.custom_id, "params": params}
-                handle.write(canonical_json(record, subject="anthropic batch item"))
-                handle.write("\n")
-                written += 1
-        return written
+                yield canonical_json({"custom_id": item.custom_id, "params": params}, subject="anthropic batch item")
+
+        return _write_jsonl_lines_atomic(out_path, _iter_lines())
 
 
 def _build_batch_items(
@@ -521,6 +588,10 @@ def _coerce_serialized_or_wrapper(entry: Mapping[str, Any]) -> ProviderResponse:
         raise TypeError(f"entry must be a Mapping, got {type(entry).__name__}")
     if "raw_text" in entry and "finish" in entry:
         content_val = entry.get("content")
+        if content_val is not None and not isinstance(content_val, Mapping):
+            raise RationalizationError(
+                f"batch response 'content' must be a JSON object or null, got {type(content_val).__name__}"
+            )
         parsed_content = None if content_val is None else canonical_copy(dict(content_val), subject="content")
         return ProviderResponse(
             content=parsed_content,
@@ -586,6 +657,10 @@ def _parse_jsonl_line(
     cid = parsed.get("custom_id") or parsed.get("key") or parsed.get("id")
     if not isinstance(cid, str) or not cid.strip():
         raise RationalizationError(f"line {line_no} of {filename} is missing a non-blank 'custom_id'")
+    if len(cid) > CUSTOM_ID_MAX_CHARS:
+        raise RationalizationError(
+            f"line {line_no} of {filename} has a 'custom_id' exceeding {CUSTOM_ID_MAX_CHARS} characters"
+        )
     if cid in seen_ids or cid in out:
         raise RationalizationError(f"duplicate custom_id {cid!r} on line {line_no} of {filename}")
     seen_ids.add(cid)
@@ -636,20 +711,31 @@ def _load_jsonl_file(
     seen_ids: set[str] | None = None,
     wanted_ids: frozenset[str] | None = None,
 ) -> None:
-    """Stream a JSONL batch output file line-by-line into ``out`` with bounded line size and count."""
+    """Stream a JSONL batch output file line-by-line into ``out`` via single-open ``O_NONBLOCK`` + ``fstat``."""
     if not isinstance(path, Path):
         raise TypeError(f"path must be a Path, got {type(path).__name__}")
     if not isinstance(out, dict):
         raise TypeError(f"out must be a dict, got {type(out).__name__}")
     seen = seen_ids if seen_ids is not None else set()
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = path.stat()
-        if not stat.S_ISREG(st.st_mode):
-            raise RationalizationError(f"batch response path {path.name} must be a regular file")
-        with path.open("rb") as handle:
-            _read_bounded_jsonl(handle, path.name, out, seen, wanted_ids)
+        fd = os.open(path, flags)
     except OSError as exc:
         raise RationalizationError(f"batch response file could not be read: {type(exc).__name__}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise RationalizationError(f"batch response file could not be read: {type(exc).__name__}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise RationalizationError(f"batch response path {path.name} must be a regular file")
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                _read_bounded_jsonl(handle, path.name, out, seen, wanted_ids)
+        except OSError as exc:
+            raise RationalizationError(f"batch response file could not be read: {type(exc).__name__}") from exc
+    finally:
+        os.close(fd)
 
 
 def _normalize_batch_responses(

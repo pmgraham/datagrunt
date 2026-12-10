@@ -813,9 +813,9 @@ class _UnitTexts:
         self._plain_sets: dict[str, frozenset[str]] = {}
         self._word_sets: dict[str, frozenset[str]] = {}
         self._joined_plain: dict[str, str] = {}
-        self._alnum_entries: dict[str, tuple[tuple[str, str, "array[int]"], ...]] = {}
+        self._alnum_entries: dict[str, tuple[tuple[str, str, "array[int]", "array[int]"], ...]] = {}
         self._alnum_sets: dict[str, frozenset[str]] = {}
-        self._joined_alnum: dict[str, tuple[str, str, "array[int]"]] = {}
+        self._joined_alnum: dict[str, tuple[str, str, "array[int]", "array[int]"]] = {}
         self._numbers: dict[str, frozenset[Decimal]] = {}
         self._tokens: dict[str, tuple[Counter[str], ...]] = {}
         self._vision_pages = vision_pages
@@ -906,8 +906,8 @@ class _UnitTexts:
             found = self._joined_plain[element_id] = "\x00".join(self.plain(element_id))
         return found
 
-    def alnum_upper_entries(self, element_id: str) -> tuple[tuple[str, str, "array[int]"], ...]:
-        """Pre-indexed ``(text, joined_upper, source_indices)`` triples for :meth:`plain` fields."""
+    def alnum_upper_entries(self, element_id: str) -> tuple[tuple[str, str, "array[int]", "array[int]"], ...]:
+        """Pre-indexed ``(text, joined_upper, source_indices, bad_gap_prefix)`` tuples for :meth:`plain` fields."""
         found = self._alnum_entries.get(element_id)
         if found is None:
             found = self._alnum_entries[element_id] = tuple(_index_alnum_field(text) for text in self.plain(element_id))
@@ -922,7 +922,7 @@ class _UnitTexts:
             )
         return found
 
-    def joined_alnum_entry(self, element_id: str) -> tuple[str, str, "array[int]"]:
+    def joined_alnum_entry(self, element_id: str) -> tuple[str, str, "array[int]", "array[int]"]:
         """Single ``"\\n\\x00\\n"``-joined :func:`_index_alnum_field` entry with zero cross-cell bridging/gluing."""
         found = self._joined_alnum.get(element_id)
         if found is None:
@@ -1871,12 +1871,28 @@ def _code_edge_glued(text: str, start: int, end: int) -> bool:
     return end + 2 < len(text) and text[end + 1] in "-_" and text[end + 2] in _ASCII_ALNUM
 
 
-def _index_alnum_field(text: str) -> tuple[str, str, "array[int]"]:
-    """Build ``(text, upper_non_punct, source_indices)`` for boundary-safe ``alnum_upper`` lookup."""
+def _bad_gap_prefix(text: str, indices: "array[int]") -> "array[int]":
+    """Precompute cumulative count of invalid code gaps across ``indices`` for O(1) range queries."""
+    count = len(indices)
+    if count == 0:
+        return array("I")
+    prefix = array("I", [0])
+    running = 0
+    for k in range(count - 1):
+        left = indices[k] + 1
+        right = indices[k + 1]
+        if right > left and not _valid_code_gap(text[left:right]):
+            running += 1
+        prefix.append(running)
+    return prefix
+
+
+def _index_alnum_field(text: str) -> tuple[str, str, "array[int]", "array[int]"]:
+    """Build ``(text, upper_non_punct, source_indices, bad_gap_prefix)`` for O(N) ``alnum_upper`` lookup."""
     if not isinstance(text, str):
         raise TypeError(f"text must be a str, got {type(text).__name__}")
     if not text:
-        return "", "", array("I")
+        return "", "", array("I"), array("I")
     indices = array("I")
     chars: list[str] = []
     if text.isascii():
@@ -1884,41 +1900,41 @@ def _index_alnum_field(text: str) -> tuple[str, str, "array[int]"]:
             if ch not in _ASCII_PUNCT_CHARS:
                 indices.append(idx)
                 chars.append(ch)
-        return text, "".join(chars), indices
+        return text, "".join(chars), indices, _bad_gap_prefix(text, indices)
     for idx, ch in enumerate(text):
         if ch in _ASCII_PUNCT_CHARS:
             continue
         for uch in ch.upper():
             indices.append(idx)
             chars.append(uch)
-    return text, "".join(chars), indices
+    return text, "".join(chars), indices, _bad_gap_prefix(text, indices)
 
 
-def _whole_alnum_token(entry: tuple[str, str, "array[int]"]) -> str | None:
+def _whole_alnum_token(entry: tuple[str, str, "array[int]", "array[int]"]) -> str | None:
     """Return ``joined`` when the entire field ``entry`` forms one valid unglued code token, else ``None``."""
-    if not isinstance(entry, tuple) or len(entry) != 3:
-        raise TypeError("entry must be a (text, joined, indices) 3-tuple")
-    text, joined, indices = entry
+    if not isinstance(entry, tuple) or len(entry) != 4:
+        raise TypeError("entry must be a (text, joined, indices, bad_gap_prefix) 4-tuple")
+    text, joined, indices, bad_gap_prefix = entry
     if not joined or _code_edge_glued(text, indices[0], indices[-1]):
         return None
-    if not all(_valid_code_gap(text[indices[k] + 1 : indices[k + 1]]) for k in range(len(indices) - 1)):
+    if bad_gap_prefix[-1] != 0:
         return None
     return joined
 
 
-def _match_alnum_entry(target: str, entry: tuple[str, str, "array[int]"]) -> bool:
-    """Whether non-empty ``target`` (already ``alnum_upper_text``) matches pre-indexed ``entry``."""
-    if not isinstance(target, str) or not isinstance(entry, tuple) or len(entry) != 3:
-        raise TypeError("_match_alnum_entry requires str target and 3-tuple entry")
+def _match_alnum_entry(target: str, entry: tuple[str, str, "array[int]", "array[int]"]) -> bool:
+    """Whether non-empty ``target`` (already ``alnum_upper_text``) matches pre-indexed ``entry`` in O(N) time."""
+    if not isinstance(target, str) or not isinstance(entry, tuple) or len(entry) != 4:
+        raise TypeError("_match_alnum_entry requires str target and 4-tuple entry")
     if not target:
         return False
-    text, joined, indices = entry
+    text, joined, indices, bad_gap_prefix = entry
     klen = len(target)
     pos = joined.find(target)
     while pos >= 0:
-        start_idx, end_idx = indices[pos], indices[pos + klen - 1]
-        gaps_ok = all(_valid_code_gap(text[indices[k] + 1 : indices[k + 1]]) for k in range(pos, pos + klen - 1))
-        if gaps_ok and not _code_edge_glued(text, start_idx, end_idx):
+        end_pos = pos + klen - 1
+        start_idx, end_idx = indices[pos], indices[end_pos]
+        if not _code_edge_glued(text, start_idx, end_idx) and bad_gap_prefix[end_pos] == bad_gap_prefix[pos]:
             return True
         pos = joined.find(target, pos + 1)
     return False

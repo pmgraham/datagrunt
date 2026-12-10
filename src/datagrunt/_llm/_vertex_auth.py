@@ -9,7 +9,9 @@ with in-memory token caching so subprocesses are not spawned per turn.
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -28,23 +30,115 @@ _VERTEX_EXPRESS_KEY_ENVS = ("GOOGLE_CLOUD_API_KEY", "GEMINI_API_KEY", "GOOGLE_AP
 # Cap gcloud CLI token caching at 5 minutes so near-expiry cached tokens never linger.
 _GCLOUD_TOKEN_TTL_S = 5 * 60.0
 _GCLOUD_TIMEOUT_S = 15.0
+_GOOGLE_AUTH_TIMEOUT_S = 15.0
+
+_GCLOUD_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
+        "CLOUDSDK_CORE_PROJECT",
+        "CLOUDSDK_CORE_ACCOUNT",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+        "GCE_METADATA_HOST",
+        "GCE_METADATA_ROOT",
+        "NO_PROXY",
+        "no_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+    }
+)
+
+
+def _is_world_writable(path: Path) -> bool:
+    """Whether ``path`` is world-writable on POSIX (fail closed on stat error)."""
+    if os.name != "posix":
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    return bool(stat.S_IMODE(st.st_mode) & stat.S_IWOTH)
+
+
+def _gcloud_env() -> dict[str, str]:
+    """Return a minimal allowlisted environment for ``gcloud`` (strips code-injection and secret vars)."""
+    return {k: v for k, v in os.environ.items() if k in _GCLOUD_ENV_ALLOWLIST or k.startswith("LC_")}
 
 
 def find_trusted_gcloud() -> str | None:
-    """Locate ``gcloud`` only in absolute directories on ``PATH`` (never cwd)."""
+    """Locate ``gcloud`` only in absolute, non-world-writable directories on ``PATH`` (never cwd)."""
     raw_path = os.environ.get("PATH", "")
     names = ("gcloud.cmd", "gcloud.exe", "gcloud") if os.name == "nt" else ("gcloud",)
     for entry in raw_path.split(os.pathsep):
         if not entry:
             continue
         dir_path = Path(entry)
-        if not dir_path.is_absolute():
+        if not dir_path.is_absolute() or _is_world_writable(dir_path):
             continue
         for name in names:
             candidate = dir_path / name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            if _is_world_writable(candidate):
+                continue
+            if os.name == "posix" and candidate.is_symlink():
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                if _is_world_writable(resolved) or _is_world_writable(resolved.parent):
+                    continue
+            return str(candidate)
     return None
+
+
+def _build_bounded_google_auth_request(google_auth_requests: Any) -> Any:
+    """Build a ``google.auth.transport.requests.Request`` backed by a timeout-bounded ``requests.Session``."""
+    request_cls = google_auth_requests.Request
+    accepts_session = False
+    try:
+        params = inspect.signature(request_cls).parameters
+        accepts_session = "session" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_session = False
+    if accepts_session:
+        try:
+            requests_mod = importlib.import_module("requests")
+        except ImportError:
+            requests_mod = None
+        if requests_mod is not None and hasattr(requests_mod, "Session"):
+            base_session = requests_mod.Session
+
+            class _BoundedSession(base_session):  # type: ignore[valid-type, misc]
+                def request(self, method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+                    if kwargs.get("timeout") is None:
+                        kwargs["timeout"] = _GOOGLE_AUTH_TIMEOUT_S
+                    return super().request(method, url, *args, **kwargs)
+
+            return request_cls(session=_BoundedSession())
+    return request_cls()
 
 
 def _build_google_auth_token_source() -> Any | None:
@@ -65,7 +159,7 @@ def _build_google_auth_token_source() -> Any | None:
     def _token() -> str:
         with lock:
             if not creds.valid or not creds.token:
-                creds.refresh(google_auth_requests.Request())
+                creds.refresh(_build_bounded_google_auth_request(google_auth_requests))
             if not creds.token:
                 raise RuntimeError("google.auth returned an empty access token")
             return str(creds.token)
@@ -80,6 +174,7 @@ def _build_gcloud_cli_token_source(gcloud_bin: str) -> Any:
     cached_until = 0.0
 
     def _fetch() -> str:
+        env = _gcloud_env()
         for subcmd in (
             [gcloud_bin, "auth", "application-default", "print-access-token"],
             [gcloud_bin, "auth", "print-access-token"],
@@ -87,9 +182,11 @@ def _build_gcloud_cli_token_source(gcloud_bin: str) -> Any:
             try:
                 proc = subprocess.run(
                     subcmd,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=_GCLOUD_TIMEOUT_S,
+                    env=env,
                     check=False,
                 )
             except (subprocess.TimeoutExpired, OSError):
@@ -104,13 +201,13 @@ def _build_gcloud_cli_token_source(gcloud_bin: str) -> Any:
 
     def _token() -> str:
         nonlocal cached_token, cached_until
-        now = time.monotonic()
         with lock:
+            now = time.monotonic()
             if cached_token is not None and now < cached_until:
                 return cached_token
             tok = _fetch()
             cached_token = tok
-            cached_until = now + _GCLOUD_TOKEN_TTL_S
+            cached_until = time.monotonic() + _GCLOUD_TOKEN_TTL_S
             return tok
 
     return _token

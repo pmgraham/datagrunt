@@ -297,7 +297,16 @@ _FINISH_BY_STOP_REASON: Mapping[str, FinishReason] = MappingProxyType(
 )
 _CACHE_TOKEN_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
 _OPTIONS = frozenset(
-    {"base_url", "api_version", "temperature", "allow_insecure_http", "max_connections", "transport", "schema_mode"}
+    {
+        "base_url",
+        "api_version",
+        "temperature",
+        "allow_insecure_http",
+        "allow_private_endpoints",
+        "max_connections",
+        "transport",
+        "schema_mode",
+    }
 )
 _TYPED_KEYWORDS = ("type", "anyOf", "enum", "const")
 _OPTIONS_SHOWN = 10
@@ -451,7 +460,13 @@ def _check_max_connections(value: object) -> int:
     return value
 
 
-def _http_client(max_connections: int, allow_insecure_http: bool, transport: object) -> HttpClient:
+def _http_client(
+    max_connections: int,
+    allow_insecure_http: bool,
+    transport: object,
+    *,
+    allow_private_endpoints: bool = False,
+) -> HttpClient:
     """The provider's HTTP helper; a transport that is not an ``httpx.BaseTransport`` is refused naming it."""
     problem = ""
     try:  # the helper checks the transport's type at run time
@@ -459,6 +474,7 @@ def _http_client(max_connections: int, allow_insecure_http: bool, transport: obj
             max_connections=max_connections,
             keepalive_connections=max_connections,
             allow_insecure_http=allow_insecure_http,
+            allow_private_endpoints=allow_private_endpoints,
             transport=cast(Any, transport),
         )
     except TypeError as error:  # its message names the transport's type, never a key
@@ -895,6 +911,7 @@ class AnthropicProvider:
         api_version: str = DEFAULT_API_VERSION,
         temperature: float | None = None,
         allow_insecure_http: bool = False,
+        allow_private_endpoints: bool = False,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         transport: object = None,
         schema_mode: SchemaMode = DEFAULT_SCHEMA_MODE,
@@ -904,7 +921,11 @@ class AnthropicProvider:
         if problem is not None:
             _refuse(problem)
         checked_mode = _check_schema_mode(schema_mode)
-        base = check_endpoint(base_url, allow_insecure_http=allow_insecure_http)
+        base = check_endpoint(
+            base_url,
+            allow_insecure_http=allow_insecure_http,
+            allow_private_endpoints=allow_private_endpoints,
+        )
         if secret is None:  # no key given: the environment's, for Anthropic's own endpoint only
             secret, missing = _env_key(base)
             if secret is None:
@@ -921,7 +942,16 @@ class AnthropicProvider:
             plain_headers=MappingProxyType({"anthropic-version": version}),
             credential=secret,
         )
-        self._setup(route, model, checked_temperature, max_connections, allow_insecure_http, transport, checked_mode)
+        self._setup(
+            route,
+            model,
+            checked_temperature,
+            max_connections,
+            allow_insecure_http,
+            transport,
+            checked_mode,
+            allow_private_endpoints=allow_private_endpoints,
+        )
 
     def _setup(
         self,
@@ -932,10 +962,17 @@ class AnthropicProvider:
         allow_insecure_http: bool,
         transport: object,
         schema_mode: SchemaMode = DEFAULT_SCHEMA_MODE,
+        *,
+        allow_private_endpoints: bool = False,
     ) -> None:
         """Set the checked state shared by both routes (one code path for the body, the reply and the bounds)."""
         connections = _check_max_connections(max_connections)
-        self._http = _http_client(connections, allow_insecure_http, transport)
+        self._http = _http_client(
+            connections,
+            allow_insecure_http,
+            transport,
+            allow_private_endpoints=allow_private_endpoints,
+        )
         self._max_connections = connections
         self._max_concurrency: int | None = None
         self._last_images_b64: ImageB64Cache | None = None
@@ -1017,11 +1054,13 @@ class AnthropicProvider:
                 option.
         """
         secret, problem = _wrap_key(options.pop("api_key", None))
+        known = {name: value for name, value in options.items() if name in _OPTIONS}
+        unknown = sorted(name for name in options if name not in _OPTIONS)
+        options.clear()  # an unknown option's value (a misspelt key=...) leaves this frame before anything can raise
         if not isinstance(model_string, ModelString):
             _refuse(f"from_model_string needs a ModelString, got {type(model_string).__name__}")
         if model_string.kind != "anthropic":
             _refuse(f"from_model_string needs an anthropic: model string, got kind {model_string.kind}")
-        unknown = sorted(name for name in options if name not in _OPTIONS)
         if unknown:
             _refuse(
                 f"from_model_string takes no option {', '.join(unknown[:_OPTIONS_SHOWN])}: the options are api_key, "
@@ -1030,8 +1069,8 @@ class AnthropicProvider:
         if problem is not None:
             _refuse(problem)
         if model_string.base_url is not None:
-            options.setdefault("base_url", model_string.base_url)
-        return cls(model_string.model, api_key=secret, **options)
+            known.setdefault("base_url", model_string.base_url)
+        return cls(model_string.model, api_key=secret, **known)
 
     @property
     def model_id(self) -> str:

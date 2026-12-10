@@ -18,6 +18,7 @@ The module imports only the standard library, pydantic, the PDF model and its si
 import contextlib
 import dataclasses
 import hashlib
+import os
 import stat
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -339,18 +340,27 @@ def _read_prompt(prompt: object) -> str:
         return _check_prompt(prompt)
     if not isinstance(prompt, Path):
         raise TypeError(f"prompt must be a str or Path, got {type(prompt).__name__}")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = prompt.stat()
+        fd = os.open(prompt, flags)
     except OSError as exc:
         raise RationalizationError(f"prompt file could not be read: {type(exc).__name__}") from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise RationalizationError("prompt Path must be a regular file, not a directory or special file")
-    if st.st_size > PROMPT_MAX_BYTES:
-        raise RationalizationError(f"prompt file passes {PROMPT_MAX_BYTES} bytes of UTF-8")
     try:
-        raw = prompt.read_bytes()
-    except OSError as exc:
-        raise RationalizationError(f"prompt file could not be read: {type(exc).__name__}") from exc
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise RationalizationError(f"prompt file could not be read: {type(exc).__name__}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise RationalizationError("prompt Path must be a regular file, not a directory or special file")
+        if st.st_size > PROMPT_MAX_BYTES:
+            raise RationalizationError(f"prompt file passes {PROMPT_MAX_BYTES} bytes of UTF-8")
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(PROMPT_MAX_BYTES + 1)
+        except OSError as exc:
+            raise RationalizationError(f"prompt file could not be read: {type(exc).__name__}") from exc
+    finally:
+        os.close(fd)
     if len(raw) > PROMPT_MAX_BYTES:
         raise RationalizationError(f"prompt file passes {PROMPT_MAX_BYTES} bytes of UTF-8")
     try:

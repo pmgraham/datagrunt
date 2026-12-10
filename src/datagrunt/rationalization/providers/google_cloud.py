@@ -145,7 +145,10 @@ standard library, :mod:`~datagrunt.rationalization.providers.base` and the packa
 nothing from ``datagrunt.core``, and no import inside a function (invariant 9).
 """
 
+import hashlib
+import hmac
 import re
+import secrets
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -511,34 +514,56 @@ class _TokenFailure:
     detail: str
 
 
+_TOKEN_HMAC_KEY = secrets.token_bytes(32)
+
+
+def _token_digest(token: str) -> bytes:
+    """Process-local keyed HMAC-SHA256 digest of ``token`` so plaintext OAuth tokens are never stored in cache."""
+    return hmac.new(_TOKEN_HMAC_KEY, token.encode("utf-8"), hashlib.sha256).digest()
+
+
 class _CachedBearer:
-    """One validated OAuth token and its ``Bearer <token>`` secret; ``repr`` never reveals either."""
+    """One validated OAuth token's HMAC digest and its ``Bearer <token>`` secret; never pickles or leaks state."""
 
-    __slots__ = ("bearer", "token")
+    __slots__ = ("bearer", "digest")
 
-    def __init__(self, token: str, bearer: _Secret) -> None:
-        self.token = token
+    def __init__(self, digest: bytes, bearer: _Secret) -> None:
+        self.digest = digest
         self.bearer = bearer
 
     def __repr__(self) -> str:
         return "<cached-bearer>"
+
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError("a cached bearer token never pickles or copies")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("a cached bearer token never pickles or copies")
+
+    def __getstate__(self) -> NoReturn:
+        raise TypeError("a cached bearer token never gives its state")
 
 
 def _validate_and_build_bearer(value: object) -> _CachedBearer | _TokenFailure:
     """Validate ``value`` as an OAuth token and return its :class:`_CachedBearer` or :class:`_TokenFailure`."""
     failure = _token_problem(value)
     if failure:
+        del value
         return _TokenFailure(False, f"{_TOKEN_FAILED} ({failure})")
     token_str = str(value)
+    del value
     try:
         bearer = _Secret(token_str).prefixed("Bearer ")
     except ValueError:  # unreachable: _token_problem's rule is stricter than _Secret's
+        del token_str
         return _TokenFailure(False, f"{_TOKEN_FAILED} (it returned no valid token)")
-    return _CachedBearer(token_str, bearer)
+    digest = _token_digest(token_str)
+    del token_str
+    return _CachedBearer(digest, bearer)
 
 
 def _fetch_bearer(auth: "GoogleCloudAuth") -> _Secret | _TokenFailure:
-    """Call the token source once, reusing ``auth._cached_bearer`` on exact ``str`` hit without re-running regexes."""
+    """Call the token source once, reusing ``auth._cached_bearer`` on exact HMAC hit without re-running regexes."""
     source = auth._credential
     if isinstance(source, _Secret):
         return source
@@ -555,14 +580,18 @@ def _fetch_bearer(auth: "GoogleCloudAuth") -> _Secret | _TokenFailure:
         return _TokenFailure(True, _TOKEN_TRANSIENT)
     if failure:
         return _TokenFailure(False, f"{_TOKEN_FAILED} ({failure})")
+    digest = _token_digest(value) if type(value) is str else None
     cached = auth._cached_bearer
-    if type(value) is str and cached is not None and (value is cached.token or value == cached.token):
+    if digest is not None and cached is not None and hmac.compare_digest(digest, cached.digest):
+        del value
         return cached.bearer
     with auth._cache_lock:
         cached = auth._cached_bearer
-        if type(value) is str and cached is not None and (value is cached.token or value == cached.token):
+        if digest is not None and cached is not None and hmac.compare_digest(digest, cached.digest):
+            del value
             return cached.bearer
         built = _validate_and_build_bearer(value)
+        del value
         if isinstance(built, _TokenFailure):
             return built
         object.__setattr__(auth, "_cached_bearer", built)

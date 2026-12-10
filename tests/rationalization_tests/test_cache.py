@@ -715,13 +715,12 @@ class TestFileCacheDirectory:
         assert isinstance(error.value.__cause__, OSError)
 
     @needs_posix
-    def test_a_symlink_to_a_directory_is_a_cache_dir(self, tmp_path):
+    def test_a_symlink_to_a_directory_is_rejected_as_cache_dir(self, tmp_path):
         (tmp_path / "real").mkdir()
         (tmp_path / "link").symlink_to(tmp_path / "real")
-        built = FileCache(tmp_path / "link")
 
-        assert built.put(key_of("a"), make_response(), make_meta())
-        assert entry_path(tmp_path / "real", key_of("a")).is_file()
+        with pytest.raises(RationalizationError, match="symlink"):
+            FileCache(tmp_path / "link")
 
     @needs_posix
     def test_a_dangling_symlink_raises(self, tmp_path):
@@ -1032,7 +1031,7 @@ class TestFileCacheTamperedDirectories:
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
 
-        def plant_symlink(path, *, parents):
+        def plant_symlink(path, *, parents, root_fd=None):
             path.symlink_to(elsewhere, target_is_directory=True)
 
         monkeypatch.setattr(cache_module, "_make_directory", plant_symlink)
@@ -1198,7 +1197,7 @@ class TestFileCacheWrites:
         assert mode(entry_path(root, key_of("a"))) == 0o600
 
     @needs_posix
-    @pytest.mark.parametrize("umask", [0o000, 0o777])
+    @pytest.mark.parametrize("umask", [0o000, 0o022, 0o077])
     def test_permissions_do_not_depend_on_the_umask(self, umask, tmp_path):
         code = textwrap.dedent(
             f"""
@@ -1493,8 +1492,8 @@ class TestFileCacheSwappedSubDirectory:
         real_subdirectory = cache_module._subdirectory
         moved: list[Path] = []
 
-        def checked_then_swapped(path):
-            identity = real_subdirectory(path)
+        def checked_then_swapped(path, *, root_fd=None):
+            identity = real_subdirectory(path, root_fd=root_fd)
             moved.append(swap(path, replacement, outside))
             return identity
 
@@ -1531,8 +1530,8 @@ class TestFileCacheSwappedSubDirectory:
         real_open_directory = cache_module._open_directory
         moved: list[Path] = []
 
-        def opened_then_swapped(path, identity):
-            descriptor = real_open_directory(path, identity)
+        def opened_then_swapped(path, identity, *, root_fd=None):
+            descriptor = real_open_directory(path, identity, root_fd=root_fd)
             moved.append(swap(path, "outside", outside))
             return descriptor
 
@@ -1551,8 +1550,8 @@ class TestFileCacheSwappedSubDirectory:
         (outside / f"{key}.json").write_text(entry_text(key, make_response("outside")), encoding="utf-8")
         real_status = cache_module._directory_status
 
-        def checked_then_swapped(path):
-            identity = real_status(path)
+        def checked_then_swapped(path, *, root_fd=None):
+            identity = real_status(path, root_fd=root_fd)
             swap(path, replacement, outside)
             return identity
 
@@ -1575,8 +1574,8 @@ class TestFileCacheSwappedSubDirectory:
         real_status, real_read = cache_module._directory_status, cache_module._read_entry
         moved: list[Path] = []
 
-        def checked_then_swapped(path):
-            identity = real_status(path)
+        def checked_then_swapped(path, *, root_fd=None):
+            identity = real_status(path, root_fd=root_fd)
             moved.append(swap(path, "outside", outside))
             return identity
 
@@ -1598,8 +1597,8 @@ class TestFileCacheSwappedSubDirectory:
         directory.mkdir()
         real_status = cache_module._directory_status
 
-        def checked_then_removed(path):
-            identity = real_status(path)
+        def checked_then_removed(path, *, root_fd=None):
+            identity = real_status(path, root_fd=root_fd)
             path.rmdir()
             return identity
 
@@ -1618,6 +1617,7 @@ class TestFileCacheSwappedSubDirectory:
             victim.mkdir()
         victim.chmod(0o644)
         real_mkdir = Path.mkdir
+        real_os_mkdir = os.mkdir
 
         def mkdir_then_swap(path, *args, **kwargs):
             real_mkdir(path, *args, **kwargs)
@@ -1625,7 +1625,14 @@ class TestFileCacheSwappedSubDirectory:
                 path.rmdir()
                 path.symlink_to(victim)
 
+        def os_mkdir_then_swap(path, mode=0o777, *, dir_fd=None):
+            real_os_mkdir(path, mode, dir_fd=dir_fd)
+            if path == key[:2] and dir_fd is not None:
+                (root / key[:2]).rmdir()
+                (root / key[:2]).symlink_to(victim)
+
         monkeypatch.setattr(Path, "mkdir", mkdir_then_swap)
+        monkeypatch.setattr(cache_module.os, "mkdir", os_mkdir_then_swap)
 
         with pytest.raises(RationalizationError, match="tampered"):
             cache.put(key, make_response(), make_meta())
@@ -1658,8 +1665,8 @@ class TestFileCacheSwappedSubDirectory:
         # Missing at the check after mkdir, there again at the write: the write never runs against no identity.
         key = key_of("a")
         entry_path(root, key).parent.mkdir()
-        monkeypatch.setattr(cache_module, "_directory_status", lambda path: None)
-        monkeypatch.setattr(cache_module, "_make_directory", lambda path, *, parents: None)
+        monkeypatch.setattr(cache_module, "_directory_status", lambda path, *, root_fd=None: None)
+        monkeypatch.setattr(cache_module, "_make_directory", lambda path, *, parents, root_fd=None: None)
 
         with pytest.raises(RationalizationError, match="cannot write") as error:
             cache.put(key, make_response(), make_meta())
@@ -1667,7 +1674,7 @@ class TestFileCacheSwappedSubDirectory:
         assert list(entry_path(root, key).parent.iterdir()) == []
 
     def test_removed_as_it_is_made_raises(self, cache, root, monkeypatch):
-        monkeypatch.setattr(cache_module, "_make_directory", lambda path, *, parents: None)
+        monkeypatch.setattr(cache_module, "_make_directory", lambda path, *, parents, root_fd=None: None)
 
         with pytest.raises(RationalizationError, match="cannot write") as error:
             cache.put(key_of("a"), make_response(), make_meta())
@@ -1871,7 +1878,7 @@ def placed(path: str, root: Path) -> bool:
     working directory, which must stay empty)."""
     if Path(path).is_absolute():
         return Path(path) == root or root in Path(path).parents
-    return re.fullmatch(r"\.[0-9a-f]{32}\.tmp|[0-9a-f]{64}\.json", path) is not None
+    return re.fullmatch(r"[0-9a-f]{2}|\.[0-9a-f]{32}\.tmp|[0-9a-f]{64}\.json", path) is not None
 
 
 @needs_posix
@@ -2039,8 +2046,11 @@ def test_put_many_rejects_symlink_and_swapped_shard_directories(cache, root, tmp
     helper_name = "_write_shard_bound" if cache_module._DIR_FD else "_write_shard_by_path"
     real_write = getattr(cache_module, helper_name)
 
-    def swap_after_write(directory, identity, items):
-        real_write(directory, identity, items)
+    def swap_after_write(directory, identity, items, *, root_fd=None):
+        if root_fd is None:
+            real_write(directory, identity, items)
+        else:
+            real_write(directory, identity, items, root_fd=root_fd)
         moved = tmp_path / "moved_ee"
         directory.rename(moved)
         directory.symlink_to(elsewhere, target_is_directory=True)

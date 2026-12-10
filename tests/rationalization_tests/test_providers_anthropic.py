@@ -834,7 +834,9 @@ def test_the_temperature_refusal_explains_the_remedy():
 
 def test_insecure_http_to_another_host_needs_the_opt_in():
     handler = reply_with(json_body=MESSAGE)
-    provider = make_provider(handler, base_url="http://10.0.0.5", allow_insecure_http=True)
+    provider = make_provider(
+        handler, base_url="http://10.0.0.5", allow_insecure_http=True, allow_private_endpoints=True
+    )
 
     provider.generate(REQUEST)
 

@@ -323,6 +323,7 @@ _DEFAULTS: Mapping[str, object] = MappingProxyType(
         "max_tokens_field": "max_tokens",
         "strict": True,
         "allow_insecure_http": False,
+        "allow_private_endpoints": False,
         "max_connections": DEFAULT_MAX_CONNECTIONS,
         "transport": None,
     }
@@ -340,8 +341,8 @@ _SHARED_OPTIONS = frozenset({"temperature", "seed", "max_tokens_field", "strict"
 _KIND_OPTIONS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "openai": _SHARED_OPTIONS | {"api_key"},
-        "ollama": _SHARED_OPTIONS | {"family", "allow_insecure_http"},
-        "openai-compatible": _SHARED_OPTIONS | {"api_key", "family", "allow_insecure_http"},
+        "ollama": _SHARED_OPTIONS | {"family", "allow_insecure_http", "allow_private_endpoints"},
+        "openai-compatible": _SHARED_OPTIONS | {"api_key", "family", "allow_insecure_http", "allow_private_endpoints"},
     }
 )
 
@@ -741,6 +742,7 @@ class _Settings:
     allow_insecure_http: bool
     max_connections: int
     transport: object
+    allow_private_endpoints: bool = False
 
 
 def _check_temperature(value: object) -> float | None:
@@ -787,6 +789,7 @@ def _settings(
     allow_insecure_http: object,
     max_connections: object,
     transport: object,
+    allow_private_endpoints: object = False,
 ) -> _Settings:
     """Every option checked; each refusal names its argument, never its value."""
     problem = family_problem(family)
@@ -795,8 +798,15 @@ def _settings(
     if type(max_connections) is not int or not 1 <= max_connections <= MAX_CONNECTIONS_LIMIT:
         raise RationalizationError(f"max_connections must be an int in 1-{MAX_CONNECTIONS_LIMIT}")
     generation = _generation(temperature, seed, max_tokens_field, strict)
-    # check_endpoint checks allow_insecure_http, before the endpoint it governs
-    return _Settings(cast(str, family), generation, cast(bool, allow_insecure_http), max_connections, transport)
+    # check_endpoint checks allow_insecure_http and allow_private_endpoints, before the endpoint they govern
+    return _Settings(
+        cast(str, family),
+        generation,
+        cast(bool, allow_insecure_http),
+        max_connections,
+        transport,
+        cast(bool, allow_private_endpoints),
+    )
 
 
 def _wrap_key(api_key: object) -> tuple[_Secret | None, str | None]:
@@ -832,6 +842,7 @@ def _http_client(settings: _Settings) -> HttpClient:
             max_connections=settings.max_connections,
             keepalive_connections=settings.max_connections,
             allow_insecure_http=settings.allow_insecure_http,
+            allow_private_endpoints=settings.allow_private_endpoints,
             transport=cast(Any, settings.transport),
         )
     except TypeError as error:
@@ -890,9 +901,19 @@ class _KeyHeaders:
         return "None" if self._bearer is None else "<secret>"
 
 
-def _direct_route(kind: _Kind, model: str, base_url: str, allow_insecure_http: bool) -> _Route:
+def _direct_route(
+    kind: _Kind,
+    model: str,
+    base_url: str,
+    allow_insecure_http: bool,
+    allow_private_endpoints: bool = False,
+) -> _Route:
     """The route to ``{base_url}/chat/completions``: the endpoint checked, the model id bounded (module notes, 3)."""
-    endpoint = check_endpoint(base_url, allow_insecure_http=allow_insecure_http)
+    endpoint = check_endpoint(
+        base_url,
+        allow_insecure_http=allow_insecure_http,
+        allow_private_endpoints=allow_private_endpoints,
+    )
     model_id = endpoint_model_id(kind, model, endpoint)
     problem = identity_problem(model_id)  # it holds any non-default endpoint: never shorter than rate_key
     if problem is not None:
@@ -1068,6 +1089,7 @@ class OpenAICompatibleProvider:
         max_tokens_field: MaxTokensField = "max_tokens",
         strict: bool = True,
         allow_insecure_http: bool = False,
+        allow_private_endpoints: bool = False,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         transport: object = None,
     ) -> None:
@@ -1082,10 +1104,17 @@ class OpenAICompatibleProvider:
             max_tokens_field=max_tokens_field,
             strict=strict,
             allow_insecure_http=allow_insecure_http,
+            allow_private_endpoints=allow_private_endpoints,
             max_connections=max_connections,
             transport=transport,
         )
-        route = _direct_route("openai-compatible", model, base_url, settings.allow_insecure_http)
+        route = _direct_route(
+            "openai-compatible",
+            model,
+            base_url,
+            settings.allow_insecure_http,
+            settings.allow_private_endpoints,
+        )
         self._configure(route, settings, _KeyHeaders(key))
 
     def _configure(self, route: _Route, settings: _Settings, auth: _HeaderSource) -> None:
@@ -1106,7 +1135,9 @@ class OpenAICompatibleProvider:
         """A provider for a direct endpoint (the factories)."""
         provider = cls.__new__(cls)
         provider._configure(
-            _direct_route(kind, model, base_url, settings.allow_insecure_http), settings, _KeyHeaders(key)
+            _direct_route(kind, model, base_url, settings.allow_insecure_http, settings.allow_private_endpoints),
+            settings,
+            _KeyHeaders(key),
         )
         return provider
 
@@ -1175,6 +1206,7 @@ class OpenAICompatibleProvider:
         max_tokens_field: MaxTokensField = "max_tokens",
         strict: bool = True,
         allow_insecure_http: bool = False,
+        allow_private_endpoints: bool = False,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         transport: object = None,
     ) -> "OpenAICompatibleProvider":
@@ -1183,7 +1215,7 @@ class OpenAICompatibleProvider:
 
         Raises:
             RationalizationError: If an argument breaks its rule (``http`` to a host that is not loopback needs
-                ``allow_insecure_http=True``).
+                ``allow_insecure_http=True``; private LAN IPs need ``allow_private_endpoints=True``).
         """
         settings = _settings(
             family=family,
@@ -1192,6 +1224,7 @@ class OpenAICompatibleProvider:
             max_tokens_field=max_tokens_field,
             strict=strict,
             allow_insecure_http=allow_insecure_http,
+            allow_private_endpoints=allow_private_endpoints,
             max_connections=max_connections,
             transport=transport,
         )

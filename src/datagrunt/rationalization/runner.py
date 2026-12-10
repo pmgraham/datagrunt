@@ -131,13 +131,17 @@ from datagrunt.rationalization.envelope import Envelope, new_nonce
 from datagrunt.rationalization.exceptions import RationalizationError
 from datagrunt.rationalization.providers.base import (
     DETAIL_MAX_CHARS,
+    IMAGE_B64_CACHE_MAX_BYTES,
+    IMAGE_B64_CACHE_MAX_ENTRIES,
     PermanentProviderError,
     TransientProviderError,
+    _ImageB64LRU,
     bounded_detail,
     check_provider,
     family_problem,
     has_real_member,
     identity_problem,
+    scoped_image_cache,
 )
 from datagrunt.rationalization.schema import PreparedSchema
 from datagrunt.rationalization.units import Unit
@@ -1178,6 +1182,7 @@ class _Run:
         self._attempt_lock = threading.Lock()
         rpm = limits.rpm_limit
         self.buckets = {} if rpm is None else {key: _TokenBucket(60.0 / rpm, self.clock) for key in slots}
+        self._image_cache = _ImageB64LRU(IMAGE_B64_CACHE_MAX_ENTRIES, IMAGE_B64_CACHE_MAX_BYTES)
 
     def attempt_end(self, position: int) -> float | None:
         """When the request's current attempt ends at the latest (its send, ``timeout_s``, the slack), or ``None``
@@ -1198,7 +1203,8 @@ class _Run:
     def execute(self, position: int, request: _Request) -> _Result:
         """Run one request on a worker thread; its rate key's slot, taken by the caller, is released here."""
         try:
-            return self._attempts(_Job(position, request))
+            with scoped_image_cache(self._image_cache):
+                return self._attempts(_Job(position, request))
         finally:
             self.semaphores[request.provider.rate_key].release()
 
@@ -1691,8 +1697,12 @@ def _execute(run: _Run, misses: Sequence[_Request], deliver: Callable[[Telemetry
     else:
         run.stop.set()
         pool.shutdown(wait=True)  # every request is done: this joins idle threads
+        run._image_cache.clear()
         return results
-    raise _stop(run, pool, flights, order, failure)
+    try:
+        raise _stop(run, pool, flights, order, failure)
+    finally:
+        run._image_cache.clear()
 
 
 # ---------------------------------------------------------------------------------------------------------------
