@@ -11,33 +11,37 @@ fn oserr(e: std::io::Error) -> PyErr {
 }
 
 #[pyfunction]
-fn is_legacy_mac_newlines(path: PathBuf) -> bool {
-    datagrunt_core::io::is_legacy_mac_newlines(&path)
+fn is_legacy_mac_newlines(py: Python<'_>, path: PathBuf) -> bool {
+    py.detach(|| datagrunt_core::io::is_legacy_mac_newlines(&path))
 }
 
 #[pyfunction]
-fn leading_rows(path: PathBuf, limit: usize) -> PyResult<Vec<String>> {
-    datagrunt_core::rows::leading_rows(&path, limit).map_err(oserr)
+fn leading_rows(py: Python<'_>, path: PathBuf, limit: usize) -> PyResult<Vec<String>> {
+    py.detach(|| datagrunt_core::rows::leading_rows(&path, limit))
+        .map_err(oserr)
 }
 
 #[pyfunction]
-fn first_row(path: PathBuf) -> PyResult<String> {
-    datagrunt_core::rows::first_row(&path).map_err(oserr)
+fn first_row(py: Python<'_>, path: PathBuf) -> PyResult<String> {
+    py.detach(|| datagrunt_core::rows::first_row(&path))
+        .map_err(oserr)
 }
 
 #[pyfunction]
-fn count_leading_comments(path: PathBuf) -> PyResult<usize> {
-    datagrunt_core::rows::count_leading_comments(&path).map_err(oserr)
+fn count_leading_comments(py: Python<'_>, path: PathBuf) -> PyResult<u64> {
+    py.detach(|| datagrunt_core::rows::count_leading_comments(&path))
+        .map_err(oserr)
 }
 
 #[pyfunction]
-fn count_leading_physical_lines_before_header(path: PathBuf) -> PyResult<usize> {
-    datagrunt_core::rows::count_leading_physical_lines_before_header(&path).map_err(oserr)
+fn count_leading_physical_lines_before_header(py: Python<'_>, path: PathBuf) -> PyResult<u64> {
+    py.detach(|| datagrunt_core::rows::count_leading_physical_lines_before_header(&path))
+        .map_err(oserr)
 }
 
 #[pyfunction]
-fn normalize_columns(names: Vec<String>) -> Vec<String> {
-    datagrunt_core::normalize::normalize_columns(&names)
+fn normalize_columns(py: Python<'_>, names: Vec<String>) -> Vec<String> {
+    py.detach(|| datagrunt_core::normalize::normalize_columns(&names))
 }
 
 /// Validate that `delimiter` is a single ASCII character and return its byte value.
@@ -134,7 +138,9 @@ fn sniff_dialect(
 /// for all corpus files (enforced by the parity test suite).
 #[pyfunction]
 fn probe_csv_header(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyDict>> {
-    let probe = datagrunt_core::rows::probe_csv_header(&path).map_err(oserr)?;
+    let probe = py
+        .detach(|| datagrunt_core::rows::probe_csv_header(&path))
+        .map_err(oserr)?;
     let d = PyDict::new(py);
     d.set_item("empty", probe.empty)?;
     d.set_item("blank", probe.blank)?;

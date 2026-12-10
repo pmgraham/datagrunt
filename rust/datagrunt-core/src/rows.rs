@@ -1,10 +1,9 @@
 //! Ports of CSVRows probes and the leading-line counters.
 
 use crate::io::{
-    decode_ignore, is_empty, py_strip, take_chars, universal_lines, DecodedReader, MAX_LINE_CHARS,
-    MAX_LINE_READ_BYTES,
+    decode_ignore, open_regular_file, open_regular_file_with_metadata, py_strip, take_chars,
+    universal_lines, DecodedReader, MAX_LINE_CHARS, MAX_LINE_READ_BYTES,
 };
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -51,7 +50,8 @@ pub struct HeaderProbe {
 /// `blank`     = no non-whitespace byte seen (single-pass `saw_nonblank`).
 /// `empty`     = `io::is_empty` fast-path; returns `blank: false` to match Python.
 pub fn probe_csv_header(path: &Path) -> std::io::Result<HeaderProbe> {
-    if is_empty(path)? {
+    let (file, meta) = open_regular_file_with_metadata(path)?;
+    if meta.len() == 0 {
         return Ok(HeaderProbe {
             empty: true,
             blank: false,
@@ -61,7 +61,7 @@ pub fn probe_csv_header(path: &Path) -> std::io::Result<HeaderProbe> {
         });
     }
     // Universal-newline translation on (translate=true) matches Python text mode.
-    let mut reader = BufReader::new(DecodedReader::open(path, true)?);
+    let mut reader = BufReader::new(DecodedReader::from_file(file, true));
     let mut sample_lines: Vec<String> = Vec::new();
     let mut sample_rows: Vec<String> = Vec::new();
     let mut saw_nonblank = false;
@@ -189,13 +189,13 @@ pub fn first_row(path: &Path) -> std::io::Result<String> {
 }
 
 /// _count_leading_comments: '#' lines before the header; blanks skipped.
-pub fn count_leading_comments(path: &Path) -> std::io::Result<usize> {
-    let mut count = 0;
+pub fn count_leading_comments(path: &Path) -> std::io::Result<u64> {
+    let mut count: u64 = 0;
     for line in universal_lines(path)? {
         let line = line?;
         let stripped = py_strip(&line);
         if stripped.starts_with('#') {
-            count += 1;
+            count = count.saturating_add(1);
         } else if stripped.is_empty() {
             continue;
         } else {
@@ -207,12 +207,12 @@ pub fn count_leading_comments(path: &Path) -> std::io::Result<usize> {
 
 /// _count_leading_physical_lines_before_header: every physical line up to and
 /// including the header.
-pub fn count_leading_physical_lines_before_header(path: &Path) -> std::io::Result<usize> {
-    let mut count = 0;
+pub fn count_leading_physical_lines_before_header(path: &Path) -> std::io::Result<u64> {
+    let mut count: u64 = 0;
     for line in universal_lines(path)? {
         let line = line?;
         let stripped = py_strip(&line);
-        count += 1;
+        count = count.saturating_add(1);
         if !stripped.is_empty() && !stripped.starts_with('#') {
             break;
         }
@@ -220,41 +220,159 @@ pub fn count_leading_physical_lines_before_header(path: &Path) -> std::io::Resul
     Ok(count)
 }
 
-/// Wraps a `Read` stream with a per-record byte budget.
+/// Optional raw-byte drop accounting hook implemented by `DecodedReader` so
+/// `RecordBudgetReader` bounds invalid-UTF-8 floods (RUST-M1) in addition to
+/// decoded bytes.
+pub(crate) trait RawByteBudget {
+    fn set_raw_drop_limit(&mut self, _limit: Option<usize>) {}
+    fn take_dropped_bytes(&mut self) -> usize {
+        0
+    }
+    fn drop_limit_exceeded(&self) -> bool {
+        false
+    }
+}
+
+impl RawByteBudget for DecodedReader {
+    fn set_raw_drop_limit(&mut self, limit: Option<usize>) {
+        DecodedReader::set_raw_drop_limit(self, limit);
+    }
+
+    fn take_dropped_bytes(&mut self) -> usize {
+        DecodedReader::take_dropped_bytes(self)
+    }
+
+    fn drop_limit_exceeded(&self) -> bool {
+        DecodedReader::drop_limit_exceeded(self)
+    }
+}
+
+#[cfg(test)]
+impl<T> RawByteBudget for io::Cursor<T> {}
+
+/// Minimal RFC-4180 quote-state tracker mirroring `csv-core` so
+/// `RecordBudgetReader` can abort delimiter floods before `csv::StringRecord`'s
+/// internal `bounds: Vec<usize>` amplifies memory 16x (RUST-M1).
+#[derive(Clone, Copy)]
+enum CsvFieldState {
+    StartField,
+    InField,
+    InQuotedField,
+    InQuotedFieldQuote,
+}
+
+/// Wraps a `Read` stream with a per-record byte and field-table budget.
 ///
-/// Callers reset the budget before reading each CSV record so multi-gigabyte
-/// files with normal row widths stream without limit, while a single runaway
-/// record (e.g. an unclosed quote) aborts as soon as bytes pulled for that
-/// record exceed `max_record_bytes + CSV_READER_BUF_CAPACITY`.
+/// Callers reset the byte budget before reading each CSV record so
+/// multi-gigabyte files with normal row widths stream without limit, while a
+/// single runaway record (unclosed quote, delimiter flood, or invalid-UTF-8
+/// flood) aborts as soon as bytes or field-offset table entries exceed the cap.
 pub(crate) struct RecordBudgetReader<R> {
     inner: R,
     read_limit: usize,
+    max_fields: usize,
+    delimiter: Option<u8>,
     bytes_this_record: usize,
     exceeded: bool,
+    csv_state: CsvFieldState,
+    fields_in_line: usize,
 }
 
 impl<R> RecordBudgetReader<R> {
+    #[cfg(test)]
     fn new(inner: R, max_record_bytes: usize) -> Self {
+        Self::with_delimiter(inner, max_record_bytes, None)
+    }
+
+    fn with_delimiter(inner: R, max_record_bytes: usize, delimiter: Option<u8>) -> Self {
+        let max_fields = (max_record_bytes / std::mem::size_of::<usize>()).max(1);
         Self {
             inner,
             read_limit: max_record_bytes.saturating_add(CSV_READER_BUF_CAPACITY),
+            max_fields,
+            delimiter,
             bytes_this_record: 0,
             exceeded: false,
+            csv_state: CsvFieldState::StartField,
+            fields_in_line: 1,
         }
     }
 
-    fn reset_budget(&mut self) {
+    fn reset_budget(&mut self)
+    where
+        R: RawByteBudget,
+    {
         self.bytes_this_record = 0;
         self.exceeded = false;
+        let _ = self.inner.take_dropped_bytes();
+        self.inner.set_raw_drop_limit(Some(self.read_limit));
     }
 
     fn budget_exceeded(&self) -> bool {
         self.exceeded
     }
+
+    fn scan_fields(&mut self, bytes: &[u8], delim: u8) -> bool {
+        let quotes_enabled = delim != b'"';
+        for &b in bytes {
+            match self.csv_state {
+                CsvFieldState::StartField => {
+                    if quotes_enabled && b == b'"' {
+                        self.csv_state = CsvFieldState::InQuotedField;
+                    } else if b == delim {
+                        self.fields_in_line = self.fields_in_line.saturating_add(1);
+                        if self.fields_in_line > self.max_fields {
+                            return false;
+                        }
+                    } else if b == b'\n' || b == b'\r' {
+                        self.fields_in_line = 1;
+                    } else {
+                        self.csv_state = CsvFieldState::InField;
+                    }
+                }
+                CsvFieldState::InField => {
+                    if b == delim {
+                        self.fields_in_line = self.fields_in_line.saturating_add(1);
+                        if self.fields_in_line > self.max_fields {
+                            return false;
+                        }
+                        self.csv_state = CsvFieldState::StartField;
+                    } else if b == b'\n' || b == b'\r' {
+                        self.fields_in_line = 1;
+                        self.csv_state = CsvFieldState::StartField;
+                    }
+                }
+                CsvFieldState::InQuotedField => {
+                    if b == b'"' {
+                        self.csv_state = CsvFieldState::InQuotedFieldQuote;
+                    }
+                }
+                CsvFieldState::InQuotedFieldQuote => {
+                    if b == b'"' {
+                        self.csv_state = CsvFieldState::InQuotedField;
+                    } else if b == delim {
+                        self.fields_in_line = self.fields_in_line.saturating_add(1);
+                        if self.fields_in_line > self.max_fields {
+                            return false;
+                        }
+                        self.csv_state = CsvFieldState::StartField;
+                    } else if b == b'\n' || b == b'\r' {
+                        self.fields_in_line = 1;
+                        self.csv_state = CsvFieldState::StartField;
+                    } else {
+                        self.csv_state = CsvFieldState::InField;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
-impl<R: Read> Read for RecordBudgetReader<R> {
+impl<R: Read + RawByteBudget> Read for RecordBudgetReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pre_dropped = self.inner.take_dropped_bytes();
+        self.bytes_this_record = self.bytes_this_record.saturating_add(pre_dropped);
         if self.bytes_this_record >= self.read_limit {
             self.exceeded = true;
             return Err(io::Error::new(
@@ -263,9 +381,38 @@ impl<R: Read> Read for RecordBudgetReader<R> {
             ));
         }
         let remaining = self.read_limit - self.bytes_this_record;
+        self.inner.set_raw_drop_limit(Some(remaining));
         let capped_len = buf.len().min(remaining);
-        let n = self.inner.read(&mut buf[..capped_len])?;
-        self.bytes_this_record = self.bytes_this_record.saturating_add(n);
+        let n = match self.inner.read(&mut buf[..capped_len]) {
+            Ok(n) => n,
+            Err(err) => {
+                if self.inner.drop_limit_exceeded() {
+                    self.exceeded = true;
+                }
+                return Err(err);
+            }
+        };
+        let post_dropped = self.inner.take_dropped_bytes();
+        self.bytes_this_record = self
+            .bytes_this_record
+            .saturating_add(n)
+            .saturating_add(post_dropped);
+        if self.bytes_this_record > self.read_limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CSV record exceeds maximum buffered byte limit",
+            ));
+        }
+        if let Some(delim) = self.delimiter {
+            if !self.scan_fields(&buf[..n], delim) {
+                self.exceeded = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "CSV record exceeds maximum buffered byte limit",
+                ));
+            }
+        }
         Ok(n)
     }
 }
@@ -278,13 +425,17 @@ pub(crate) struct BoundedCsvReader {
 
 impl BoundedCsvReader {
     /// Read the next CSV record into `record`, failing closed with
-    /// `io::ErrorKind::InvalidData` if the record exceeds `max_record_bytes`.
+    /// `io::ErrorKind::InvalidData` if the record's field data or internal
+    /// field-offset table exceeds `max_record_bytes`.
     pub(crate) fn read_record(&mut self, record: &mut csv::StringRecord) -> io::Result<bool> {
         self.reader.get_mut().reset_budget();
         match self.reader.read_record(record) {
             Ok(false) => Ok(false),
             Ok(true) => {
-                if record.as_slice().len() > self.max_record_bytes {
+                let field_table_bytes = record.len().saturating_mul(std::mem::size_of::<usize>());
+                if record.as_slice().len() > self.max_record_bytes
+                    || field_table_bytes > self.max_record_bytes
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -332,10 +483,10 @@ pub(crate) fn csv_reader_streaming_bounded(
             "max_record_bytes must be >= 1",
         ));
     }
-    // Open the file once: probe the first 4096 bytes for the legacy-mac
-    // newline signature (\r present, \n absent), then rewind to offset 0
-    // so DecodedReader decodes from the beginning (including BOM detection).
-    let mut file = File::open(path)?;
+    // Open the file once as a verified regular file: probe the first 4096 bytes
+    // for the legacy-mac newline signature (\r present, \n absent), then rewind
+    // to offset 0 so DecodedReader decodes from the beginning (including BOM).
+    let mut file = open_regular_file(path)?;
     let mut probe = Vec::with_capacity(4096);
     // Mirror `is_legacy_mac_newlines`: a probe read error degrades to non-legacy
     // (swallowed, NOT propagated). A genuine read failure surfaces during scan.
@@ -343,7 +494,11 @@ pub(crate) fn csv_reader_streaming_bounded(
         && probe.contains(&b'\r')
         && !probe.contains(&b'\n');
     file.seek(SeekFrom::Start(0))?;
-    let reader = RecordBudgetReader::new(DecodedReader::from_file(file, legacy), max_record_bytes);
+    let reader = RecordBudgetReader::with_delimiter(
+        DecodedReader::from_file(file, legacy),
+        max_record_bytes,
+        Some(delimiter),
+    );
     let csv_reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true) // Python csv.reader never errors on ragged widths
@@ -393,7 +548,7 @@ pub(crate) fn row_count_with_header_bounded(
     let mut count = 0u64;
     while reader.read_record(&mut record)? {
         if !skip_record(&record) {
-            count += 1;
+            count = count.saturating_add(1);
         }
     }
     Ok(count)
@@ -634,5 +789,57 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // --- RUST-M1: comma-flood & invalid-UTF-8 flood bounds ---
+
+    #[test]
+    fn row_count_rejects_comma_flood_without_memory_amplification() {
+        // Small cap: 128 bytes -> at most 16 fields (16 * 8 = 128 on 64-bit).
+        // A line of 32 commas has 33 empty fields (`record.as_slice().len() == 0`)
+        // and must be rejected as InvalidData.
+        let mut small = Vec::new();
+        small.extend_from_slice(b"a,b\n");
+        small.resize(small.len() + 32, b',');
+        small.push(b'\n');
+        let f_small = tmp(&small);
+        let err = row_count_with_header_bounded(f_small.path(), b',', 128).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Full default cap: 3 MiB of commas (~3.14M fields -> ~25 MiB bounds Vec > 16 MiB).
+        let mut large = vec![b','; 3 * 1024 * 1024];
+        large.push(b'\n');
+        let f_large = tmp(&large);
+        let err = row_count_with_header(f_large.path(), b',').unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!crate::ragged::check_ragged(f_large.path(), b','));
+    }
+
+    #[test]
+    fn row_count_allows_quoted_delimiters_within_byte_budget() {
+        // A single quoted field containing many delimiters has only 1 field, so
+        // the delimiter-flood guard must NOT falsely reject it.
+        let mut content = Vec::new();
+        content.extend_from_slice(b"a,b\n\"");
+        content.resize(content.len() + 400, b',');
+        content.extend_from_slice(b"\",ok\n");
+        let f = tmp(&content);
+        assert_eq!(
+            row_count_with_header_bounded(f.path(), b',', 512).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn row_count_rejects_invalid_utf8_flood_exceeding_raw_budget() {
+        // 64 KiB of invalid UTF-8 bytes (`0xFF`) decodes to 0 bytes, which
+        // previously bypassed RecordBudgetReader completely.
+        let mut content = Vec::new();
+        content.extend_from_slice(b"a,b\n");
+        content.extend(std::iter::repeat_n(0xFFu8, 64 * 1024));
+        content.extend_from_slice(b"1,2\n");
+        let f = tmp(&content);
+        let err = row_count_with_header_bounded(f.path(), b',', 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
