@@ -532,8 +532,8 @@ def test_a_model_string_built_by_hand_is_checked(kind, model, base_url):
         ("https://api.example.com/", "https://api.example.com"),
         ("https://api.example.com///", "https://api.example.com"),
         ("https://api.example.com:8443/v1", "https://api.example.com:8443/v1"),
-        ("https://10.0.0.5/v1", "https://10.0.0.5/v1"),
-        ("https://[2001:db8::1]:8443/v1", "https://[2001:db8::1]:8443/v1"),
+        ("https://8.8.8.8/v1", "https://8.8.8.8/v1"),
+        ("https://[2606:4700:4700::1111]:8443/v1", "https://[2606:4700:4700::1111]:8443/v1"),
         ("https://[0:0:0:0:0:0:0:1]/v1", "https://[::1]/v1"),
         ("https://xn--exmple-cua.com/v1", "https://xn--exmple-cua.com/v1"),
         ("https://my_gateway.internal/v1", "https://my_gateway.internal/v1"),
@@ -576,7 +576,7 @@ def test_http_elsewhere_is_refused_unless_allowed(url):
     with pytest.raises(RationalizationError, match="allow_insecure_http"):
         check_endpoint(url)
 
-    assert check_endpoint(url, allow_insecure_http=True).startswith("http://")
+    assert check_endpoint(url, allow_insecure_http=True, allow_private_endpoints=True).startswith("http://")
 
 
 @pytest.mark.parametrize("url", ["ftp://gw.example/v1", "file:///etc/passwd", "ws://localhost/v1", "gw.example/v1"])
@@ -623,7 +623,7 @@ def test_a_url_with_an_at_sign_in_its_authority_is_refused_without_echoing_it(ur
         ("https://gw.example/@hunter2.example:443/x", "gw.example"),
         ("https://gw.example:8443/v1/@x@y", "gw.example"),
         ("http://localhost:8080/@x", "localhost"),
-        ("https://[2001:db8::1]/@x", "2001:db8::1"),
+        ("https://[2606:4700:4700::1111]/@x", "2606:4700:4700::1111"),
         (
             "https://aiplatform.googleapis.com/v1/projects/p-123456/locations/global/publishers/anthropic/models/"
             "claude-opus-4-5@20251101:rawPredict",
@@ -884,7 +884,7 @@ def test_every_endpoint_check_endpoint_accepts_builds_an_httpx_url_with_the_same
     ],
 )
 def test_is_loopback_endpoint(url, loopback):
-    assert is_loopback_endpoint(check_endpoint(url, allow_insecure_http=True)) is loopback
+    assert is_loopback_endpoint(check_endpoint(url, allow_insecure_http=True, allow_private_endpoints=True)) is loopback
 
 
 @pytest.mark.parametrize(

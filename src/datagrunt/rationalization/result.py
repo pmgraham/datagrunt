@@ -32,6 +32,7 @@ import copy
 import json
 import os
 import secrets
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -860,16 +861,28 @@ def _unlink_quietly(path: Path) -> None:
 
 
 def _write_jsonl_atomic(target_path: Path, encoded_rows: Sequence[bytes]) -> int:
-    """Atomically write UTF-8 JSONL ``encoded_rows`` to ``target_path`` via a sibling staging file."""
+    """Atomically write UTF-8 JSONL ``encoded_rows`` to ``target_path`` via a private (0o600) staging file."""
     if not isinstance(target_path, Path) or not isinstance(encoded_rows, Sequence):
         raise TypeError("_write_jsonl_atomic requires a Path and a Sequence of bytes")
+    if target_path.is_symlink():
+        raise RationalizationError(f"refusing to write JSONL to symlink destination {target_path}")
     staging = target_path.parent / f".{target_path.name}.tmp_{secrets.token_hex(16)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     created = False
     try:
-        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        fd = os.open(staging, flags, 0o600)
         created = True
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            if sys.platform != "win32":
+                os.fchmod(fd, 0o600)
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream as handle:
             handle.writelines(encoded_rows)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(staging, target_path)
     except OSError as exc:
         if created:

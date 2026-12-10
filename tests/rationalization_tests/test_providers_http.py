@@ -466,7 +466,10 @@ def test_a_google_cloud_model_version_reaches_its_path_unchanged():
 def test_insecure_http_is_sent_only_when_allowed():
     handler = reply_with(200, json_body={})
 
-    reply = post(make_client(handler, allow_insecure_http=True), url="http://10.0.0.5/v1/chat/completions")
+    reply = post(
+        make_client(handler, allow_insecure_http=True, allow_private_endpoints=True),
+        url="http://10.0.0.5/v1/chat/completions",
+    )
 
     assert reply.status == 200
     assert str(handler.seen[0].url) == "http://10.0.0.5/v1/chat/completions"
@@ -1079,7 +1082,7 @@ def test_a_url_httpx_refuses_when_building_the_request_is_permanent(monkeypatch,
 
 def test_the_cutter_shuts_a_socket_captured_after_the_deadline_fired():
     left, right = socket.socketpair()
-    cutter = http_module._Cutter(0.01)
+    cutter = http_module._Cutter(0.01, via_proxy=True)
     assert cutter.arm()
     try:
         time.sleep(0.1)
@@ -1507,9 +1510,9 @@ def test_checked_target_is_cached_per_instance_without_revalidating(monkeypatch)
     calls = []
     real_check = http_module.check_endpoint
 
-    def spy_check(url, *, allow_insecure_http=False):
+    def spy_check(url, *, allow_insecure_http=False, allow_private_endpoints=False):
         calls.append((url, allow_insecure_http))
-        return real_check(url, allow_insecure_http=allow_insecure_http)
+        return real_check(url, allow_insecure_http=allow_insecure_http, allow_private_endpoints=allow_private_endpoints)
 
     monkeypatch.setattr(http_module, "check_endpoint", spy_check)
     client = make_client(reply_with(200, json_body={"ok": True}))

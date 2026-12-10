@@ -86,6 +86,7 @@ import stat
 import sys
 import tempfile
 import threading
+import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
@@ -552,9 +553,9 @@ def _check_cache_dir(cache_dir: object) -> Path:
     return Path(os.path.abspath(text))
 
 
-def _restrict(path: Path) -> None:
+def _restrict(path: Path, *, root_fd: int | None = None) -> None:
     """Set the directory just made at ``path`` to ``0o700`` (mkdir's mode passes through the umask), never through
-    a symlink swapped in meanwhile: on POSIX through an ``O_DIRECTORY | O_NOFOLLOW`` descriptor of it.
+    a symlink swapped in meanwhile: on POSIX strictly through an ``O_DIRECTORY | O_NOFOLLOW`` descriptor.
 
     Raises:
         RationalizationError: If a symlink or a file is there now.
@@ -563,13 +564,10 @@ def _restrict(path: Path) -> None:
         os.chmod(path, 0o700)  # Windows: chmod sets the read-only flag only
         return
     try:
-        descriptor = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    except PermissionError:
-        # The umask took the owner's own read bit, so there is no descriptor to change it through: by path, then,
-        # once it is checked to be a directory (the caller checks it again afterwards).
-        if _directory_status(path) is not None:
-            os.chmod(path, 0o700)
-        return
+        if root_fd is not None:
+            descriptor = os.open(path.name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=root_fd)
+        else:
+            descriptor = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     except OSError as error:
         if error.errno in _NOT_A_DIRECTORY_ERRNOS:
             raise _tampered(path) from error
@@ -580,35 +578,87 @@ def _restrict(path: Path) -> None:
         os.close(descriptor)
 
 
-def _make_directory(path: Path, *, parents: bool) -> None:
+def _make_directory(path: Path, *, parents: bool, root_fd: int | None = None) -> None:
     """Create ``path``, ``0o700`` past the umask; one that appeared meanwhile is left as it is (and checked)."""
     try:
-        path.mkdir(mode=0o700, parents=parents)
+        if root_fd is not None and not parents:
+            os.mkdir(path.name, mode=0o700, dir_fd=root_fd)
+        else:
+            path.mkdir(mode=0o700, parents=parents)
     except FileExistsError:
         return  # made by another thread or process, or something else is there: the caller checks which
-    _restrict(path)
+    _restrict(path, root_fd=root_fd)
 
 
-def _make_root(root: Path) -> None:
-    """Create a missing ``cache_dir`` with its parents; raise when it is not a directory (module notes, 2)."""
+def _close_fd(fd: int) -> None:
+    """Close a pinned directory descriptor quietly during finalization."""
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _make_root(root: Path) -> int | None:
+    """Create a missing ``cache_dir``, reject symlinks/group-or-world-writable dirs, and pin ``root_fd`` on POSIX."""
     try:
-        if not root.is_dir():
-            _make_directory(root, parents=True)
-        is_directory = root.is_dir()
+        pre = os.lstat(root)
+    except FileNotFoundError:
+        pre = None
     except OSError as error:
         raise RationalizationError(f"cache_dir {root} cannot be created: {error}") from error
-    if not is_directory:
-        raise RationalizationError(f"cache_dir {root} exists but is not a directory")
+    if pre is not None:
+        if stat.S_ISLNK(pre.st_mode):
+            raise RationalizationError(
+                f"cache_dir {root} is a symlink, not a directory: symlinks are not allowed for cache_dir"
+            )
+        if not stat.S_ISDIR(pre.st_mode):
+            raise RationalizationError(f"cache_dir {root} exists but is not a directory")
+    else:
+        try:
+            _make_directory(root, parents=True)
+        except OSError as error:
+            raise RationalizationError(f"cache_dir {root} cannot be created: {error}") from error
+    if not (_O_NOFOLLOW and _O_DIRECTORY):
+        if os.path.islink(root):
+            raise RationalizationError(f"cache_dir {root} is a symlink: symlinks are not allowed for cache_dir")
+        if not root.is_dir():
+            raise RationalizationError(f"cache_dir {root} exists but is not a directory")
+        return None
+    try:
+        fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as error:
+        if error.errno in _NOT_A_DIRECTORY_ERRNOS:
+            raise RationalizationError(f"cache_dir {root} is a symlink or not a directory") from error
+        raise RationalizationError(f"cache_dir {root} cannot be created: {error}") from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise RationalizationError(f"cache_dir {root} exists but is not a directory")
+        perm = stat.S_IMODE(st.st_mode)
+        if perm & 0o022:
+            raise RationalizationError(
+                f"cache_dir {root} is group- or world-writable ({oct(perm)}): restrict permissions (e.g. chmod 700)"
+            )
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise RationalizationError(f"cache_dir {root} is not owned by the current user")
+    except BaseException:
+        _close_fd(fd)
+        raise
+    if _DIR_FD:
+        return fd
+    _close_fd(fd)
+    return None
 
 
-def _directory_status(directory: Path) -> os.stat_result | None:
+def _directory_status(directory: Path, *, root_fd: int | None = None) -> os.stat_result | None:
     """The sub-directory's ``lstat`` (the identity a read or write binds to), or ``None`` when it is missing.
 
     Raises:
         RationalizationError: If ``directory`` is a symlink or not a directory, or cannot be checked.
     """
     try:
-        status = os.lstat(directory)
+        if root_fd is not None:
+            status = os.stat(directory.name, dir_fd=root_fd, follow_symlinks=False)
+        else:
+            status = os.lstat(directory)
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -620,18 +670,21 @@ def _directory_status(directory: Path) -> os.stat_result | None:
     return status
 
 
-def _subdirectory(directory: Path) -> os.stat_result:
+def _subdirectory(directory: Path, *, root_fd: int | None = None) -> os.stat_result:
     """The identity of the entry's sub-directory, which is made ``0o700`` when missing.
 
     Raises:
         RationalizationError: If a symlink or no directory is there, made meanwhile or not.
         FileNotFoundError: If it is gone again as soon as it is made.
     """
-    identity = _directory_status(directory)
+    identity = _directory_status(directory) if root_fd is None else _directory_status(directory, root_fd=root_fd)
     if identity is not None:
         return identity
-    _make_directory(directory, parents=False)
-    identity = _directory_status(directory)  # what is there now, made here or meanwhile, must be a directory
+    if root_fd is None:
+        _make_directory(directory, parents=False)
+    else:
+        _make_directory(directory, parents=False, root_fd=root_fd)
+    identity = _directory_status(directory) if root_fd is None else _directory_status(directory, root_fd=root_fd)
     if identity is None:
         raise FileNotFoundError(errno.ENOENT, "the cache sub-directory is gone as soon as it is made", str(directory))
     return identity
@@ -644,16 +697,19 @@ def _tampered(directory: Path) -> RationalizationError:
     )
 
 
-def _same_directory(directory: Path, identity: os.stat_result) -> bool:
+def _same_directory(directory: Path, identity: os.stat_result, *, root_fd: int | None = None) -> bool:
     """Whether ``directory`` is still the directory ``identity`` describes (a symlink there never is)."""
     try:
-        status = os.lstat(directory)
+        if root_fd is not None:
+            status = os.stat(directory.name, dir_fd=root_fd, follow_symlinks=False)
+        else:
+            status = os.lstat(directory)
     except OSError:
         return False
     return (status.st_dev, status.st_ino) == (identity.st_dev, identity.st_ino)
 
 
-def _open_directory(directory: Path, identity: os.stat_result) -> int:
+def _open_directory(directory: Path, identity: os.stat_result, *, root_fd: int | None = None) -> int:
     """A descriptor of the checked sub-directory itself: opened without following a symlink, of the same inode.
 
     Raises:
@@ -661,7 +717,10 @@ def _open_directory(directory: Path, identity: os.stat_result) -> int:
         OSError: If it cannot be opened (``FileNotFoundError`` when it is gone).
     """
     try:
-        descriptor = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        if root_fd is not None:
+            descriptor = os.open(directory.name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=root_fd)
+        else:
+            descriptor = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     except OSError as error:
         if error.errno in _NOT_A_DIRECTORY_ERRNOS:  # a symlink or a file (ENOTDIR or ELOOP, by OS)
             raise _tampered(directory) from error
@@ -709,7 +768,12 @@ def _fsync_directory(directory: Path) -> None:
     """Fsync ``directory`` by path where the OS allows it (not Windows, which cannot open a directory)."""
     if sys.platform == "win32":
         return
-    descriptor = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as error:
+        if error.errno in _NOT_A_DIRECTORY_ERRNOS:
+            raise _tampered(directory) from error
+        raise
     try:
         _fsync_open_directory(descriptor)
     finally:
@@ -735,9 +799,15 @@ def _write_in(directory_fd: int, name: str, data: bytes) -> None:
     _fsync_open_directory(directory_fd)
 
 
-def _write_bound(directory: Path, identity: os.stat_result, name: str, data: bytes) -> None:
+def _write_bound(
+    directory: Path, identity: os.stat_result, name: str, data: bytes, *, root_fd: int | None = None
+) -> None:
     """Write through a descriptor of the checked sub-directory, so no swap of its path can redirect the write."""
-    directory_fd = _open_directory(directory, identity)
+    directory_fd = (
+        _open_directory(directory, identity)
+        if root_fd is None
+        else _open_directory(directory, identity, root_fd=root_fd)
+    )
     try:
         _write_in(directory_fd, name, data)
     finally:
@@ -765,13 +835,15 @@ def _write_by_path(directory: Path, identity: os.stat_result, name: str, data: b
     _fsync_directory(directory)
 
 
-def _write_entry(directory: Path, identity: os.stat_result, name: str, data: bytes) -> None:
+def _write_entry(
+    directory: Path, identity: os.stat_result, name: str, data: bytes, *, root_fd: int | None = None
+) -> None:
     """Write the entry into the checked sub-directory (module notes, 3), and fail loud if it was swapped meanwhile."""
     if _DIR_FD:
-        _write_bound(directory, identity, name, data)
+        _write_bound(directory, identity, name, data, root_fd=root_fd)
     else:
         _write_by_path(directory, identity, name, data)
-    if not _same_directory(directory, identity):
+    if not _same_directory(directory, identity, root_fd=root_fd):
         raise _tampered(directory)
 
 
@@ -802,9 +874,15 @@ def _write_shard_bound(
     directory: Path,
     identity: os.stat_result,
     items: Iterable[tuple[str, bytes]],
+    *,
+    root_fd: int | None = None,
 ) -> None:
     """Write ``(filename, data)`` pairs in one shard via a single ``directory_fd`` and fsync once."""
-    directory_fd = _open_directory(directory, identity)
+    directory_fd = (
+        _open_directory(directory, identity)
+        if root_fd is None
+        else _open_directory(directory, identity, root_fd=root_fd)
+    )
     replaced_any = False
     try:
         for name, data in items:
@@ -842,18 +920,20 @@ def _write_shard_by_path(
         _fsync_directory(directory)
 
 
-def _write_shard(directory: Path, items: Iterable[tuple[str, bytes]], root: Path) -> None:
+def _write_shard(
+    directory: Path, items: Iterable[tuple[str, bytes]], root: Path, *, root_fd: int | None = None
+) -> None:
     """Ensure ``directory`` is an untampered shard directory, write ``items``, fsync once, and re-verify."""
     try:
-        identity = _subdirectory(directory)
+        identity = _subdirectory(directory) if root_fd is None else _subdirectory(directory, root_fd=root_fd)
         if _DIR_FD:
-            _write_shard_bound(directory, identity, items)
+            _write_shard_bound(directory, identity, items, root_fd=root_fd)
         else:
             _write_shard_by_path(directory, identity, items)
     except OSError as error:
         msg = f"cannot write cache shard {directory.name} under cache_dir {root}: {error}"
         raise RationalizationError(msg) from error
-    if not _same_directory(directory, identity):
+    if not _same_directory(directory, identity, root_fd=root_fd):
         raise _tampered(directory)
 
 
@@ -890,10 +970,16 @@ def _read_entry(path: str | Path, directory_fd: int | None) -> bytes | CorruptRe
         os.close(descriptor)
 
 
-def _read_bound(directory: Path, identity: os.stat_result, name: str) -> bytes | CorruptReason | None:
+def _read_bound(
+    directory: Path, identity: os.stat_result, name: str, *, root_fd: int | None = None
+) -> bytes | CorruptReason | None:
     """Read the entry through a descriptor of the checked sub-directory, so no swap of its path redirects it."""
     try:
-        directory_fd = _open_directory(directory, identity)
+        directory_fd = (
+            _open_directory(directory, identity)
+            if root_fd is None
+            else _open_directory(directory, identity, root_fd=root_fd)
+        )
     except FileNotFoundError:
         return None  # removed since the check: there is nothing to read
     except OSError as error:
@@ -959,16 +1045,20 @@ class FileCache:
         RationalizationError: If it exists but is not a directory, or cannot be created.
     """
 
-    __slots__ = ("_root",)
+    __slots__ = ("__weakref__", "_finalizer", "_root", "_root_fd")
 
     def __init__(self, cache_dir: str | os.PathLike[str]) -> None:
         self._root = _check_cache_dir(cache_dir)
-        _make_root(self._root)
+        self._root_fd = _make_root(self._root)
+        self._finalizer = weakref.finalize(self, _close_fd, self._root_fd) if self._root_fd is not None else None
 
     @property
     def cache_dir(self) -> Path:
         """The cache's directory, absolute."""
         return self._root
+
+    def _active_root_fd(self) -> int | None:
+        return self._root_fd if _DIR_FD else None
 
     def get(self, key: str) -> CacheLookup:
         """Return the entry for ``key``: a hit, a miss, or a corrupt miss (never an error for a bad entry).
@@ -983,11 +1073,16 @@ class FileCache:
         """
         _check_key(key)
         directory = self._root / key[:2]
-        identity = _directory_status(directory)
+        root_fd = self._active_root_fd()
+        identity = _directory_status(directory) if root_fd is None else _directory_status(directory, root_fd=root_fd)
         if identity is None:
             return CacheLookup()
         name = f"{key}.json"
-        data = _read_bound(directory, identity, name) if _DIR_FD else _read_by_path(directory, identity, name)
+        data = (
+            _read_bound(directory, identity, name, root_fd=root_fd)
+            if _DIR_FD
+            else _read_by_path(directory, identity, name)
+        )
         if data is None:
             return CacheLookup()
         if isinstance(data, str):
@@ -1004,8 +1099,10 @@ class FileCache:
         if len(data) > ENTRY_MAX_BYTES:
             return False
         directory = self._root / key[:2]
+        root_fd = self._active_root_fd()
         try:
-            _write_entry(directory, _subdirectory(directory), f"{key}.json", data)
+            identity = _subdirectory(directory) if root_fd is None else _subdirectory(directory, root_fd=root_fd)
+            _write_entry(directory, identity, f"{key}.json", data, root_fd=root_fd)
         except OSError as error:
             msg = f"cannot write cache entry {key} under cache_dir {self._root}: {error}"
             raise RationalizationError(msg) from error
@@ -1029,12 +1126,18 @@ class FileCache:
         """Atomically write ``(key, response, meta)`` entries grouped by ``key[:2]``, fsyncing once per shard."""
         count, shards = _group_batch_entries(items)
         flags = [False] * count
+        root_fd = self._active_root_fd()
         for shard_prefix, raw_items in shards.items():
             stream = _iter_serialized_shard(raw_items)
             first = next(stream, None)
             if first is None:
                 continue
-            _write_shard(self._root / shard_prefix, _mark_written(first, stream, flags), self._root)
+            _write_shard(
+                self._root / shard_prefix,
+                _mark_written(first, stream, flags),
+                self._root,
+                root_fd=root_fd,
+            )
         return tuple(flags)
 
 

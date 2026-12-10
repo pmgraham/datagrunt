@@ -86,6 +86,7 @@ function (invariant 9). Only this module of the providers imports the HTTP stack
 """
 
 import email.utils
+import ipaddress
 import json
 import math
 import os
@@ -119,6 +120,7 @@ from datagrunt.rationalization.providers.base import (
     _Secret,
     check_endpoint,
     is_loopback_endpoint,
+    is_non_global_address,
 )
 
 RESPONSE_MAX_BYTES = 8 * 1024 * 1024
@@ -292,11 +294,15 @@ def _check_deadline(value: object, now: float) -> float:
     return deadline
 
 
-def _target(url: str, allow_insecure_http: bool) -> str:
+def _target(url: str, allow_insecure_http: bool, allow_private_endpoints: bool = False) -> str:
     """The normalized endpoint, or a permanent error (raised outside the ``except``) when it is refused."""
     problem = ""
     try:
-        return check_endpoint(url, allow_insecure_http=allow_insecure_http)
+        return check_endpoint(
+            url,
+            allow_insecure_http=allow_insecure_http,
+            allow_private_endpoints=allow_private_endpoints,
+        )
     except RationalizationError as error:  # its message never echoes the URL
         problem = str(error)
     raise PermanentProviderError(None, problem)
@@ -604,6 +610,42 @@ class _CutUnavailable(Exception):
     """The request's socket could not be duplicated, so the deadline could not be enforced: the request stops."""
 
 
+class _PeerDisallowed(Exception):
+    """The connected socket peer IP violates the egress policy (DNS rebinding / non-global target)."""
+
+
+def _verify_peer_socket(
+    sock: socket.socket,
+    *,
+    expect_loopback: bool,
+    allow_private_endpoints: bool,
+) -> None:
+    """Verify the connected peer IP via ``getpeername()`` before any request headers or body are transmitted."""
+    try:
+        peer = sock.getpeername()
+        raw_host = peer[0] if isinstance(peer, tuple) and peer else None
+        if not isinstance(raw_host, str):
+            raise ValueError("missing peer host")
+        host_text = raw_host.split("%", 1)[0]
+        peer_ip = ipaddress.ip_address(host_text)
+    except (OSError, ValueError) as error:
+        _shut(sock)
+        raise _PeerDisallowed("the connected peer IP could not be verified") from error
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
+    if expect_loopback:
+        if not peer_ip.is_loopback:
+            _shut(sock)
+            raise _PeerDisallowed("the connected peer IP is not a loopback address")
+        return
+    if not allow_private_endpoints and (peer_ip.is_loopback or is_non_global_address(peer_ip)):
+        _shut(sock)
+        raise _PeerDisallowed(
+            "the connected peer IP is a non-global or loopback address (DNS rebinding blocked): "
+            "pass allow_private_endpoints=True to opt in for private LAN deployments"
+        )
+
+
 class _Cutter:
     """Shuts the request's socket down at the deadline (rule 4) or on cancel, from a timer or cancel signal.
 
@@ -612,12 +654,22 @@ class _Cutter:
     shutting the duplicate down ends the connection for every descriptor of it.
     """
 
-    def __init__(self, budget: float) -> None:
+    def __init__(
+        self,
+        budget: float,
+        *,
+        expect_loopback: bool = False,
+        allow_private_endpoints: bool = False,
+        via_proxy: bool = False,
+    ) -> None:
         self.budget = budget
         self.fired = False
         self.cancelled = False
         self.captured = False
         self.require_socket = False
+        self._expect_loopback = expect_loopback
+        self._allow_private_endpoints = allow_private_endpoints
+        self._via_proxy = via_proxy
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
         self._timer = threading.Timer(budget, self._fire)
@@ -632,7 +684,7 @@ class _Cutter:
         return True
 
     def trace(self, event: str, info: Mapping[str, Any]) -> None:
-        """httpcore's trace callback: capture the socket when a connection is made or reused."""
+        """httpcore's trace callback: verify peer IP and capture the socket when a connection is made or reused."""
         if event == "datagrunt.reuse_tcp.complete":
             original = info.get("socket")
         elif event.endswith(".connect_tcp.complete"):
@@ -642,6 +694,12 @@ class _Cutter:
             return
         if not isinstance(original, socket.socket):
             raise _CutUnavailable("no socket")
+        if not self._via_proxy:
+            _verify_peer_socket(
+                original,
+                expect_loopback=self._expect_loopback,
+                allow_private_endpoints=self._allow_private_endpoints,
+            )
         try:
             duplicate = original.dup()
         except OSError as error:
@@ -692,6 +750,8 @@ def _cancelled_failure(*, network: bool = True) -> _Failure:
 
 def _network_failure(error: BaseException, cutter: _Cutter, *, past_deadline: bool) -> _Failure:
     """The failure to report: cancellation or deadline when fired, else the error's name from the vocabulary."""
+    if isinstance(error, _PeerDisallowed):
+        return _Failure(False, None, str(error), network=True)
     if cutter.cancelled:
         return _cancelled_failure()
     if cutter.fired or past_deadline:
@@ -754,7 +814,7 @@ def _read_reply(
                 return _Exchange(status, headers, b"", problem)
             if monotonic() > deadline:
                 return _deadline_failure(cutter.budget)
-    except (*_CLIENT_ERRORS, _CutUnavailable) as error:
+    except (*_CLIENT_ERRORS, _CutUnavailable, _PeerDisallowed) as error:
         return _network_failure(error, cutter, past_deadline=monotonic() >= deadline)
     problem = body.finish()
     return _Exchange(status, headers, b"" if problem else body.data, problem)
@@ -770,7 +830,7 @@ def _send(
     """
     try:
         reply = client.send(request, stream=True)
-    except (*_CLIENT_ERRORS, _CutUnavailable) as error:
+    except (*_CLIENT_ERRORS, _CutUnavailable, _PeerDisallowed) as error:
         return _network_failure(error, cutter, past_deadline=monotonic() >= deadline)
     try:
         if cutter.cancelled:
@@ -792,6 +852,8 @@ def _exchange(
     monotonic: Callable[[], float],
     *,
     require_socket: bool,
+    expect_loopback: bool = False,
+    allow_private_endpoints: bool = False,
     cancel_signal: CancelSignal | None = None,
 ) -> _Exchange | _Failure:
     """One request under the deadline (rule 4): every phase timeout cut to the time left, the socket cut at the end.
@@ -809,7 +871,18 @@ def _exchange(
         write=min(WRITE_TIMEOUT_S, budget),
         pool=min(POOL_TIMEOUT_S, budget),
     )
-    cutter = _Cutter(budget)
+    via_proxy = False
+    if require_socket and not expect_loopback:
+        try:
+            via_proxy = client._transport_for_url(httpx.URL(target)) is not client._transport
+        except (httpx.InvalidURL, ValueError):
+            via_proxy = False
+    cutter = _Cutter(
+        budget,
+        expect_loopback=expect_loopback,
+        allow_private_endpoints=allow_private_endpoints,
+        via_proxy=via_proxy,
+    )
     cutter.require_socket = require_socket
     if not cutter.arm():
         return _Failure(True, None, _UNTIMED)
@@ -1024,6 +1097,7 @@ def _check_options(
     max_connections: object,
     keepalive_connections: object,
     allow_insecure_http: object,
+    allow_private_endpoints: object,
     transport: object,
 ) -> None:
     if type(max_connections) is not int:
@@ -1036,6 +1110,8 @@ def _check_options(
         raise ValueError(f"keepalive_connections must be in 0-{MAX_CONNECTIONS_LIMIT}, got {keepalive_connections}")
     if not isinstance(allow_insecure_http, bool):
         raise TypeError(f"allow_insecure_http must be a bool, got {type(allow_insecure_http).__name__}")
+    if not isinstance(allow_private_endpoints, bool):
+        raise TypeError(f"allow_private_endpoints must be a bool, got {type(allow_private_endpoints).__name__}")
     if transport is not None and not isinstance(transport, httpx.BaseTransport):
         raise TypeError(f"transport must be an httpx.BaseTransport, got {type(transport).__name__}")
 
@@ -1075,22 +1151,24 @@ class HttpClient:
         max_connections: int = 4,
         keepalive_connections: int = 0,
         allow_insecure_http: bool = False,
+        allow_private_endpoints: bool = False,
         transport: httpx.BaseTransport | None = None,
         wall_clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        _check_options(max_connections, keepalive_connections, allow_insecure_http, transport)
+        _check_options(max_connections, keepalive_connections, allow_insecure_http, allow_private_endpoints, transport)
         if not callable(wall_clock) or not callable(monotonic):
             raise TypeError("wall_clock and monotonic must be callable")
         self._max_connections = max_connections
         self._keepalive_connections = keepalive_connections
         self._allow_insecure_http = allow_insecure_http
+        self._allow_private_endpoints = allow_private_endpoints
         self._transport = transport
         self._wall_clock = wall_clock
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._slots: dict[bool, _Slot] = {}
-        self._last_checked_target: tuple[str, bool, tuple[str, bool]] | None = None
+        self._last_checked_target: tuple[str, bool, bool, tuple[str, bool]] | None = None
 
     def _build(self, loopback: bool) -> httpx.Client | str:
         """A new client, or the configuration problem that prevents it (named, never its value)."""
@@ -1203,12 +1281,17 @@ class HttpClient:
         """Return ``(normalized_url, is_loopback)``, reusing the per-instance single-entry cache on hit."""
         if type(url) is str:
             cached = self._last_checked_target
-            if cached is not None and cached[0] == url and cached[1] is self._allow_insecure_http:
-                return cached[2]
-        target = _target(url, self._allow_insecure_http)
+            if (
+                cached is not None
+                and cached[0] == url
+                and cached[1] is self._allow_insecure_http
+                and cached[2] is self._allow_private_endpoints
+            ):
+                return cached[3]
+        target = _target(url, self._allow_insecure_http, self._allow_private_endpoints)
         result = (target, is_loopback_endpoint(target))
         if type(url) is str:
-            self._last_checked_target = (url, self._allow_insecure_http, result)
+            self._last_checked_target = (url, self._allow_insecure_http, self._allow_private_endpoints, result)
         return result
 
     def post_json(
@@ -1250,6 +1333,8 @@ class HttpClient:
                 finish,
                 self._monotonic,
                 require_socket=self._transport is None,
+                expect_loopback=loopback,
+                allow_private_endpoints=self._allow_private_endpoints,
                 cancel_signal=cancel_signal,
             )
         finally:

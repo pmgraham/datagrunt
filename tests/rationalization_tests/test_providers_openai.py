@@ -1919,7 +1919,7 @@ class TestConstructor:
             {"max_connections": 1024},
             {"family": "a" * 32},
             {"family": "mistral-ai"},
-            {"base_url": "http://10.0.0.5/v1", "allow_insecure_http": True},
+            {"base_url": "http://10.0.0.5/v1", "allow_insecure_http": True, "allow_private_endpoints": True},
             {"base_url": "http://127.0.0.1:8000/v1"},
             {"api_key": "x"},
         ],
@@ -1936,7 +1936,11 @@ class TestConstructor:
     def test_insecure_http_reaches_the_http_helper(self):
         server = Server()
         provider = OpenAICompatibleProvider(
-            "llama3", base_url="http://10.0.0.5/v1", allow_insecure_http=True, transport=transport(server)
+            "llama3",
+            base_url="http://10.0.0.5/v1",
+            allow_insecure_http=True,
+            allow_private_endpoints=True,
+            transport=transport(server),
         )
 
         provider.generate(make_request())
@@ -1955,7 +1959,9 @@ class TestConstructor:
 
         OpenAICompatibleProvider("llama3", base_url=GATEWAY, max_connections=3, allow_insecure_http=True)
         OpenAICompatibleProvider("llama3", base_url=GATEWAY)
-        OpenAICompatibleProvider.ollama("llama3", base_url="http://10.0.0.5:11434/v1", allow_insecure_http=True)
+        OpenAICompatibleProvider.ollama(
+            "llama3", base_url="http://10.0.0.5:11434/v1", allow_insecure_http=True, allow_private_endpoints=True
+        )
 
         assert seen == [(3, True), (64, False), (64, True)]
 
@@ -2083,7 +2089,7 @@ class TestFactories:
             OpenAICompatibleProvider.ollama("llama3", base_url="http://10.0.0.5:11434/v1")
 
         provider = OpenAICompatibleProvider.ollama(
-            "llama3", base_url="http://10.0.0.5:11434/v1", allow_insecure_http=True
+            "llama3", base_url="http://10.0.0.5:11434/v1", allow_insecure_http=True, allow_private_endpoints=True
         )
         assert provider.rate_key == "http://10.0.0.5:11434/v1"
 

@@ -124,6 +124,8 @@ MAX_FIELDS = 10_000
 """Fields in a schema's expanded tree: a model reached by two paths counts twice."""
 MAX_WALK_STEPS = 100_000
 """Nodes one walk visits: annotations for :func:`check_schema`, JSON-schema nodes for :func:`check_json_schema`."""
+MAX_PROBLEMS = 256
+"""Maximum problem strings collected by :func:`value_problems` / :func:`instance_problems` before stopping."""
 DEFAULT_HINT = " (a default: pydantic does not validate defaults, so fix the field's default)"
 """What :func:`instance_problems` adds to a problem whose value a default gave (one the input never set)."""
 FLOAT_INT_LIMIT = 2**53
@@ -720,7 +722,15 @@ def admits_scalar(scalar: ScalarSpec, value: object) -> bool:
     return True
 
 
-def value_problems(field: FieldSpec, value: object, path: str = "") -> list[str]:
+def value_problems(
+    field: FieldSpec,
+    value: object,
+    path: str = "",
+    *,
+    max_walk_steps: int = MAX_WALK_STEPS,
+    max_depth: int = MAX_DEPTH,
+    max_problems: int = MAX_PROBLEMS,
+) -> list[str]:
     """Each way ``value`` is not a value of ``field``, as a ``"<path>: <problem>"`` line (``path`` leads each).
 
     The check pydantic leaves undone for defaults (module notes, 2): a value whose type the field does not admit
@@ -734,14 +744,29 @@ def value_problems(field: FieldSpec, value: object, path: str = "") -> list[str]
         field: The field's spec.
         value: The value it holds.
         path: The field's attribute path, prefixed to each problem; ``""`` for none.
+        max_walk_steps: Maximum nodes visited before failing closed.
+        max_depth: Maximum nesting depth before failing closed.
+        max_problems: Maximum problems collected before stopping.
 
     Returns:
         The problems in field order; ``[]`` when the field admits ``value``.
     """
-    return _walk_values([_Visit(field, value, path, None)])
+    return _walk_values(
+        [_Visit(field, value, path, None, 1)],
+        max_walk_steps=max_walk_steps,
+        max_depth=max_depth,
+        max_problems=max_problems,
+    )
 
 
-def instance_problems(instance: BaseModel, spec: ModelSpec) -> list[str]:
+def instance_problems(
+    instance: BaseModel,
+    spec: ModelSpec,
+    *,
+    max_walk_steps: int = MAX_WALK_STEPS,
+    max_depth: int = MAX_DEPTH,
+    max_problems: int = MAX_PROBLEMS,
+) -> list[str]:
     """Each way the fields of ``instance`` are not values of ``spec`` (:func:`value_problems`, by attribute path).
 
     A problem whose value a default gave (its field, or a model holding it, was not set by the input: not in the
@@ -751,15 +776,24 @@ def instance_problems(instance: BaseModel, spec: ModelSpec) -> list[str]:
     Args:
         instance: An instance of ``spec.model`` (a validated record, say).
         spec: Its spec.
+        max_walk_steps: Maximum nodes visited before failing closed.
+        max_depth: Maximum nesting depth before failing closed.
+        max_problems: Maximum problems collected before stopping.
 
     Returns:
         The problems in field order; ``[]`` when every field holds a value the spec admits.
     """
     if not isinstance(spec, ModelSpec):
         raise TypeError(f"spec must be a ModelSpec, got {_brief(spec)}")
-    if _instance_ok(instance, spec):
+    if max_walk_steps == MAX_WALK_STEPS and max_depth == MAX_DEPTH and _instance_ok(instance, spec):
         return []
-    return _walk_values(list(reversed(_child_visits(spec, instance, "", False))))
+    return _walk_values(
+        list(reversed(_child_visits(spec, instance, "", False, depth=1))),
+        max_walk_steps=max_walk_steps,
+        max_depth=max_depth,
+        max_problems=max_problems,
+        initial_steps=1 + len(spec.fields),
+    )
 
 
 def prepare(schema: object, key: str | Sequence[str] | None = None) -> PreparedSchema:
@@ -1867,12 +1901,13 @@ def _canonical_json(wrapper: object) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Visit:
-    """One value to check: its field, its path, and whether a default gave it (``None``: not told)."""
+    """One value to check: its field, its path, whether a default gave it (``None``: not told), and its depth."""
 
     field: FieldSpec
     value: object
     path: str
     defaulted: bool | None
+    depth: int = 1
 
 
 def _scalar_ok(scalar: ScalarSpec, value: object) -> bool:
@@ -1991,12 +2026,48 @@ def _instance_ok(instance: object, spec: ModelSpec) -> bool:
     return False
 
 
-def _walk_values(stack: list[_Visit]) -> list[str]:
-    """The problems of every value on ``stack`` (popped last first), and of what they hold."""
+def _walk_values(
+    stack: list[_Visit],
+    *,
+    max_walk_steps: int = MAX_WALK_STEPS,
+    max_depth: int = MAX_DEPTH,
+    max_problems: int = MAX_PROBLEMS,
+    initial_steps: int = 0,
+) -> list[str]:
+    """The problems of every value on ``stack`` (popped last first), bounded by steps, depth, and problem count."""
+    if type(max_walk_steps) is not int or max_walk_steps < 1:
+        raise ValueError(f"max_walk_steps must be a positive int, got {max_walk_steps!r}")
+    if type(max_depth) is not int or max_depth < 1:
+        raise ValueError(f"max_depth must be a positive int, got {max_depth!r}")
+    if type(max_problems) is not int or max_problems < 1:
+        raise ValueError(f"max_problems must be a positive int, got {max_problems!r}")
     problems: list[str] = []
+    steps = initial_steps
+    if steps > max_walk_steps:
+        return [f"validation exceeded {max_walk_steps} walk steps"]
     while stack:
         visit = stack.pop()
-        problems.extend(_marked(problem, visit.defaulted) for problem in _value_problems(visit, stack))
+        steps += 1
+        if steps > max_walk_steps:
+            problems.append(f"validation exceeded {max_walk_steps} walk steps")
+            return problems
+        if visit.depth > max_depth:
+            problems.append(_marked(_at(visit.path, f"exceeds maximum nesting depth {max_depth}"), visit.defaulted))
+            if len(problems) >= max_problems:
+                problems.append(f"validation stopped after {max_problems} problems")
+                return problems
+            continue
+        steps, stopped = _visit_problems(
+            visit,
+            stack,
+            problems,
+            steps=steps,
+            max_walk_steps=max_walk_steps,
+            max_depth=max_depth,
+            max_problems=max_problems,
+        )
+        if stopped:
+            return problems
     return problems
 
 
@@ -2005,45 +2076,108 @@ def _marked(problem: str, defaulted: bool | None) -> str:
     return f"{problem}{DEFAULT_HINT}" if defaulted else problem
 
 
-def _value_problems(visit: _Visit, stack: list[_Visit]) -> list[str]:
-    """What is wrong with one field's value; the fields of each model instance it holds go on ``stack``."""
+def _append_problem(problems: list[str], problem: str, defaulted: bool | None, max_problems: int) -> bool:
+    """Append one marked problem; return ``True`` once ``max_problems`` is reached."""
+    problems.append(_marked(problem, defaulted))
+    if len(problems) >= max_problems:
+        problems.append(f"validation stopped after {max_problems} problems")
+        return True
+    return False
+
+
+def _visit_problems(
+    visit: _Visit,
+    stack: list[_Visit],
+    problems: list[str],
+    *,
+    steps: int,
+    max_walk_steps: int,
+    max_depth: int,
+    max_problems: int,
+) -> tuple[int, bool]:
+    """Check one field's value under step/depth/problem bounds; return ``(updated_steps, should_stop)``."""
     field_spec, value, path = visit.field, visit.value, visit.path
     if value is _MISSING:
-        return [_at(path, "is missing (the instance was built without it, as model_construct() can)")]
+        msg = _at(path, "is missing (the instance was built without it, as model_construct() can)")
+        return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
     if field_spec.child is None and field_spec.kind not in _LIST_KINDS:
         if value is None:
-            return [] if field_spec.optional else [_at(path, "holds None, but the field is not Optional")]
+            if field_spec.optional:
+                return steps, False
+            return steps, _append_problem(
+                problems, _at(path, "holds None, but the field is not Optional"), visit.defaulted, max_problems
+            )
         problem = _item_problem(field_spec, value)
-        return [] if problem is None else [_at(path, problem)]
+        if problem is None:
+            return steps, False
+        return steps, _append_problem(problems, _at(path, problem), visit.defaulted, max_problems)
     if field_spec.child is None:
+        if visit.depth + 1 > max_depth:
+            msg = _at(path, f"exceeds maximum nesting depth {max_depth}")
+            return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
         if type(value) is not list:
-            return [_at(path, f"holds {_type_of(value)}, but the field holds a list")]
-        return [
-            _at(f"{path}[{index}]", problem)
-            for index, item in enumerate(value)
-            if (problem := _item_problem(field_spec, item)) is not None
-        ]
+            msg = _at(path, f"holds {_type_of(value)}, but the field holds a list")
+            return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
+        for index, item in enumerate(value):
+            steps += 1
+            if steps > max_walk_steps:
+                problems.append(f"validation exceeded {max_walk_steps} walk steps")
+                return steps, True
+            problem = _item_problem(field_spec, item)
+            if problem is not None and _append_problem(
+                problems, _at(f"{path}[{index}]", problem), visit.defaulted, max_problems
+            ):
+                return steps, True
+        return steps, False
     if field_spec.kind in _LIST_KINDS:
         if type(value) is not list:
-            return [_at(path, f"holds {_type_of(value)}, but the field holds a list")]
+            msg = _at(path, f"holds {_type_of(value)}, but the field holds a list")
+            return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
+        child_depth = visit.depth + 2
+        if child_depth > max_depth:
+            msg = _at(path, f"exceeds maximum nesting depth {max_depth}")
+            return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
         items = [(f"{path}[{index}]", item) for index, item in enumerate(value)]
     elif value is None:
-        return [] if field_spec.optional else [_at(path, "holds None, but the field is not Optional")]
+        if field_spec.optional:
+            return steps, False
+        return steps, _append_problem(
+            problems, _at(path, "holds None, but the field is not Optional"), visit.defaulted, max_problems
+        )
     else:
+        child_depth = visit.depth + 1
+        if child_depth > max_depth:
+            msg = _at(path, f"exceeds maximum nesting depth {max_depth}")
+            return steps, _append_problem(problems, msg, visit.defaulted, max_problems)
         items = [(path, value)]
-    problems: list[str] = []
     children: list[_Visit] = []
     for item_path, item in items:
+        steps += 1
+        if steps > max_walk_steps:
+            problems.append(f"validation exceeded {max_walk_steps} walk steps")
+            return steps, True
         problem = _item_problem(field_spec, item)
         if problem is not None:
-            problems.append(_at(item_path, problem))
+            if _append_problem(problems, _at(item_path, problem), visit.defaulted, max_problems):
+                return steps, True
         elif field_spec.child is not None:
-            children.extend(_child_visits(field_spec.child, item, item_path, visit.defaulted))
+            steps += len(field_spec.child.fields)
+            if steps > max_walk_steps:
+                problems.append(f"validation exceeded {max_walk_steps} walk steps")
+                return steps, True
+            children.extend(_child_visits(field_spec.child, item, item_path, visit.defaulted, depth=child_depth))
     stack.extend(reversed(children))  # popped in field order
-    return problems
+    return steps, False
 
 
-def _child_visits(spec: ModelSpec, item: object, path: str, defaulted: bool | None) -> list[_Visit]:
+def _child_visits(
+    spec: ModelSpec,
+    item: object,
+    path: str,
+    defaulted: bool | None,
+    *,
+    depth: int = 1,
+) -> list[_Visit]:
     """The fields of a model instance to check, in field order.
 
     A field the input did not set holds its default; a field the instance lacks holds nothing, so only the default
@@ -2053,13 +2187,13 @@ def _child_visits(spec: ModelSpec, item: object, path: str, defaulted: bool | No
     visits: list[_Visit] = []
     for child in spec.fields:
         value = getattr(item, child.name, _MISSING)
-        if child.child is None and _scalar_field_ok(child, value):
+        if child.kind == "scalar" and _scalar_field_ok(child, value):
             continue
         if given is None and defaulted is not None:
             given = _fields_set(item)
         own_default = value is not _MISSING and given is not None and child.name not in given
         child_path = f"{path}.{child.name}" if path else child.name
-        visits.append(_Visit(child, value, child_path, None if defaulted is None else defaulted or own_default))
+        visits.append(_Visit(child, value, child_path, None if defaulted is None else defaulted or own_default, depth))
     return visits
 
 

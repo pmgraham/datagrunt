@@ -184,6 +184,12 @@ SOURCE_IDS_MAX = 256
 SOURCE_ID_MAX_CHARS = 256
 """The longest element id a :class:`QuarantinedItem` keeps: a longer one is cut, and says so."""
 
+RECORDS_MAX_PER_UNIT = 10_000
+"""Maximum records accepted in a single unit response wrapper (generous ceiling against runaway responses)."""
+
+UNKEYED_CANDIDATE_PAIRS_MAX = 250_000
+"""Maximum fuzzy similarity pair evaluations per unkeyed model pair to prevent quadratic blowup."""
+
 FLOAT_SIGNIFICANT_DIGITS = 15
 """Two floats match when they are equal once each is rounded to this many significant digits (maintainer, 2026-11-05):
 this absorbs binary noise (``0.1 + 0.2`` is ``0.3``), and any real decimal difference disputes."""
@@ -835,7 +841,7 @@ def _json_text(value: object) -> str:
     return canonical_json(value, subject="the response content")
 
 
-def _wrapper_entries(response: ProviderResponse) -> list[object] | str:
+def _wrapper_entries(response: ProviderResponse, *, max_records: int = RECORDS_MAX_PER_UNIT) -> list[object] | str:
     """The entries of a complete response's ``records``, or why its content is not the wrapper."""
     content = response.content
     if content is None:
@@ -845,6 +851,8 @@ def _wrapper_entries(response: ProviderResponse) -> list[object] | str:
     entries = content["records"]
     if not isinstance(entries, list):
         return f'the response is not the wrapper {_WRAPPER_SHAPE}: "records" is a {_json_kind(entries)}'
+    if len(entries) > max_records:
+        return f'"records" holds {len(entries)} entries, exceeding the per-unit cap of {max_records}'
     return entries
 
 
@@ -1283,10 +1291,14 @@ def _exact_unkeyed_prepass(
 def _match_model_unkeyed(
     feats0: Sequence[_UnkeyedFeatures],
     featsm: Sequence[_UnkeyedFeatures],
+    *,
+    max_candidate_pairs: int = UNKEYED_CANDIDATE_PAIRS_MAX,
 ) -> dict[int, int]:
-    """Greedily pair ``feats0`` to ``featsm`` via exact ``1.0`` FIFO pre-pass then inverted-index similarity."""
+    """Greedily pair ``feats0`` to ``featsm`` via exact ``1.0`` FIFO pre-pass then bounded inverted-index similarity."""
     if not isinstance(feats0, Sequence) or not isinstance(featsm, Sequence):
         raise TypeError("feats0 and featsm must be Sequences of _UnkeyedFeatures")
+    if type(max_candidate_pairs) is not int or max_candidate_pairs < 1:
+        raise ValueError(f"max_candidate_pairs must be a positive int, got {max_candidate_pairs!r}")
     if not feats0 or not featsm:
         return {}
     chosen, used_m, rem0 = _exact_unkeyed_prepass(feats0, featsm)
@@ -1298,13 +1310,25 @@ def _match_model_unkeyed(
             for key in recm.keys:
                 postings.setdefault(key, []).append(posm)
     candidates: list[tuple[float, int, int]] = []
+    evaluated = 0
     for pos0 in rem0:
+        if evaluated >= max_candidate_pairs:
+            break
         rec0 = feats0[pos0]
-        seen_m = {posm for key in rec0.keys for posm in postings.get(key, ())}
-        for posm in seen_m:
-            score = _features_similarity(rec0, featsm[posm])
-            if score > 0.5:
-                candidates.append((score, pos0, posm))
+        seen_m: set[int] = set()
+        for key in rec0.keys:
+            for posm in postings.get(key, ()):
+                if posm in seen_m:
+                    continue
+                seen_m.add(posm)
+                evaluated += 1
+                score = _features_similarity(rec0, featsm[posm])
+                if score > 0.5:
+                    candidates.append((score, pos0, posm))
+                if evaluated >= max_candidate_pairs:
+                    break
+            if evaluated >= max_candidate_pairs:
+                break
     candidates.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
     for _, pos0, posm in candidates:
         if pos0 not in chosen and posm not in used_m:

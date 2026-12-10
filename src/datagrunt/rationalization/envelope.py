@@ -954,6 +954,10 @@ def _context_json(context: object) -> str:
     size = 0
     try:
         for chunk in encoder.iterencode(context):
+            if size + len(chunk) > CONTEXT_MAX_BYTES:
+                raise RationalizationError(
+                    f"context passes {CONTEXT_MAX_BYTES} bytes as sent (canonical JSON, escaped, UTF-8)"
+                )
             piece = _JSON_MARKUP.sub(_json_escape, escape(chunk))
             size += len(piece.encode("utf-8"))
             if size > CONTEXT_MAX_BYTES:

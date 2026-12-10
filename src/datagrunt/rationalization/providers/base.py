@@ -68,21 +68,24 @@ import inside a function (invariant 9).
 """
 
 import base64
+import contextlib
+import contextvars
 import encodings.idna  # noqa: F401  # the "idna" codec check_endpoint uses, loaded here rather than on a worker thread
 import hashlib
 import inspect
 import ipaddress
+import json
 import math
 import os
 import re
 import threading
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, NoReturn, Protocol, TypeAlias, cast, get_args, runtime_checkable
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, quote, quote_plus, urlsplit
 
 from datagrunt.rationalization._canonical import canonical_copy
 from datagrunt.rationalization.exceptions import RationalizationError
@@ -140,6 +143,7 @@ _LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 _NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
 _HOST_MAX_CHARS = 253
 _LOOPBACK_V6 = ipaddress.IPv6Address("::1")
+_CGNAT_V4 = ipaddress.IPv4Network("100.64.0.0/10")
 _PERCENT = re.compile(r"%(.{0,2})", re.DOTALL)
 _HEX_PAIR = re.compile(r"[0-9A-Fa-f]{2}")
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -531,6 +535,22 @@ def _is_loopback(host: str, address: ipaddress.IPv4Address | ipaddress.IPv6Addre
     return address == _LOOPBACK_V6
 
 
+def is_non_global_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether ``address`` is non-global (private, link-local, metadata, CGNAT, unspecified, reserved, multicast)."""
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if (
+        not address.is_global
+        or address.is_private
+        or address.is_link_local
+        or address.is_unspecified
+        or address.is_reserved
+        or address.is_multicast
+    ):
+        return True
+    return isinstance(address, ipaddress.IPv4Address) and address in _CGNAT_V4
+
+
 def _percent(match: re.Match[str]) -> str:
     pair = match.group(1)
     if not _HEX_PAIR.fullmatch(pair):
@@ -552,13 +572,15 @@ def _normalize_path(path: str) -> str:
     return ("/" + "/".join(kept)).rstrip("/") if decoded else ""
 
 
-def check_endpoint(url: str, *, allow_insecure_http: bool = False) -> str:
+def check_endpoint(url: str, *, allow_insecure_http: bool = False, allow_private_endpoints: bool = False) -> str:
     """Check an endpoint URL (module notes, 4) and return its normalized base.
 
     Args:
         url: The endpoint, ``https://host[:port][/path]``.
         allow_insecure_http: Allow ``http`` to a host that is not loopback: documents then travel unencrypted, to
             the host and to any proxy on the way.
+        allow_private_endpoints: Allow non-global IP endpoints (RFC 1918 private LAN, link-local/metadata,
+            CGNAT, ULA, unspecified). Loopback (``localhost``, ``127.0.0.0/8``, ``::1``) remains explicitly allowed.
 
     Returns:
         The URL normalized: scheme and host in lower case, no default port, escapes normalized, no dot segments,
@@ -569,13 +591,23 @@ def check_endpoint(url: str, *, allow_insecure_http: bool = False) -> str:
     """
     if not isinstance(allow_insecure_http, bool):
         raise RationalizationError(f"allow_insecure_http must be a bool, got {type(allow_insecure_http).__name__}")
+    if not isinstance(allow_private_endpoints, bool):
+        raise RationalizationError(
+            f"allow_private_endpoints must be a bool, got {type(allow_private_endpoints).__name__}"
+        )
     parts, host, port = _split(_check_url_text(url))
     address = _host_address(host)
     scheme = parts.scheme.lower()
-    if scheme == "http" and not allow_insecure_http and not _is_loopback(host, address):
+    loopback = _is_loopback(host, address)
+    if scheme == "http" and not allow_insecure_http and not loopback:
         _refuse_url(
             "http is allowed only for a loopback host (localhost, 127.0.0.0/8, ::1): use https://, or pass "
             "allow_insecure_http=True to a provider object to send documents unencrypted"
+        )
+    if address is not None and not loopback and not allow_private_endpoints and is_non_global_address(address):
+        _refuse_url(
+            "its host is a non-global IP address (private, link-local, metadata, or unspecified): use a public "
+            "endpoint, or pass allow_private_endpoints=True to opt in for private LAN deployments"
         )
     shown = f"[{address.compressed}]" if isinstance(address, ipaddress.IPv6Address) else host
     port_text = "" if port is None or port == _DEFAULT_PORTS[scheme] else f":{port}"
@@ -706,7 +738,7 @@ class ModelString:
             if self.kind == "openai-compatible":
                 raise RationalizationError("openai-compatible needs its endpoint: base_url is required")
             return
-        if check_endpoint(self.base_url, allow_insecure_http=True) != self.base_url:
+        if check_endpoint(self.base_url, allow_insecure_http=True, allow_private_endpoints=True) != self.base_url:
             raise RationalizationError("base_url must be an endpoint as check_endpoint() normalizes it")
 
 
@@ -801,7 +833,7 @@ def endpoint_model_id(kind: str, model: str, base_url: str | None) -> str:
         if found == "openai-compatible":
             raise RationalizationError("openai-compatible needs its endpoint: base_url is required")
         return f"{found}:{model}"
-    endpoint = check_endpoint(base_url, allow_insecure_http=True)
+    endpoint = check_endpoint(base_url, allow_insecure_http=True, allow_private_endpoints=True)
     if endpoint == _DEFAULT_ENDPOINTS.get(found):
         return f"{found}:{model}"
     return f"{found}:{model}@{endpoint}"
@@ -825,6 +857,82 @@ def _secret_problem(value: object, *, what: str) -> TypeError | ValueError | Non
     if not _SECRET_TEXT.fullmatch(value):
         return ValueError(f"{what} must be printable ASCII without leading or trailing whitespace")
     return None
+
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_JSON_SIMPLE_ESCAPES: Mapping[str, str] = MappingProxyType({'"': '"', "\\": "\\", "/": "/"})
+
+
+def _decode_for_redaction(text: str) -> tuple[str, list[int], list[int]]:
+    """Decode percent escapes (``%XX``) and JSON escapes (``\\uXXXX``, ``\\"``, ``\\\\``, ``\\/``) with spans."""
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
+            code = int(text[i + 1 : i + 3], 16)
+            if 0x20 <= code <= 0x7E:
+                chars.append(chr(code))
+                starts.append(i)
+                ends.append(i + 3)
+                i += 3
+                continue
+        elif ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            mapped = _JSON_SIMPLE_ESCAPES.get(nxt)
+            if mapped is not None:
+                chars.append(mapped)
+                starts.append(i)
+                ends.append(i + 2)
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < n and all(c in _HEX_CHARS for c in text[i + 2 : i + 6]):
+                code = int(text[i + 2 : i + 6], 16)
+                if not 0xD800 <= code <= 0xDFFF:
+                    chars.append(chr(code))
+                    starts.append(i)
+                    ends.append(i + 6)
+                    i += 6
+                    continue
+        chars.append(ch)
+        starts.append(i)
+        ends.append(i + 1)
+        i += 1
+    return "".join(chars), starts, ends
+
+
+def _redact_encoded_spans(text: str, words: list[str]) -> str:
+    """Replace any percent- or JSON-escaped occurrences of ``words`` in ``text`` with ``<secret>``."""
+    decoded, starts, ends = _decode_for_redaction(text)
+    spans: list[tuple[int, int]] = []
+    for word in words:
+        wlen = len(word)
+        if not wlen:
+            continue
+        pos = decoded.find(word)
+        while pos >= 0:
+            spans.append((starts[pos], ends[pos + wlen - 1]))
+            pos = decoded.find(word, pos + wlen)
+    if not spans:
+        return text
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in spans:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    out: list[str] = []
+    cursor = 0
+    for lo, hi in merged:
+        out.append(text[cursor:lo])
+        out.append("<secret>")
+        cursor = hi
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 class _Secret:
@@ -863,7 +971,7 @@ class _Secret:
         return _Secret(prefix + self._value)  # the whole is checked as any secret is
 
     def redact(self, text: str) -> str:
-        """Return ``text`` with the key, and each of its words but a leading scheme (``Bearer``), as ``<secret>``.
+        """Return ``text`` with the key, its words (except a leading scheme), and encoded variants as ``<secret>``.
 
         Raises:
             TypeError: If ``text`` is not a ``str``.
@@ -873,8 +981,19 @@ class _Secret:
             del text  # it may hold the key (an echo): the frame that raises holds none of it
             raise TypeError(f"text must be a str, got {kind}")
         words = self._value.split()
-        for word in sorted({self._value, *(words[1:] if len(words) > 1 else words)}, key=len, reverse=True):
-            text = text.replace(word, "<secret>")
+        base_words = sorted({self._value, *(words[1:] if len(words) > 1 else words)}, key=len, reverse=True)
+        variants: set[str] = set()
+        for word in base_words:
+            variants.add(word)
+            variants.add(json.dumps(word)[1:-1])
+            variants.add(word.replace("/", "\\/"))
+            variants.add(quote(word, safe=""))
+            variants.add(quote_plus(word))
+        for variant in sorted(variants, key=len, reverse=True):
+            if variant:
+                text = text.replace(variant, "<secret>")
+        if "%" in text or "\\" in text:
+            text = _redact_encoded_spans(text, base_words)
         return text
 
     def __repr__(self) -> str:  # str() and format() use it too
@@ -983,6 +1102,12 @@ class _ImageB64LRU:
                 _, (evicted_bytes, _) = self._entries.popitem(last=False)
                 self._total_bytes -= evicted_bytes
 
+    def clear(self) -> None:
+        """Remove all cached encoded images from this LRU."""
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
     def get_or_encode(self, images: tuple[bytes, ...]) -> tuple[str, ...]:
         key: _ImageTupleKey = tuple((len(img), hashlib.sha256(img).digest()) for img in images)
         hit, waiter, own = self._claim_or_get(key)
@@ -1008,13 +1133,38 @@ class _ImageB64LRU:
 
 
 _IMAGE_B64_LRU = _ImageB64LRU(IMAGE_B64_CACHE_MAX_ENTRIES, IMAGE_B64_CACHE_MAX_BYTES)
+_SCOPED_IMAGE_CACHE: contextvars.ContextVar[_ImageB64LRU | None] = contextvars.ContextVar(
+    "_datagrunt_scoped_image_b64_lru", default=None
+)
+
+
+def clear_image_cache() -> None:
+    """Clear the process-wide (and any active run-scoped) Base64 image cache."""
+    _IMAGE_B64_LRU.clear()
+    scoped = _SCOPED_IMAGE_CACHE.get()
+    if scoped is not None:
+        scoped.clear()
+
+
+@contextlib.contextmanager
+def scoped_image_cache(cache: _ImageB64LRU | None = None) -> Iterator[_ImageB64LRU]:
+    """Bind a per-run :class:`_ImageB64LRU` for the current context, clearing it on exit when owned."""
+    owned = cache is None
+    active = _ImageB64LRU(IMAGE_B64_CACHE_MAX_ENTRIES, IMAGE_B64_CACHE_MAX_BYTES) if cache is None else cache
+    token = _SCOPED_IMAGE_CACHE.set(active)
+    try:
+        yield active
+    finally:
+        _SCOPED_IMAGE_CACHE.reset(token)
+        if owned:
+            active.clear()
 
 
 def encode_images_b64(
     images: tuple[bytes, ...],
     cached: ImageB64Cache | None = None,
 ) -> tuple[tuple[str, ...], ImageB64Cache | None]:
-    """Encode ``images`` to ASCII base64 strings, reusing ``cached`` or the shared thread-safe LRU cache."""
+    """Encode ``images`` to ASCII base64 strings, reusing ``cached``, a run-scoped LRU, or the shared LRU cache."""
     if not isinstance(images, tuple):
         raise TypeError(f"images must be a tuple of bytes, got {type(images).__name__}")
     if not images:
@@ -1027,5 +1177,6 @@ def encode_images_b64(
         return cached[1], cached
     for img in images:
         _check_png_bytes(img)
-    encoded = _IMAGE_B64_LRU.get_or_encode(images)
+    lru = _SCOPED_IMAGE_CACHE.get() or _IMAGE_B64_LRU
+    encoded = lru.get_or_encode(images)
     return encoded, (images, encoded)
