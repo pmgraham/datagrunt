@@ -1,9 +1,51 @@
 //! File IO helpers replicating Python's `open(encoding="utf-8-sig",
 //! errors="ignore")` probes and `FileProperties` checks.
 
-use std::fs::File;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufReader, Read};
 use std::path::Path;
+
+/// Open `path` for reading, rejecting non-regular files (FIFOs, devices,
+/// sockets, directories) without blocking on `open(2)`.
+///
+/// On Unix, passes `O_NONBLOCK` so opening a reader-only FIFO never blocks
+/// waiting for a writer; for regular files, `O_NONBLOCK` has no effect on
+/// subsequent reads per POSIX. File type is verified via `fstat`
+/// (`file.metadata()`) on the opened descriptor, eliminating stat-then-open
+/// TOCTOU races.
+pub(crate) fn open_regular_file_with_metadata(path: &Path) -> std::io::Result<(File, Metadata)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    let file_type = meta.file_type();
+    if file_type.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!(
+                "path is a directory, not a regular file: {}",
+                path.display()
+            ),
+        ));
+    }
+    if !file_type.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("path is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Open `path` as a verified regular file (see [`open_regular_file_with_metadata`]).
+pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
+    open_regular_file_with_metadata(path).map(|(file, _)| file)
+}
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -49,60 +91,36 @@ pub(crate) fn py_split_whitespace(s: &str) -> impl Iterator<Item = &str> {
 /// Python `errors="ignore"`: invalid byte sequences are dropped, not replaced.
 pub fn decode_ignore(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(s) => {
-                out.push_str(s);
-                break;
-            }
-            Err(e) => {
-                let (valid, after) = rest.split_at(e.valid_up_to());
-                // SAFETY: `from_utf8` just validated every byte in
-                // `0..e.valid_up_to()`, so this sub-slice is guaranteed
-                // well-formed UTF-8 per the Utf8Error contract.
-                out.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
-                // error_len() is None only for an incomplete multibyte
-                // sequence truncated at EOF — the remainder is the invalid
-                // tail, so consuming all of it is correct.
-                let skip = e.error_len().unwrap_or(after.len());
-                rest = &after[skip..];
-            }
-        }
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
     }
     out
 }
 
-/// Decode bytes with errors="ignore", carrying any incomplete trailing
+/// Decode bytes with `errors="ignore"`, carrying any incomplete trailing
 /// multibyte sequence into `carry` for the next call (boundary-safe).
-/// Truly-invalid bytes are dropped. Used by the cap accumulation loop in
-/// `UniversalLines::next_line` to avoid splitting multibyte chars at chunk
-/// boundaries while streaming through a giant line.
-fn decode_chunk_with_carry(bytes: &[u8], carry: &mut Vec<u8>) -> String {
+/// Truly-invalid bytes are dropped and their total byte count is returned so
+/// callers can enforce raw-byte budgets against invalid-UTF-8 floods.
+fn decode_chunk_with_carry(bytes: &[u8], carry: &mut Vec<u8>) -> (String, usize) {
     let mut out = String::with_capacity(bytes.len());
-    let mut rest = bytes;
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(s) => {
-                out.push_str(s);
-                break;
-            }
-            Err(e) => {
-                let (valid, after) = rest.split_at(e.valid_up_to());
-                // SAFETY: `from_utf8` validated `0..valid_up_to()`.
-                out.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
-                match e.error_len() {
-                    Some(skip) => rest = &after[skip..], // truly invalid: drop
-                    None => {
-                        // Incomplete multibyte sequence at chunk boundary: carry forward.
-                        carry.extend_from_slice(after);
-                        break;
-                    }
-                }
+    let mut dropped = 0usize;
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        out.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            // Only the final invalid slice at the end of `bytes` can be an
+            // incomplete multibyte sequence straddling a chunk boundary.
+            if chunks.peek().is_none()
+                && matches!(std::str::from_utf8(invalid), Err(e) if e.error_len().is_none())
+            {
+                carry.extend_from_slice(invalid);
+            } else {
+                dropped = dropped.saturating_add(invalid.len());
             }
         }
     }
-    out
+    (out, dropped)
 }
 
 /// Read whole file as text the way Python's probes do: utf-8-sig + ignore.
@@ -143,6 +161,12 @@ pub struct DecodedReader {
     pending_pos: usize,
     bom_checked: bool,
     eof: bool,
+    /// Invalid UTF-8 bytes dropped since the caller last called `take_dropped_bytes`.
+    dropped_bytes: usize,
+    /// Optional cap on `dropped_bytes` during a single refill cycle so an
+    /// invalid-UTF-8 flood cannot spin through gigabytes inside `refill()`.
+    raw_drop_limit: Option<usize>,
+    drop_limit_exceeded: bool,
 }
 
 impl DecodedReader {
@@ -160,20 +184,43 @@ impl DecodedReader {
             pending_pos: 0,
             bom_checked: false,
             eof: false,
+            dropped_bytes: 0,
+            raw_drop_limit: None,
+            drop_limit_exceeded: false,
         }
     }
 
     /// Open `path` for streaming decoded reads. `translate_newlines` mirrors
     /// Python's `newline=None` (true) vs `newline=""` (false).
     pub fn open(path: &Path, translate_newlines: bool) -> std::io::Result<Self> {
-        Ok(Self::from_file(File::open(path)?, translate_newlines))
+        Ok(Self::from_file(
+            open_regular_file(path)?,
+            translate_newlines,
+        ))
+    }
+
+    pub(crate) fn set_raw_drop_limit(&mut self, limit: Option<usize>) {
+        self.raw_drop_limit = limit;
+        self.drop_limit_exceeded = false;
+    }
+
+    pub(crate) fn take_dropped_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.dropped_bytes)
+    }
+
+    pub(crate) fn drop_limit_exceeded(&self) -> bool {
+        self.drop_limit_exceeded
     }
 
     /// Read the next raw chunk from the file into `chunk`. Returns bytes read
     /// (0 at EOF). Strips a leading BOM exactly once, at file offset 0.
     fn read_chunk(&mut self, chunk: &mut Vec<u8>) -> std::io::Result<usize> {
+        let max_read = match self.raw_drop_limit {
+            Some(limit) => CHUNK_SIZE.min(limit.saturating_sub(self.dropped_bytes).max(1)),
+            None => CHUNK_SIZE,
+        };
         chunk.clear();
-        chunk.resize(CHUNK_SIZE, 0);
+        chunk.resize(max_read, 0);
         let n = self.inner.read(&mut chunk[..])?;
         chunk.truncate(n);
         if n == 0 {
@@ -227,7 +274,17 @@ impl DecodedReader {
             }
 
             // Decode errors="ignore", carrying an incomplete trailing sequence.
-            let decoded = self.decode_carry_tail(&chunk);
+            let (decoded, dropped) = decode_chunk_with_carry(&chunk, &mut self.carry);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(dropped);
+            if let Some(limit) = self.raw_drop_limit {
+                if self.dropped_bytes >= limit {
+                    self.drop_limit_exceeded = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "CSV record exceeds maximum buffered byte limit",
+                    ));
+                }
+            }
             let translated = self.translate_carry_tail(decoded);
             if translated.is_empty() {
                 // Everything became carry (e.g. a lone trailing \r); read on.
@@ -237,38 +294,6 @@ impl DecodedReader {
             self.pending_pos = 0;
             return Ok(true);
         }
-    }
-
-    /// Decode `bytes` with errors="ignore". If the final bytes are an
-    /// incomplete (but not yet invalid) multibyte sequence, push them onto
-    /// `self.carry` for the next chunk instead of decoding them now.
-    fn decode_carry_tail(&mut self, bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len());
-        let mut rest = bytes;
-        loop {
-            match std::str::from_utf8(rest) {
-                Ok(s) => {
-                    out.push_str(s);
-                    break;
-                }
-                Err(e) => {
-                    let (valid, after) = rest.split_at(e.valid_up_to());
-                    // SAFETY: `from_utf8` validated `0..valid_up_to()`.
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(valid) });
-                    match e.error_len() {
-                        // Truly invalid: drop the offending bytes and continue.
-                        Some(skip) => rest = &after[skip..],
-                        // Incomplete at the end of the chunk (<=3 bytes): not
-                        // invalid yet, carry it forward and stop decoding.
-                        None => {
-                            self.carry.extend_from_slice(after);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Apply universal-newline translation when enabled, holding back a single
@@ -318,7 +343,19 @@ impl DecodedReader {
             return Ok(false);
         }
         // Decode dropping any incomplete tail (errors="ignore" at EOF).
+        let raw_len = bytes.len();
         let decoded = decode_ignore(&bytes);
+        let dropped = raw_len.saturating_sub(decoded.len());
+        self.dropped_bytes = self.dropped_bytes.saturating_add(dropped);
+        if let Some(limit) = self.raw_drop_limit {
+            if self.dropped_bytes >= limit {
+                self.drop_limit_exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "CSV record exceeds maximum buffered byte limit",
+                ));
+            }
+        }
         let out = if self.translate_newlines {
             universal_newlines(&decoded)
         } else {
@@ -372,7 +409,7 @@ pub struct UniversalLines {
 /// Open `path` for streaming Python-text-mode line iteration.
 pub fn universal_lines(path: &Path) -> std::io::Result<UniversalLines> {
     Ok(UniversalLines {
-        reader: BufReader::new(File::open(path)?),
+        reader: BufReader::new(open_regular_file(path)?),
         buf: Vec::new(),
         pos: 0,
         eof: false,
@@ -412,16 +449,17 @@ impl UniversalLines {
     }
 
     /// Skip bytes in the stream until (and including) the next `\r`, `\n`, or
-    /// `\r\n` terminator. Called after capping a giant line to restore
-    /// line-stream alignment.
-    fn skip_to_next_line(&mut self) -> std::io::Result<()> {
+    /// `\r\n` terminator. Returns `true` if a terminator was found, `false` if
+    /// EOF was reached without one. Called after capping a giant line to
+    /// restore line-stream alignment.
+    fn skip_to_next_line(&mut self) -> std::io::Result<bool> {
         loop {
             let mut i = self.pos;
             while i < self.buf.len() {
                 match self.buf[i] {
                     b'\n' => {
                         self.pos = i + 1;
-                        return Ok(());
+                        return Ok(true);
                     }
                     b'\r' => {
                         // Need lookahead for \r\n.
@@ -434,14 +472,14 @@ impl UniversalLines {
                         }
                         let next_is_lf = self.buf.get(i + 1) == Some(&b'\n');
                         self.pos = i + 1 + usize::from(next_is_lf);
-                        return Ok(());
+                        return Ok(true);
                     }
                     _ => i += 1,
                 }
             }
             if self.eof {
                 self.pos = self.buf.len();
-                return Ok(());
+                return Ok(false);
             }
             // No terminator found yet; drain scanned bytes and read more.
             self.pos = i;
@@ -456,9 +494,12 @@ impl UniversalLines {
         if !self.bom_checked {
             self.check_bom()?;
         }
+        // Offset relative to `self.pos` of the first byte not yet scanned for
+        // `\r`/`\n`, avoiding quadratic rescanning across repeated 64 KiB fills.
+        let mut scan_offset: usize = 0;
         loop {
-            // Scan the unread region for the next \r or \n.
-            let mut i = self.pos;
+            // Scan only newly-buffered bytes (or a trailing `\r` awaiting lookahead).
+            let mut i = self.pos + scan_offset;
             while i < self.buf.len() {
                 match self.buf[i] {
                     b'\n' => {
@@ -471,6 +512,7 @@ impl UniversalLines {
                         // Need the byte after \r to tell \r from \r\n. If it
                         // sits past the current buffer and more may come, read on.
                         if i + 1 == self.buf.len() && !self.eof {
+                            scan_offset = i - self.pos;
                             break;
                         }
                         let raw = decode_ignore(&self.buf[self.pos..i]);
@@ -481,6 +523,9 @@ impl UniversalLines {
                     }
                     _ => i += 1,
                 }
+            }
+            if i == self.buf.len() {
+                scan_offset = i - self.pos;
             }
             // No complete line in the buffer. Read more, or flush the tail.
             if self.eof {
@@ -512,7 +557,7 @@ impl UniversalLines {
             // are drained as we go, keeping memory bounded.
             let unread = self.buf.len() - self.pos;
             if unread >= MAX_LINE_READ_BYTES {
-                let mut line = String::with_capacity(MAX_LINE_CHARS * 4);
+                let mut line = String::with_capacity(CHUNK_SIZE);
                 let mut decoded_char_count: usize = 0;
                 let mut carry: Vec<u8> = Vec::new();
 
@@ -547,7 +592,7 @@ impl UniversalLines {
                         v
                     };
 
-                    let decoded = decode_chunk_with_carry(&to_decode, &mut carry);
+                    let (decoded, _) = decode_chunk_with_carry(&to_decode, &mut carry);
                     let need = MAX_LINE_CHARS - decoded_char_count;
                     let added: String = decoded.chars().take(need).collect();
                     decoded_char_count += added.chars().count();
@@ -566,7 +611,14 @@ impl UniversalLines {
                     self.pos = 0;
                 }
                 // carry holds an incomplete multibyte seq — drop it (errors="ignore").
-                self.skip_to_next_line()?;
+                let found_terminator = self.skip_to_next_line()?;
+                // Match the < MAX_LINE_READ_BYTES EOF branch and CPython: an
+                // unterminated >= 8 MiB tail whose bytes all drop under
+                // errors="ignore" yields no line (`None`), while an explicitly
+                // terminated line (`\n`/`\r`) still yields `Some("")`.
+                if line.is_empty() && !found_terminator {
+                    return Ok(None);
+                }
                 return Ok(Some(line));
             }
         }
@@ -609,7 +661,7 @@ pub(crate) fn read_universal_lines(path: &Path) -> std::io::Result<Vec<String>> 
 /// Inspects only the first 4096 bytes, matching the Python probe exactly.
 pub fn is_legacy_mac_newlines(path: &Path) -> bool {
     let mut chunk = Vec::with_capacity(4096);
-    let ok = File::open(path).and_then(|f| f.take(4096).read_to_end(&mut chunk));
+    let ok = open_regular_file(path).and_then(|f| f.take(4096).read_to_end(&mut chunk));
     if ok.is_err() {
         return false;
     }
@@ -627,9 +679,9 @@ pub fn universal_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// FileProperties.is_empty parity: true iff the file is zero bytes.
+/// FileProperties.is_empty parity: true iff the regular file is zero bytes.
 pub fn is_empty(path: &Path) -> std::io::Result<bool> {
-    Ok(std::fs::metadata(path)?.len() == 0)
+    Ok(open_regular_file_with_metadata(path)?.1.len() == 0)
 }
 
 /// BlankFile.is_blank: >=10MB (after Python's nested rounding: >= 9_999_995
@@ -1176,18 +1228,72 @@ mod tests {
         );
     }
 
-    /// All-invalid-byte input with no newline must terminate with bounded memory
-    /// and yield an empty or very short result (all bytes dropped on decode).
+    /// All-invalid-byte input (>= 8 MiB) with no newline must terminate with
+    /// bounded memory and yield zero lines, matching Python's `errors="ignore"`
+    /// iteration (RUST-L1). An explicitly terminated line still yields `[""]`.
     #[test]
     fn cap_all_invalid_bytes_no_newline_bounded_and_completes() {
         let content: Vec<u8> = vec![0xFF; MAX_LINE_READ_BYTES + 100];
         let f = tmp(&content, ".csv");
         let lines = read_universal_lines(f.path()).unwrap();
         assert!(
-            lines.is_empty() || (lines.len() == 1 && lines[0].is_empty()),
-            "all-invalid no-newline: expected 0 or 1 empty line, got {:?}",
+            lines.is_empty(),
+            "all-invalid >= 8 MiB no-newline must yield 0 lines for Python parity, got {:?}",
             lines
         );
+
+        // Explicitly terminated with '\n' still yields one empty line.
+        let mut terminated = vec![0xFF; MAX_LINE_READ_BYTES + 100];
+        terminated.push(b'\n');
+        let g = tmp(&terminated, ".csv");
+        assert_eq!(read_universal_lines(g.path()).unwrap(), vec![""]);
+    }
+
+    #[test]
+    fn open_regular_file_rejects_directories_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = open_regular_file(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+
+        #[cfg(unix)]
+        {
+            // Character devices (/dev/null, /dev/zero) must be rejected immediately.
+            let dev_zero = Path::new("/dev/zero");
+            if dev_zero.exists() {
+                let err = open_regular_file(dev_zero).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(!is_legacy_mac_newlines(dev_zero));
+            }
+            let dev_null = Path::new("/dev/null");
+            if dev_null.exists() {
+                let err = open_regular_file(dev_null).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            // Named pipe (FIFO) with no writer must not block open() and must be rejected.
+            let fifo_path = dir.path().join("test.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let err = open_regular_file(&fifo_path).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(!is_legacy_mac_newlines(&fifo_path));
+                assert!(universal_lines(&fifo_path).is_err());
+                assert!(DecodedReader::open(&fifo_path, false).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_reader_raw_drop_limit_stops_invalid_utf8_flood_early() {
+        let content = vec![0xFFu8; 512 * 1024];
+        let f = tmp(&content, ".csv");
+        let mut reader = DecodedReader::open(f.path(), false).unwrap();
+        reader.set_raw_drop_limit(Some(4096));
+        let mut buf = [0u8; 1024];
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(reader.drop_limit_exceeded());
     }
 
     /// Invalid byte + 4-byte chars giant line followed by a normal line:

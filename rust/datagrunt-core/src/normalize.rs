@@ -1,6 +1,6 @@
 //! Port of CSVColumnNameNormalizer._normalize_column_names.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const EMPTY_NAME_PLACEHOLDER: &str = "column";
 
@@ -34,17 +34,32 @@ fn normalize_single(name: &str) -> String {
 }
 
 /// Port of _make_unique_column_names: suffix increments until globally unused.
+///
+/// Tracks `next_suffix` per normalized base name so repeated duplicates resume
+/// where the previous collision ended (O(N) amortized instead of O(N^2)), while
+/// remaining byte-for-byte identical to the Python oracle.
 pub fn normalize_columns(names: &[String]) -> Vec<String> {
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut emitted: HashSet<String> = HashSet::with_capacity(names.len());
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut result = Vec::with_capacity(names.len());
     for name in names {
         let base = normalize_single(name);
-        let mut candidate = base.clone();
-        let mut suffix = 0usize;
-        while emitted.contains(&candidate) {
-            suffix += 1;
-            candidate = format!("{base}_{suffix}");
-        }
+        let candidate = if !emitted.contains(&base) {
+            base
+        } else {
+            let mut suffix = next_suffix.get(&base).copied().unwrap_or(1);
+            let mut candidate = format!("{base}_{suffix}");
+            while emitted.contains(&candidate) {
+                suffix += 1;
+                candidate = format!("{base}_{suffix}");
+            }
+            if let Some(slot) = next_suffix.get_mut(&base) {
+                *slot = suffix + 1;
+            } else {
+                next_suffix.insert(base, suffix + 1);
+            }
+            candidate
+        };
         emitted.insert(candidate.clone());
         result.push(candidate);
     }
@@ -69,7 +84,27 @@ mod tests {
             norm(&["col_a", "col_a", "col_a_1"]),
             vec!["col_a", "col_a_1", "col_a_1_1"]
         );
+        assert_eq!(
+            norm(&["a", "a_1", "a_2", "a", "a", "a_1", "a_1", "a_3", "a"]),
+            vec!["a", "a_1", "a_2", "a_3", "a_4", "a_1_1", "a_1_2", "a_3_1", "a_5"]
+        );
         assert_eq!(norm(&["%", "()"]), vec!["column", "column_1"]);
         assert_eq!(norm(&["123abc"]), vec!["_123abc"]);
+    }
+
+    #[test]
+    fn heavy_duplicates_scale_linearly() {
+        let input: Vec<String> = vec!["col".to_string(); 50_000];
+        let start = std::time::Instant::now();
+        let out = normalize_columns(&input);
+        assert_eq!(out.len(), 50_000);
+        assert_eq!(out[0], "col");
+        assert_eq!(out[1], "col_1");
+        assert_eq!(out[49_999], "col_49999");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "normalize_columns took {:?} on 50k duplicates",
+            start.elapsed()
+        );
     }
 }

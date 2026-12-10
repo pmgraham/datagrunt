@@ -22,17 +22,19 @@
 //!   * Pattern 1 (`delim space? quote body quote delim`) and the doubled-quote
 //!     check (`has_doubled_quote`) run as direct O(n) scanners; patterns 2-4
 //!     expand the two quote characters into a backreference-free alternation so
-//!     `fancy-regex` delegates them to `regex-automata`. None of the five paths
-//!     uses backtracking, so none can hit a backtrack or stack limit on long
-//!     lines (#381).
+//!     `regex` runs them on a guaranteed linear-time finite automaton. None of
+//!     the five paths uses backtracking, so none can hit a backtrack or stack
+//!     limit on long lines (#381).
 //!
 //! Only the four data-driven fields live here. `lineterminator` ("\r\n"),
 //! `quoting` (QUOTE_MINIMAL) and the absence of `escapechar` are constants the
 //! binding layer applies (`rust/datagrunt-python`); they are not part of this
 //! core struct.
 
-use fancy_regex::Regex;
+use regex::Regex;
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::LazyLock;
 
 /// The four data-driven facts `csv.Sniffer().sniff` derives from a sample.
@@ -47,11 +49,51 @@ pub struct SniffedDialect {
 /// Sniffer.preferred — fallback ordering when several delimiters tie.
 const PREFERRED: [char; 5] = [',', '\t', ';', ' ', ':'];
 
-/// Insertion-ordered counter: `d[key] = d.get(key, 0) + 1`.
-fn bump(map: &mut Vec<(String, usize)>, key: &str) {
-    match map.iter_mut().find(|(k, _)| k == key) {
-        Some((_, count)) => *count += 1,
-        None => map.push((key.to_string(), 1)),
+/// Insertion-ordered counter (`d[key] = d.get(key, 0) + 1`) with O(1) lookup.
+///
+/// Mirrors Python dict insertion order for `first_max_key` without O(M^2)
+/// linear scans over `Vec<(K, usize)>`.
+#[derive(Debug, Clone)]
+struct OrderedCounter<K> {
+    entries: Vec<(K, usize)>,
+    index: HashMap<K, usize>,
+}
+
+impl<K> Default for OrderedCounter<K> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone> OrderedCounter<K> {
+    fn bump(&mut self, key: K) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.entries[idx].1 += 1;
+        } else {
+            let idx = self.entries.len();
+            self.index.insert(key.clone(), idx);
+            self.entries.push((key, 1));
+        }
+    }
+
+    fn as_slice(&self) -> &[(K, usize)] {
+        &self.entries
+    }
+}
+
+impl OrderedCounter<String> {
+    fn bump_str(&mut self, key: &str) {
+        if let Some(&idx) = self.index.get(key) {
+            self.entries[idx].1 += 1;
+        } else {
+            let idx = self.entries.len();
+            let owned = key.to_string();
+            self.index.insert(owned.clone(), idx);
+            self.entries.push((owned, 1));
+        }
     }
 }
 
@@ -102,7 +144,6 @@ struct QuoteGuess {
 const PY_WORD: &str = r"\p{L}\p{N}_";
 
 /// Single-character check matching CPython's `[^\w\n"']` for non-ASCII chars.
-/// Plain regex with no fancy features, so fancy-regex wraps `regex-automata`.
 static NON_ASCII_DELIM_CHAR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r#"^(?s)[^{PY_WORD}\n"']$"#))
         .expect("static non-ASCII delimiter pattern is valid")
@@ -114,9 +155,7 @@ fn is_delim_char(ch: char) -> bool {
         return !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\n' | '"' | '\''));
     }
     let mut buf = [0u8; 4];
-    NON_ASCII_DELIM_CHAR
-        .is_match(ch.encode_utf8(&mut buf))
-        .unwrap_or(false)
+    NON_ASCII_DELIM_CHAR.is_match(ch.encode_utf8(&mut buf))
 }
 
 /// Scan from right after an opening quote at `q_pos` for the first undoubled
@@ -196,8 +235,8 @@ static COMPILED_QUOTE_PATTERNS_2_TO_4: LazyLock<[(Regex, bool); 3]> = LazyLock::
 #[derive(Default)]
 struct QuoteTally {
     matches: usize,
-    quotes: Vec<(String, usize)>,
-    delims: Vec<(String, usize)>,
+    quotes: OrderedCounter<String>,
+    delims: OrderedCounter<String>,
     spaces: usize,
 }
 
@@ -266,10 +305,10 @@ fn tally_pattern_1(data: &str, delimiters: Option<&str>) -> QuoteTally {
         if bytes[after_close..].starts_with(d_bytes) {
             tally.matches += 1;
             let quote = if q == b'"' { "\"" } else { "'" };
-            bump(&mut tally.quotes, quote);
+            tally.quotes.bump_str(quote);
             let delim = &data[pos..after_d];
             if delimiters.is_none_or(|allowed| allowed.contains(delim)) {
-                bump(&mut tally.delims, delim);
+                tally.delims.bump_str(delim);
             }
             if has_space {
                 tally.spaces += 1;
@@ -297,9 +336,6 @@ fn tally_quote_pattern(
 ) -> QuoteTally {
     let mut tally = QuoteTally::default();
     for caps in regexp.captures_iter(data) {
-        // Patterns 2-4 delegate to `regex-automata` (cannot error), but handle
-        // `Err` gracefully rather than unwrapping across the FFI boundary.
-        let Ok(caps) = caps else { break };
         let group = |name: &str| caps.name(name).map_or("", |m| m.as_str());
         tally.matches += 1;
         let quote = if caps.name("dq").is_some() {
@@ -310,14 +346,14 @@ fn tally_quote_pattern(
             ""
         };
         if !quote.is_empty() {
-            bump(&mut tally.quotes, quote);
+            tally.quotes.bump_str(quote);
         }
         if !has_groups {
             continue;
         }
         let delim = group("delim");
         if !delim.is_empty() && delimiters.is_none_or(|allowed| allowed.contains(delim)) {
-            bump(&mut tally.delims, delim);
+            tally.delims.bump_str(delim);
         }
         if !group("space").is_empty() {
             tally.spaces += 1;
@@ -426,10 +462,10 @@ fn guess_quote_and_delimiter(data: &str, delimiters: Option<&str>) -> QuoteGuess
     let tally = first_quote_tally(data, delimiters);
     // `quotechar = max(quotes, key=quotes.get)`; "" when nothing matched, as
     // CPython's `('', False, None, 0)` early return gives.
-    let quotechar = first_max_key(&tally.quotes)
+    let quotechar = first_max_key(tally.quotes.as_slice())
         .map(|(k, _)| k)
         .unwrap_or_default();
-    let Some((delimiter, count)) = first_max_key(&tally.delims) else {
+    let Some((delimiter, count)) = first_max_key(tally.delims.as_slice()) else {
         // No match, or a single column of quoted data. Doubled quotes are only
         // sought once a delimiter is known (gh-109638).
         return QuoteGuess {
@@ -468,41 +504,51 @@ struct Mode {
 
 /// A char's meta-frequency table: `(freq, lines)` pairs saying how many lines
 /// saw it `freq` times, insertion-ordered like the Python dict.
-type MetaFrequency = Vec<(usize, usize)>;
-
-/// `char_frequency`: each scanned char's `MetaFrequency`, insertion-ordered.
-type CharFrequency = Vec<(char, MetaFrequency)>;
+type MetaFrequency = OrderedCounter<usize>;
 
 /// `ascii = [chr(c) for c in range(127)]`: code points 0..=126, NOT 127.
-const SNIFF_ASCII_END: u8 = 127;
+const SNIFF_ASCII_END: usize = 127;
 /// `chunkLength`: lines added per sweep.
 const SNIFF_CHUNK_LINES: usize = 10;
 /// The lowest consistency a sweep tries.
 const SNIFF_CONSISTENCY_THRESHOLD: f64 = 0.9;
 
-/// `char_frequency.setdefault(ch, {})`.
-fn meta_frequency_of(char_frequency: &mut CharFrequency, ch: char) -> &mut MetaFrequency {
-    let idx = char_frequency
-        .iter()
-        .position(|(c, _)| *c == ch)
-        .unwrap_or_else(|| {
-            char_frequency.push((ch, MetaFrequency::new()));
-            char_frequency.len() - 1
-        });
-    &mut char_frequency[idx].1
+/// `char_frequency`: fixed-order table for code points `0..127` (`SNIFF_ASCII`).
+struct CharFrequency {
+    per_ascii: [MetaFrequency; SNIFF_ASCII_END],
+}
+
+impl CharFrequency {
+    fn new() -> Self {
+        Self {
+            per_ascii: std::array::from_fn(|_| MetaFrequency::default()),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (char, &[(usize, usize)])> {
+        self.per_ascii
+            .iter()
+            .enumerate()
+            .map(|(b, meta)| (char::from(b as u8), meta.as_slice()))
+    }
 }
 
 /// Mirrors `_count_char_frequencies`: adds each line's count of every scanned
-/// char, zeros included, to `char_frequency[char][count]`.
+/// char (`0..127`), zeros included, to `char_frequency[char][count]`.
+///
+/// Counts all 127 ASCII code points in a single byte pass over each line
+/// (bytes `< 127` in UTF-8 are always exact single-byte ASCII characters),
+/// avoiding 127 full rescans of every sample line.
 fn count_char_frequencies(lines: &[&str], char_frequency: &mut CharFrequency) {
     for line in lines {
-        for ch in (0..SNIFF_ASCII_END).map(char::from) {
-            let freq = line.matches(ch).count();
-            let meta = meta_frequency_of(char_frequency, ch);
-            match meta.iter_mut().find(|(f, _)| *f == freq) {
-                Some((_, count)) => *count += 1,
-                None => meta.push((freq, 1)),
+        let mut line_counts = [0usize; SNIFF_ASCII_END];
+        for &b in line.as_bytes() {
+            if (b as usize) < SNIFF_ASCII_END {
+                line_counts[b as usize] += 1;
             }
+        }
+        for (b, &freq) in line_counts.iter().enumerate() {
+            char_frequency.per_ascii[b].bump(freq);
         }
     }
 }
@@ -527,10 +573,10 @@ fn char_mode(meta: &[(usize, usize)]) -> Option<Mode> {
 }
 
 /// Mirrors `_char_modes`: every occurring char's mode, in insertion order.
-fn char_modes(char_frequency: &[(char, MetaFrequency)]) -> Vec<(char, Mode)> {
+fn char_modes(char_frequency: &CharFrequency) -> Vec<(char, Mode)> {
     char_frequency
         .iter()
-        .filter_map(|(ch, meta)| char_mode(meta).map(|mode| (*ch, mode)))
+        .filter_map(|(ch, meta)| char_mode(meta).map(|mode| (ch, mode)))
         .collect()
 }
 
@@ -1039,19 +1085,15 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_lines_stay_within_fancy_regex_runtime_limits() {
-        // #381: Patterns 2-4 delegate to `regex-automata` (no backtracking),
+    fn adversarial_lines_complete_in_linear_time_with_regex() {
+        // #381 / RUST-L2: Patterns 2-4 use the non-backtracking `regex` crate,
         // and Pattern 1 + `has_doubled_quote` are direct O(n) scanners, so even
-        // 1.2M-char adversarial lines (past fancy-regex's old 1M limit/stack)
-        // complete with zero errors.
+        // 1.2M-char adversarial lines complete cleanly in linear time.
         const LINE_CHARS: usize = 1_200_000;
-        let mut failures = Vec::new();
-        for (name, line) in adversarial_lines(LINE_CHARS) {
+        for (_name, line) in adversarial_lines(LINE_CHARS) {
             let _ = tally_pattern_1(&line, None);
-            for (idx, (regexp, _)) in COMPILED_QUOTE_PATTERNS_2_TO_4.iter().enumerate() {
-                if let Some(err) = regexp.captures_iter(&line).find_map(Result::err) {
-                    failures.push(format!("{name}: quote pattern {}: {err}", idx + 2));
-                }
+            for (regexp, _) in COMPILED_QUOTE_PATTERNS_2_TO_4.iter() {
+                let _ = regexp.captures_iter(&line).count();
             }
             for quote in ["\"", "'"] {
                 for delim in [",", " "] {
@@ -1059,27 +1101,32 @@ mod tests {
                 }
             }
         }
-        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]
-    fn compiled_patterns_do_not_use_backtracking_engine() {
-        // Recompiling with backtrack_limit(1) proves every regex in this module
-        // runs on fancy-regex's `regex-automata` Wrap path (which ignores the
-        // backtrack limit completely).
-        let probe = format!("a,b\n1,\"{}\n", "a".repeat(10_000));
-        for (idx, (regexp, _)) in COMPILED_QUOTE_PATTERNS_2_TO_4.iter().enumerate() {
-            let strict = fancy_regex::RegexBuilder::new(regexp.as_str())
-                .backtrack_limit(1)
-                .build()
-                .expect("pattern compiles");
-            let err = strict.captures_iter(&probe).find_map(Result::err);
-            assert!(
-                err.is_none(),
-                "pattern {} unexpectedly backtracked: {err:?}",
-                idx + 2
-            );
+    fn adversarial_many_distinct_unicode_quote_delims_scale_linearly() {
+        // RUST-H1: thousands of distinct non-ASCII delimiter matches must not
+        // degrade O(M^2) in `OrderedCounter::bump_str`.
+        let mut sample = String::new();
+        for cp in 0x2200u32..(0x2200u32 + 10_000) {
+            if let Some(ch) = char::from_u32(cp) {
+                if is_delim_char(ch) {
+                    sample.push(ch);
+                    sample.push_str("\"x\"");
+                    sample.push(ch);
+                }
+            }
         }
+        // Add 2 matches of '§' so it clearly wins.
+        sample.push_str("§\"a\"§§\"b\"§");
+        let start = std::time::Instant::now();
+        let d = sniff(&sample, None).expect("expected sniffed dialect");
+        assert_eq!(d.delimiter, "§");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "sniff took {:?} on 10k distinct Unicode quote delimiters",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -1087,7 +1134,7 @@ mod tests {
         for byte in 0u8..128 {
             let ch = char::from(byte);
             let s = ch.to_string();
-            let regex_match = NON_ASCII_DELIM_CHAR.is_match(&s).expect("regex matches");
+            let regex_match = NON_ASCII_DELIM_CHAR.is_match(&s);
             assert_eq!(
                 is_delim_char(ch),
                 regex_match,
@@ -1110,20 +1157,20 @@ mod tests {
         // At index 1: ' ' + "" + "a" + ' ' matches.
         let tally = tally_pattern_1(", \"a\" ; \"b\" ;", None);
         assert_eq!(tally.matches, 2);
-        assert_eq!(tally.delims, vec![(" ".to_string(), 2)]);
+        assert_eq!(tally.delims.as_slice(), &[(" ".to_string(), 2)]);
         assert_eq!(tally.spaces, 0);
 
         // Space as delimiter WITH skipinitialspace (`  "a" `).
         let tally = tally_pattern_1("  \"a\" ", None);
         assert_eq!(tally.matches, 1);
-        assert_eq!(tally.delims, vec![(" ".to_string(), 1)]);
+        assert_eq!(tally.delims.as_slice(), &[(" ".to_string(), 1)]);
         assert_eq!(tally.spaces, 1);
 
         // Multi-byte UTF-8 delimiter (§).
         let tally = tally_pattern_1("a§\"x\"\"y\"§b", None);
         assert_eq!(tally.matches, 1);
-        assert_eq!(tally.delims, vec![("§".to_string(), 1)]);
-        assert_eq!(tally.quotes, vec![("\"".to_string(), 1)]);
+        assert_eq!(tally.delims.as_slice(), &[("§".to_string(), 1)]);
+        assert_eq!(tally.quotes.as_slice(), &[("\"".to_string(), 1)]);
     }
 
     #[test]
@@ -1269,50 +1316,43 @@ mod tests {
         let mut char_frequency = CharFrequency::new();
         count_char_frequencies(&["a,b", "c"], &mut char_frequency);
         // Code points 0..=126 in order; DEL (127) is never scanned.
-        let chars: Vec<char> = char_frequency.iter().map(|(ch, _)| *ch).collect();
+        let chars: Vec<char> = char_frequency.iter().map(|(ch, _)| ch).collect();
         let want: Vec<char> = (0u8..127).map(char::from).collect();
         assert_eq!(chars, want);
-        let meta = |ch: char| {
-            char_frequency
-                .iter()
-                .find(|(c, _)| *c == ch)
-                .map(|(_, meta)| meta.clone())
-        };
-        assert_eq!(meta(','), Some(vec![(1, 1), (0, 1)]));
-        assert_eq!(meta('c'), Some(vec![(0, 1), (1, 1)]));
-        assert_eq!(meta('z'), Some(vec![(0, 2)]));
+        let meta = |ch: char| char_frequency.per_ascii[ch as usize].as_slice().to_vec();
+        assert_eq!(meta(','), vec![(1, 1), (0, 1)]);
+        assert_eq!(meta('c'), vec![(0, 1), (1, 1)]);
+        assert_eq!(meta('z'), vec![(0, 2)]);
         // Accumulates across calls (one call per chunk).
         count_char_frequencies(&["x,y"], &mut char_frequency);
-        let meta = |ch: char| {
-            char_frequency
-                .iter()
-                .find(|(c, _)| *c == ch)
-                .map(|(_, meta)| meta.clone())
-        };
-        assert_eq!(meta(','), Some(vec![(1, 2), (0, 1)]));
-        assert_eq!(meta('x'), Some(vec![(0, 2), (1, 1)]));
+        let meta = |ch: char| char_frequency.per_ascii[ch as usize].as_slice().to_vec();
+        assert_eq!(meta(','), vec![(1, 2), (0, 1)]);
+        assert_eq!(meta('x'), vec![(0, 2), (1, 1)]);
     }
 
     #[test]
     fn char_modes_keeps_the_first_of_tied_frequencies() {
         // `max(items, key=count)` keeps the first; others are subtracted.
-        let three_way = vec![(';', vec![(1, 1), (2, 1), (3, 1)])];
-        assert_eq!(char_modes(&three_way), vec![(';', mode(1, -1))]);
-        let two_way = vec![('x', vec![(2, 3), (5, 3), (1, 1)])];
-        assert_eq!(char_modes(&two_way), vec![('x', mode(2, -1))]);
+        assert_eq!(char_mode(&[(1, 1), (2, 1), (3, 1)]), Some(mode(1, -1)));
+        assert_eq!(char_mode(&[(2, 3), (5, 3), (1, 1)]), Some(mode(2, -1)));
     }
 
     #[test]
     fn char_modes_skips_absent_chars_and_keeps_insertion_order() {
-        let char_frequency = vec![
-            ('a', vec![(0, 4)]),
-            ('|', vec![(2, 4)]),
-            (',', vec![(0, 1), (1, 9)]),
-        ];
-        assert_eq!(
-            char_modes(&char_frequency),
-            vec![('|', mode(2, 4)), (',', mode(1, 8))]
-        );
+        let mut char_frequency = CharFrequency::new();
+        count_char_frequencies(&["||||", "||||", "||||", "||||"], &mut char_frequency);
+        // Add ',' on 9 rows and absent on 1 row in a separate table check:
+        let mut cf2 = CharFrequency::new();
+        for freq in [0, 1, 1, 1, 1, 1, 1, 1, 1, 1] {
+            cf2.per_ascii[b',' as usize].bump(freq);
+        }
+        for _ in 0..4 {
+            cf2.per_ascii[b'|' as usize].bump(2);
+            cf2.per_ascii[b'a' as usize].bump(0);
+        }
+        // Only chars with non-zero occurrences appear, in code-point order (',' < '|').
+        assert_eq!(char_modes(&cf2), vec![(',', mode(1, 8)), ('|', mode(2, 4))]);
+        assert_eq!(char_modes(&char_frequency), vec![('|', mode(4, 4))]);
     }
 
     #[test]

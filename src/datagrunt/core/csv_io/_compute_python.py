@@ -521,13 +521,18 @@ def _normalize_single(name: str) -> str:
 
 def _make_unique(columns_list: list[str]) -> list[str]:
     emitted: set[str] = set()
+    next_suffix: dict[str, int] = {}
     unique_names: list[str] = []
     for name in columns_list:
-        candidate = name
-        suffix = 0
-        while candidate in emitted:
-            suffix += 1
+        if name not in emitted:
+            candidate = name
+        else:
+            suffix = next_suffix.get(name, 1)
             candidate = f"{name}_{suffix}"
+            while candidate in emitted:
+                suffix += 1
+                candidate = f"{name}_{suffix}"
+            next_suffix[name] = suffix + 1
         emitted.add(candidate)
         unique_names.append(candidate)
     return unique_names
