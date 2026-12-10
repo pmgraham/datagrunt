@@ -2,7 +2,14 @@
 
 # standard library
 import logging
+import os
 import re
+import secrets
+import shutil
+import tempfile
+import warnings
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
 
@@ -17,23 +24,43 @@ from datagrunt.core.csv_io import (
     _check_csv_ragged_and_warn,
     _count_leading_physical_lines_before_header,
 )
-from datagrunt.core.file_io.fileproperties import database_table_name_for_path
+from datagrunt.core.file_io._safe_write import validate_export_filename
+from datagrunt.core.file_io.fileproperties import database_table_name_for_path, validate_regular_file
 
 logger = logging.getLogger(__name__)
 
 # Implicit DuckDB disk/network side effects turned off on private in-memory
 # connections (mirrors datagrunt.pdf._database.private_connection).
-_DUCKDB_WRITES_OFF = ("SET temp_directory=''", "SET autoinstall_known_extensions=false")
-_DUCKDB_WRITE_SETTINGS = "SELECT current_setting('temp_directory'), current_setting('autoinstall_known_extensions')"
-_DUCKDB_WRITES_OFF_REPORTED = [("", False)]
+_DUCKDB_WRITES_OFF = (
+    "SET temp_directory=''",
+    "SET autoinstall_known_extensions=false",
+    "SET autoload_known_extensions=false",
+    "SET allow_community_extensions=false",
+    "SET allow_persistent_secrets=false",
+)
+_DUCKDB_WRITE_SETTINGS = (
+    "SELECT current_setting('temp_directory'), "
+    "current_setting('autoinstall_known_extensions'), "
+    "current_setting('autoload_known_extensions'), "
+    "current_setting('allow_community_extensions'), "
+    "current_setting('allow_persistent_secrets')"
+)
+_DUCKDB_WRITES_OFF_REPORTED = [("", False, False, False, False)]
+_DUCKDB_GLOB_CHARS = frozenset("*?[]")
 
 
-def private_in_memory_connection():
-    """Return a private in-memory DuckDB connection with disk spill and extension auto-install disabled.
+def private_in_memory_connection(*, disable_external_access: bool = False, lock_configuration: bool = False):
+    """Return a private in-memory DuckDB connection with disk spill, extension loading, and persistent secrets disabled.
+
+    Args:
+        disable_external_access: When ``True``, also disable filesystem and
+            network access (``SET enable_external_access=false``).
+        lock_configuration: When ``True``, prevent subsequent ``SET`` statements
+            from weakening settings (``SET lock_configuration=true``).
 
     Raises:
-        RuntimeError: If DuckDB does not report ``temp_directory`` empty and
-            ``autoinstall_known_extensions`` false after applying settings.
+        RuntimeError: If DuckDB does not report the expected hardened settings
+            after applying configuration statements.
     """
     conn = duckdb.connect(":memory:")
     try:
@@ -41,23 +68,47 @@ def private_in_memory_connection():
             conn.execute(statement)
         reported = conn.sql(_DUCKDB_WRITE_SETTINGS).fetchall()
         if reported != _DUCKDB_WRITES_OFF_REPORTED:
-            raise RuntimeError(
-                f"DuckDB reports (temp_directory, autoinstall_known_extensions) {reported!r} "
-                f"after {'; '.join(_DUCKDB_WRITES_OFF)}"
-            )
+            raise RuntimeError(f"DuckDB reports hardened settings {reported!r} after {'; '.join(_DUCKDB_WRITES_OFF)}")
+        if disable_external_access:
+            conn.execute("SET enable_external_access=false")
+            if conn.sql("SELECT current_setting('enable_external_access')").fetchall() != [(False,)]:
+                raise RuntimeError("DuckDB failed to disable enable_external_access")
+        if lock_configuration:
+            conn.execute("SET lock_configuration=true")
+            if conn.sql("SELECT current_setting('lock_configuration')").fetchall() != [(True,)]:
+                raise RuntimeError("DuckDB failed to lock configuration")
     except BaseException:
         conn.close()
         raise
     return conn
 
 
+def _confined_read_connection(allowed_paths: Sequence[Path]):
+    """Return a locked-down DuckDB connection permitted to read only ``allowed_paths``."""
+    conn = private_in_memory_connection()
+    try:
+        escaped_list = ", ".join("'" + p.as_posix().replace("'", "''") + "'" for p in allowed_paths)
+        conn.execute(f"SET allowed_paths=[{escaped_list}]")
+        conn.execute("SET enable_external_access=false")
+        conn.execute("SET lock_configuration=true")
+        locked = conn.sql(
+            "SELECT current_setting('enable_external_access'), current_setting('lock_configuration')"
+        ).fetchall()
+        if locked != [(False, True)]:
+            raise RuntimeError(f"DuckDB failed to confine read connection: {locked!r}")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _has_glob_chars(text: str) -> bool:
+    """Return True if ``text`` contains any DuckDB glob wildcard metacharacter."""
+    return any(ch in _DUCKDB_GLOB_CHARS for ch in text)
+
+
 class DuckDBQueries:
     """Class to store DuckDB database queries and query strings."""
-
-    # Process-wide guard: the spatial extension only needs INSTALL once per
-    # process (it persists to the on-disk extension directory). Each new
-    # connection still LOADs it, but redundant INSTALLs are skipped.
-    _spatial_installed = False
 
     def __init__(self, filepath, lenient=False):
         """
@@ -85,6 +136,9 @@ class DuckDBQueries:
         # then True/False for normalize_columns) so create_table can reuse the
         # table for matching calls and re-import only when the mode changes.
         self._imported_normalize_columns = None
+        # Scoped literal path used during confined read_csv sessions so paths
+        # with glob metacharacters (*, ?, [..]) never expand sibling files.
+        self._import_path_override: Path | None = None
 
     @property
     def _escaped_filepath_literal(self):
@@ -92,10 +146,72 @@ class DuckDBQueries:
 
         DuckDB string literals are single-quoted, so a path containing an
         apostrophe (e.g. ``o'hara.csv``) must double the quote to avoid
-        producing broken SQL. Built once and reused by every import/export
-        query that interpolates the path.
+        producing broken SQL. Refuses direct SQL interpolation of filenames
+        containing glob metacharacters outside a confined literal session.
         """
+        if self._import_path_override is not None:
+            return self._import_path_override.as_posix().replace("'", "''")
+        if _has_glob_chars(self.filepath.name):
+            raise ValueError(
+                f"Refusing to interpolate glob metacharacters in filename {self.filepath.name!r} "
+                "into SQL read_csv; use create_table() or sample_dataframe()."
+            )
         return Path(self.filepath).as_posix().replace("'", "''")
+
+    @contextmanager
+    def _literal_import_session(self) -> Iterator[list[Path]]:
+        """Yield allowed paths for a confined DuckDB ``read_csv`` session.
+
+        When the resolved path contains DuckDB glob metacharacters (``*``,
+        ``?``, ``[``, ``]``), binds a short-lived literal link inside a private
+        ``0o700`` temporary directory so DuckDB opens only that exact regular
+        file and never glob-expands sibling files.
+        """
+        validate_regular_file(self.filepath)
+        resolved = self.filepath.resolve()
+        prev_override = self._import_path_override
+        if not _has_glob_chars(resolved.as_posix()):
+            self._import_path_override = resolved
+            try:
+                yield [resolved]
+            finally:
+                self._import_path_override = prev_override
+            return
+
+        with tempfile.TemporaryDirectory(prefix="dg_csv_lit_") as tmpdir:
+            link = Path(tmpdir) / "input.csv"
+            try:
+                os.symlink(resolved, link)
+            except OSError:
+                try:
+                    os.link(resolved, link)
+                except OSError:
+                    shutil.copyfile(resolved, link)
+            allowed = [link, resolved]
+            self._import_path_override = link
+            try:
+                yield allowed
+            finally:
+                self._import_path_override = prev_override
+
+    def _import_into_connection(self) -> None:
+        """Import the CSV through a confined DuckDB session and load into ``self.connection``."""
+        with self._literal_import_session() as allowed:
+            import_sql = self.import_csv_query()
+            confined = _confined_read_connection(allowed)
+            tmp_view = f"__dg_import_{secrets.token_hex(6)}"
+            try:
+                confined.sql(import_sql)
+                batch_reader = confined.sql(f"SELECT * FROM {self.database_table_name}").arrow()
+                self.connection.register(tmp_view, batch_reader)
+                try:
+                    self.connection.sql(
+                        f"CREATE OR REPLACE TABLE {self.database_table_name} AS SELECT * FROM {tmp_view}"
+                    )
+                finally:
+                    self.connection.unregister(tmp_view)
+            finally:
+                confined.close()
 
     @property
     def connection(self):
@@ -129,18 +245,21 @@ class DuckDBQueries:
         return max(_count_leading_physical_lines_before_header(self.filepath) - 1, 0)
 
     def load_spatial_extension(self, connection):
-        """Ensure DuckDB's spatial extension is available on ``connection``.
+        """Deprecated and disabled: remote DuckDB extension installs are forbidden.
 
-        INSTALL runs at most once per process (the extension persists on disk);
-        LOAD runs on every call because each export opens a fresh connection.
+        Excel exports use local XlsxWriter via ``write_excel()``.
         """
-        if not DuckDBQueries._spatial_installed:
-            connection.execute("INSTALL spatial;")
-        connection.execute("LOAD spatial;")
-        # Only mark installed after LOAD succeeds: if INSTALL succeeds but LOAD
-        # then fails, the flag must stay False so the next connection retries
-        # rather than LOADing an extension that never actually installed.
-        DuckDBQueries._spatial_installed = True
+        del connection
+        warnings.warn(
+            "DuckDBQueries.load_spatial_extension() is deprecated and disabled; "
+            "Excel exports use local XlsxWriter via write_excel().",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        raise RuntimeError(
+            "DuckDBQueries.load_spatial_extension() is disabled for security: "
+            "installing remote DuckDB extensions over the network is not permitted."
+        )
 
     @cached_property
     def delimiter(self):
@@ -271,33 +390,13 @@ class DuckDBQueries:
         return database_table_name_for_path(self.filepath)
 
     def set_export_filename(self, default_filename, export_filename=None):
-        """Return the export filename if explicitly provided, else the default.
+        """Return the validated local export filename if explicitly provided, else the default.
 
-        Raises ``ValueError`` when ``export_filename`` is provided but is an
-        empty or whitespace-only string — callers almost certainly passed a
-        bug rather than intending to write to a file named ``""``.
-
-        Args:
-            default_filename (str): Fallback filename used when ``export_filename``
-                is ``None``.
-            export_filename (str or None): The caller-supplied filename. ``None``
-                means "use the default"; a non-``None`` value is validated.
-
-        Returns:
-            str: The resolved export filename.
-
-        Raises:
-            ValueError: If ``export_filename`` is a non-``None`` empty or
-                whitespace-only string.
+        Raises ``ValueError`` when ``export_filename`` is empty/whitespace-only,
+        contains NUL bytes, uses a URI scheme (e.g. ``s3://``, ``https://``), or
+        does not name a file.
         """
-        if export_filename is not None:
-            if not export_filename.strip():
-                raise ValueError(
-                    f"export_filename must not be empty or whitespace-only; "
-                    f"got {export_filename!r}. Pass None to use the default."
-                )
-            return export_filename
-        return default_filename
+        return validate_export_filename(default_filename, export_filename, param_name="export_filename")
 
     def import_csv_query(self):
         """Query to import a CSV file into a DuckDB table.
@@ -452,8 +551,8 @@ class DuckDBQueries:
         Returns:
             str: The SQL query to export the table to a CSV file.
         """
-        filename = self._escape_sql_literal(filename)
-        return f"COPY {self.database_table_name} TO '{filename}' (HEADER, DELIMITER ',');"  # noqa: E501
+        filename = self._escape_sql_literal(validate_export_filename(filename, filename, param_name="filename"))
+        return f"COPY {self.database_table_name} TO '{filename}' (FORMAT CSV, HEADER, DELIMITER ',');"  # noqa: E501
 
     def export_excel_query(self, filename):
         """
@@ -465,9 +564,7 @@ class DuckDBQueries:
         Returns:
             str: The SQL query to export the table to an Excel file.
         """
-        filename = self._escape_sql_literal(filename)
-        # Spatial DDL is handled separately via load_spatial_extension() so the
-        # extension is INSTALLed at most once per process; this is a pure COPY.
+        filename = self._escape_sql_literal(validate_export_filename(filename, filename, param_name="filename"))
         return f"""
             COPY (SELECT * FROM {self.database_table_name})
             TO '{filename}'(FORMAT GDAL, DRIVER 'xlsx')
@@ -483,8 +580,8 @@ class DuckDBQueries:
         Returns:
             str: The SQL query to export the table to a JSON file.
         """
-        filename = self._escape_sql_literal(filename)
-        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}' (ARRAY true)"  # noqa: E501
+        filename = self._escape_sql_literal(validate_export_filename(filename, filename, param_name="filename"))
+        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}' (FORMAT JSON, ARRAY true)"  # noqa: E501
 
     def export_json_newline_delimited_query(self, filename):
         """
@@ -497,8 +594,8 @@ class DuckDBQueries:
             str: The SQL query to export the table to a JSON file with newline
             delimited.
         """
-        filename = self._escape_sql_literal(filename)
-        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}'"  # noqa: E501
+        filename = self._escape_sql_literal(validate_export_filename(filename, filename, param_name="filename"))
+        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}' (FORMAT JSON)"  # noqa: E501
 
     def export_parquet_query(self, filename):
         """
@@ -510,8 +607,8 @@ class DuckDBQueries:
         Returns:
             str: The SQL query to export the table to a Parquet file.
         """
-        filename = self._escape_sql_literal(filename)
-        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}'(FORMAT PARQUET)"  # noqa: E501
+        filename = self._escape_sql_literal(validate_export_filename(filename, filename, param_name="filename"))
+        return f"COPY (SELECT * FROM {self.database_table_name}) TO '{filename}' (FORMAT PARQUET)"  # noqa: E501
 
     def update_and_normalize_column_names(self):
         """Query to update column names in a DuckDB table.
@@ -531,7 +628,7 @@ class DuckDBQueries:
         CatalogException. Projecting every column to its new name in one
         ``CREATE OR REPLACE TABLE ... AS SELECT`` avoids any intermediate state.
         """
-        self.connection.sql(self.import_csv_query())
+        self._import_into_connection()
         table_columns = self.connection.sql(f"SELECT * FROM {self.database_table_name} LIMIT 0").columns
         normalizer = CSVColumnNameNormalizer(self.filepath, columns=table_columns)
         # The normalizer guarantees the new names are unique among themselves,
@@ -590,17 +687,18 @@ class DuckDBQueries:
             if normalize_columns:
                 self.update_and_normalize_column_names()
             else:
-                self.connection.sql(self.import_csv_query())
+                self._import_into_connection()
             self._imported_normalize_columns = normalize_columns
         return self.connection.sql(self.select_from_duckdb_table())
 
     def sample_dataframe(self, limit, normalize_columns=False):
         """Return the first ``limit`` rows of the CSV as a Polars DataFrame.
 
-        Streams the rows via :meth:`sample_csv_query` rather than importing the
-        full file into a table, so memory and time stay bounded by the sample
-        size instead of the file size. Column normalization is applied to the
-        small result frame, matching the headers a full import would produce.
+        Streams the rows via :meth:`sample_csv_query` inside a confined DuckDB
+        connection rather than importing the full file into a table, so memory
+        and time stay bounded by the sample size and sibling files cannot be
+        glob-expanded. Column normalization is applied to the small result
+        frame, matching the headers a full import would produce.
 
         Args:
             limit (int): The maximum number of rows to return.
@@ -611,7 +709,13 @@ class DuckDBQueries:
         """
         if self.lenient:
             _check_csv_ragged_and_warn(self.filepath, self.delimiter)
-        dataframe = self.connection.sql(self.sample_csv_query(limit)).pl()
+        with self._literal_import_session() as allowed:
+            sample_sql = self.sample_csv_query(limit)
+            confined = _confined_read_connection(allowed)
+            try:
+                dataframe = confined.sql(sample_sql).pl()
+            finally:
+                confined.close()
         if normalize_columns:
             dataframe = self._normalize_dataframe_columns(dataframe)
         return dataframe

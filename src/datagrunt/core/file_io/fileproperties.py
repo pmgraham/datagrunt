@@ -3,11 +3,35 @@
 # standard library
 import codecs
 import hashlib
+import os
 import re
+import stat
 from functools import cached_property
 from pathlib import Path
 
 DEFAULT_ENCODING = "utf-8-sig"
+
+
+def validate_regular_file(filepath: str | Path, *, missing_message: str | None = None) -> os.stat_result:
+    """Validate that ``filepath`` exists and resolves to a regular file.
+
+    Rejects missing paths, directories, FIFOs, sockets, and device nodes
+    (such as ``/dev/zero``) before any reader attempts to open them.
+
+    Raises:
+        FileNotFoundError: If the path does not exist.
+        ValueError: If the path is a directory or non-regular special file.
+    """
+    path = Path(filepath)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        raise FileNotFoundError(missing_message or f"No such file: '{path}'") from None
+    if stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"'{path}' is a directory, not a file")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"'{path}' is not a regular file")
+    return st
 
 
 def database_table_name_for_path(filepath: str | Path) -> str:
@@ -241,16 +265,13 @@ class FileProperties:
         self.size_in_tb = self._stats.size_in_tb
 
     def _validate_path(self) -> None:
-        """Validate the path points to an existing file.
+        """Validate the path points to an existing regular file.
 
         Raises:
             FileNotFoundError: If the path does not exist.
-            ValueError: If the path is a directory rather than a file.
+            ValueError: If the path is a directory or non-regular special file.
         """
-        if not self.filepath.exists():
-            raise FileNotFoundError(f"No such file: '{self.filepath}'")
-        if self.filepath.is_dir():
-            raise ValueError(f"'{self.filepath}' is a directory, not a file")
+        validate_regular_file(self.filepath)
 
     @cached_property
     def is_structured(self):

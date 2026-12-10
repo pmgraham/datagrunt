@@ -17,6 +17,7 @@ from datagrunt.core.csv_io.engines import (
     CSVWriterPolarsEngine,
     CSVWriterPyArrowEngine,
 )
+from datagrunt.core.file_io.fileproperties import validate_regular_file
 
 
 class CSVEngineFactory:
@@ -56,8 +57,7 @@ class CSVEngineFactory:
         self.engine = engine.lower().replace(" ", "")
         self.lenient = lenient
         self.normalize_columns = normalize_columns
-        if not self.filepath.exists():
-            raise FileNotFoundError(f"CSV file not found: {self.filepath}")
+        validate_regular_file(self.filepath, missing_message=f"CSV file not found: {self.filepath}")
         self.validate_engine(self.engine)
 
     @staticmethod

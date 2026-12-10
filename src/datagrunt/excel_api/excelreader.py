@@ -8,7 +8,11 @@ import polars as pl
 import pyarrow as pa
 
 # local libraries
-from datagrunt.core.excel_io.engines import ExcelEngineProperties, resolve_sample_rows
+from datagrunt.core.excel_io.engines import (
+    DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    ExcelEngineProperties,
+    resolve_sample_rows,
+)
 from datagrunt.excel_api._engine_backed import _ExcelEngineBacked
 
 
@@ -17,7 +21,14 @@ class ExcelReader(_ExcelEngineBacked):
 
     _engine_role = "reader"
 
-    def __init__(self, filepath: str | Path, normalize_columns: bool = False, **read_options) -> None:
+    def __init__(
+        self,
+        filepath: str | Path,
+        normalize_columns: bool = False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ) -> None:
         """Initialize the Excel Reader.
 
         Args:
@@ -25,12 +36,19 @@ class ExcelReader(_ExcelEngineBacked):
             normalize_columns (bool): Normalize column names for every
                 operation on this reader. A per-call ``normalize_columns``
                 argument overrides it.
+            max_uncompressed_bytes (int or None): Maximum uncompressed archive
+                budget in bytes (``None`` disables the check).
             **read_options: Polars ``read_excel`` options applied to every read
                 (e.g. ``has_header=False``, ``read_options={"skip_rows": 2,
                 "n_rows": 100}``). Per-call options override these. The reserved
                 keys ``source``, ``sheet_id``, ``sheet_name`` are not allowed.
         """
-        super().__init__(filepath, normalize_columns=normalize_columns, **read_options)
+        super().__init__(
+            filepath,
+            normalize_columns=normalize_columns,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            **read_options,
+        )
 
     @property
     def db_table(self) -> str:

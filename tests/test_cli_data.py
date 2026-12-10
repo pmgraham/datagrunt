@@ -593,3 +593,188 @@ def test_vertex_auth_google_auth_success_and_default_creds_fallback(monkeypatch:
 
     fake_auth_mod.default = _no_adc  # type: ignore[attr-defined]
     assert vertex_auth._build_google_auth_token_source() is None
+
+
+# ---------------------------------------------------------------------------
+# PR 2 CLI security hardening (CLI-M1)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_human_renderers_strip_ansi_osc_and_control_chars(tmp_path: Path) -> None:
+    ansi_col = "Name\x1b[31mRED\x1b[0m"
+    osc_val = "ok\x1b]0;pwned\x07\rFAKE\x9b31m\u202ebidi\x00"
+    rendered_table = cli_data._render_table([ansi_col], [{ansi_col: osc_val}])
+    assert "\x1b" not in rendered_table
+    assert "\x07" not in rendered_table
+    assert "\r" not in rendered_table
+    assert "\x9b" not in rendered_table
+    assert "\u202e" not in rendered_table
+    assert "\x00" not in rendered_table
+    assert "NameRED" in rendered_table
+
+    info = {
+        "path": "/tmp/evil\x1b[2J.csv",
+        "format": "csv",
+        "delimiter": ",",
+        "sheets": ["Sheet\x1b]0;title\x07"],
+        "selected_sheet": "Sheet\rFake",
+        "columns": ["Col\x1b[31m1\x1b[0m"],
+        "db_table": "tbl_a",
+    }
+    human = cli_data._format_inspect_human(info)
+    assert "\x1b" not in human
+    assert "\x07" not in human
+    assert "\r" not in human
+
+
+def test_cli_schema_loader_requires_py_suffix_for_files(tmp_path: Path) -> None:
+    txt_file = tmp_path / "not_python.txt"
+    marker = tmp_path / "executed.marker"
+    txt_file.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwn')\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\.py"):
+        cli_data._load_schema_class(f"{txt_file}:Model")
+    assert not marker.exists(), "Non-.py file must never be executed by _load_schema_class"
+
+
+def test_cli_resolve_output_path_rejects_empty_dot_dotdot_and_uri() -> None:
+    for bad in ("", "   ", ".", "..", "sub/..", "sub/.", "out\x00.txt", "s3://bucket/out.csv"):
+        with pytest.raises(ValueError):
+            cli_data._resolve_output_path(bad)
+
+
+def test_cli_write_output_overwrite_false_is_race_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "out.txt"
+    real_link = os.link
+
+    def _race_link(src: Any, dst: Any) -> None:
+        # Simulate another process creating target right before atomic publish
+        Path(dst).write_text("CONCURRENT", encoding="utf-8")
+        real_link(src, dst)
+
+    if hasattr(os, "link"):
+        monkeypatch.setattr(os, "link", _race_link)
+        with pytest.raises(ValueError, match="already exists"):
+            cli_data._write_output("NEW", out_path=str(target), out_stream=io.StringIO(), overwrite=False)
+        assert target.read_text(encoding="utf-8") == "CONCURRENT"
+
+
+def test_cli_query_bounds_stdin_sql_size(tmp_path: Path) -> None:
+    pq_p = _make_parquet(tmp_path)
+    huge_sql = "SELECT 1 -- " + ("x" * (1024 * 1024 + 100))
+    err = io.StringIO()
+    rc = main(["query", str(pq_p), "-"], stdin=io.StringIO(huge_sql), stdout=io.StringIO(), stderr=err)
+    assert rc == 2
+    assert "maximum" in err.getvalue().lower() or "size" in err.getvalue().lower()
+
+
+def test_cli_rationalize_enforces_overwrite_and_cache_dir_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema_py = tmp_path / "s.py"
+    schema_py.write_text(
+        "from pydantic import BaseModel\nclass Item(BaseModel):\n    name: str\n",
+        encoding="utf-8",
+    )
+    pdf_p = _make_pdf(tmp_path)
+
+    class _FakeTelemetry:
+        def to_dict(self) -> dict[str, Any]:
+            return {"units": 1}
+
+    class _FakeResult:
+        def __init__(self, rec: Any) -> None:
+            self.records = [rec]
+            self.needs_review: list[Any] = []
+            self.telemetry = _FakeTelemetry()
+
+        def to_jsonl(self, path: str | Path) -> Path:
+            p = Path(path)
+            p.write_text('{"name":"New"}\n', encoding="utf-8")
+            return p
+
+    import datagrunt
+
+    called = {"n": 0}
+
+    def _fake_rat(_target: Any, *, schema: Any, **_kwargs: Any) -> _FakeResult:
+        called["n"] += 1
+        return _FakeResult(schema(name="New"))
+
+    monkeypatch.setattr(datagrunt, "rationalize", _fake_rat)
+
+    # 1. Existing output refused without --overwrite (and must fail BEFORE calling rationalize)
+    existing = tmp_path / "existing.jsonl"
+    existing.write_text('{"name":"Old"}\n', encoding="utf-8")
+    err1 = io.StringIO()
+    rc1 = main(
+        [
+            "rationalize",
+            str(pdf_p),
+            "--schema",
+            f"{schema_py}:Item",
+            "--prompt",
+            "Extract",
+            "--model",
+            "openai:gpt-4o",
+            "-o",
+            str(existing),
+        ],
+        stdout=io.StringIO(),
+        stderr=err1,
+    )
+    assert rc1 == 1
+    assert "overwrite" in err1.getvalue().lower()
+    assert existing.read_text(encoding="utf-8") == '{"name":"Old"}\n'
+    assert called["n"] == 0
+
+    # 2. --overwrite succeeds and replaces existing file
+    rc2 = main(
+        [
+            "rationalize",
+            str(pdf_p),
+            "--schema",
+            f"{schema_py}:Item",
+            "--prompt",
+            "Extract",
+            "--model",
+            "openai:gpt-4o",
+            "-o",
+            str(existing),
+            "--overwrite",
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc2 == 0
+    assert existing.read_text(encoding="utf-8") == '{"name":"New"}\n'
+    assert called["n"] == 1
+
+    # 3. Symlink --cache-dir refused before calling rationalize
+    if os.name == "posix":
+        real_dir = tmp_path / "real_cache"
+        real_dir.mkdir()
+        link_cache = tmp_path / "link_cache"
+        link_cache.symlink_to(real_dir)
+        err3 = io.StringIO()
+        rc3 = main(
+            [
+                "rationalize",
+                str(pdf_p),
+                "--schema",
+                f"{schema_py}:Item",
+                "--prompt",
+                "Extract",
+                "--model",
+                "openai:gpt-4o",
+                "--cache-dir",
+                str(link_cache),
+            ],
+            stdout=io.StringIO(),
+            stderr=err3,
+        )
+        assert rc3 == 1
+        assert "symlink" in err3.getvalue().lower()
+        assert called["n"] == 1

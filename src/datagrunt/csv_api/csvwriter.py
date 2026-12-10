@@ -4,7 +4,9 @@
 from pathlib import Path
 
 # local libraries
-from datagrunt.core import CSVEngineProperties, DuckDBQueries
+from datagrunt.core import CSVEngineProperties
+from datagrunt.core.file_io._safe_write import atomic_write_empty, validate_export_filename
+from datagrunt.core.file_io.fileproperties import database_table_name_for_path
 from datagrunt.csv_api._compat import warn_per_call_normalize
 from datagrunt.csv_api._engine_backed import _CSVEngineBacked
 
@@ -47,8 +49,7 @@ class CSVWriter(_CSVEngineBacked):
             every file this writer exports.
         """
         super().__init__(filepath, engine, lenient=lenient, normalize_columns=normalize_columns)
-        self.queries = DuckDBQueries(self.filepath, lenient=self.lenient)
-        self.db_table = self.queries.database_table_name
+        self.db_table = database_table_name_for_path(self.filepath)
 
     def _write_empty_output(self, default_filename, out_filename=None):
         """Write a truly empty output file for an empty/blank source.
@@ -58,8 +59,8 @@ class CSVWriter(_CSVEngineBacked):
         (polars ``NoDataError`` / pyarrow ``ArrowInvalid``), every engine
         produces an identical 0-byte file.
         """
-        filename = self.queries.set_export_filename(default_filename, out_filename)
-        Path(filename).write_bytes(b"")
+        filename = validate_export_filename(default_filename, out_filename, param_name="out_filename")
+        atomic_write_empty(filename)
 
     def write_csv(self, out_filename: str | None = None, normalize_columns: bool | None = None) -> None:
         """

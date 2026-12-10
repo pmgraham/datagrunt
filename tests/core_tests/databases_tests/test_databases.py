@@ -395,11 +395,8 @@ class TestSpatialExtensionInstallOnce:
         assert "COPY" in sql
         queries.close()
 
-    def test_install_runs_once_load_runs_each_call(self, tmp_path):
-        """INSTALL spatial at most once per process; LOAD on every connection."""
-        # Reset the process-level guard so the assertion is deterministic.
-        DuckDBQueries._spatial_installed = False
-
+    def test_load_spatial_extension_is_deprecated_and_never_executes_install(self, tmp_path):
+        """load_spatial_extension is deprecated and disabled; never runs INSTALL spatial."""
         executed = []
 
         class _FakeConn:
@@ -412,14 +409,11 @@ class TestSpatialExtensionInstallOnce:
         queries = DuckDBQueries(str(csv))
         fake = _FakeConn()
 
-        # Two exports in the same process each get a fresh connection.
-        queries.load_spatial_extension(fake)
-        queries.load_spatial_extension(fake)
+        with pytest.warns(DeprecationWarning, match="load_spatial_extension"):
+            with pytest.raises(RuntimeError, match="disabled"):
+                queries.load_spatial_extension(fake)
 
-        installs = [s for s in executed if s.upper().startswith("INSTALL SPATIAL")]
-        loads = [s for s in executed if s.upper().startswith("LOAD SPATIAL")]
-        assert len(installs) == 1
-        assert len(loads) == 2
+        assert executed == []
 
 
 class TestSetExportFilename:

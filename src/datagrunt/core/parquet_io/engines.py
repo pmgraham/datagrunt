@@ -4,18 +4,75 @@
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Optional
 
 # third party libraries
 import polars as pl
 
 # local libraries
 from datagrunt.core.databases.databases import private_in_memory_connection
+from datagrunt.core.file_io._safe_write import polars_write_atomic, validate_export_filename
 from datagrunt.core.parquet_io.parquetcomponents import (
     ParquetComponents,
     normalize_parquet_columns,
     parquet_table_name,
 )
+
+DEFAULT_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+def _validate_budget(max_uncompressed_bytes: int | None) -> int | None:
+    if max_uncompressed_bytes is None:
+        return None
+    if (
+        isinstance(max_uncompressed_bytes, bool)
+        or not isinstance(max_uncompressed_bytes, int)
+        or max_uncompressed_bytes < 1
+    ):
+        raise ValueError(f"max_uncompressed_bytes must be a positive integer or None, got {max_uncompressed_bytes!r}.")
+    return max_uncompressed_bytes
+
+
+def check_parquet_uncompressed_budget(
+    filepath: Path,
+    max_uncompressed_bytes: int | None,
+    *,
+    n_rows: int | None = None,
+) -> None:
+    """Guard Parquet reads against RLE/dictionary decompression and materialization bombs."""
+    if max_uncompressed_bytes is None:
+        return
+    if filepath.stat().st_size == 0:
+        return
+    import pyarrow.parquet as pq
+
+    try:
+        pf = pq.ParquetFile(filepath)
+    except Exception:  # noqa: BLE001 - let Polars surface corrupt parquet errors cleanly
+        return
+
+    num_cols = max(1, len(pf.schema_arrow))
+    if n_rows is not None and not isinstance(n_rows, bool) and isinstance(n_rows, int) and n_rows >= 0:
+        effective_rows = min(pf.metadata.num_rows, n_rows)
+        needed_uncompressed = 0
+        covered_rows = 0
+        for idx in range(pf.num_row_groups):
+            rg = pf.metadata.row_group(idx)
+            needed_uncompressed += rg.total_byte_size
+            covered_rows += rg.num_rows
+            if covered_rows >= effective_rows:
+                break
+        estimated_materialized = effective_rows * num_cols * 8
+    else:
+        needed_uncompressed = sum(pf.metadata.row_group(i).total_byte_size for i in range(pf.num_row_groups))
+        estimated_materialized = pf.metadata.num_rows * num_cols * 8
+
+    worst = max(needed_uncompressed, estimated_materialized)
+    if worst > max_uncompressed_bytes:
+        raise ValueError(
+            f"Uncompressed/materialized Parquet size ({worst} bytes) "
+            f"exceeds max_uncompressed_bytes budget ({max_uncompressed_bytes} bytes)."
+        )
 
 
 @dataclass
@@ -59,23 +116,17 @@ def _freeze(value):
 
 
 def set_parquet_export_filename(default_filename, export_filename=None):
-    """Return ``export_filename`` if provided (non-blank), else the default.
+    """Return validated ``export_filename`` if provided, else the default.
 
     Raises:
-        ValueError: If ``export_filename`` is a non-``None`` empty/whitespace string.
+        ValueError: If ``export_filename`` is blank, contains NUL bytes, uses
+            a URI scheme, or does not name a file.
     """
-    if export_filename is not None:
-        if not export_filename.strip():
-            raise ValueError(
-                f"out_filename must not be empty or whitespace-only; "
-                f"got {export_filename!r}. Pass None to use the default."
-            )
-        return export_filename
-    return default_filename
+    return validate_export_filename(default_filename, export_filename, param_name="out_filename")
 
 
-# Keys that select the source — controlled by the engine, never the caller.
-_RESERVED_READ_OPTIONS = ("source",)
+# Keys that select the source or glob behavior — controlled by the engine, never the caller.
+_RESERVED_READ_OPTIONS = ("source", "glob")
 
 
 class ParquetReaderEngine:
@@ -90,13 +141,21 @@ class ParquetReaderEngine:
     per-call options merge over them.
     """
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.filepath = Path(filepath)
         self.normalize_columns = normalize_columns
+        self.max_uncompressed_bytes = _validate_budget(max_uncompressed_bytes)
         self._read_options = read_options
         self._components = ParquetComponents(self.filepath)
-        self._frame_cache = {}
-        self._connection = None
+        self._frame_cache: dict[Any, pl.DataFrame] = {}
+        self._connection: Any = None
 
     @cached_property
     def db_table(self):
@@ -109,7 +168,8 @@ class ParquetReaderEngine:
         reserved = [k for k in _RESERVED_READ_OPTIONS if k in merged]
         if reserved:
             raise ValueError(
-                f"The source path is controlled via the constructor; do not pass {reserved} as read options."
+                f"The source path and glob behavior are controlled by the engine; "
+                f"do not pass {reserved} as read options."
             )
         return merged
 
@@ -119,7 +179,12 @@ class ParquetReaderEngine:
         merged_options = self._merge_read_options(read_options)
         key = (resolved_normalize, _freeze(merged_options))
         if key not in self._frame_cache:
-            df = pl.read_parquet(self.filepath, **merged_options)
+            check_parquet_uncompressed_budget(
+                self.filepath,
+                self.max_uncompressed_bytes,
+                n_rows=merged_options.get("n_rows"),
+            )
+            df = pl.read_parquet(self.filepath, glob=False, **merged_options)
             if resolved_normalize:
                 mapping = dict(zip(df.columns, normalize_parquet_columns(df.columns)))
                 df = df.rename(mapping)
@@ -129,12 +194,20 @@ class ParquetReaderEngine:
     def get_sample(self, normalize_columns=None, n_rows=None, **read_options):
         """Return the leading sample rows as a Polars frame.
 
-        ``n_rows`` is the sample size (default 20). It is consumed here, not
-        forwarded to ``read_parquet`` — pass row limits for full reads via
-        ``to_dataframe(n_rows=...)`` instead.
+        Pushes ``n_rows`` down into ``pl.read_parquet`` when the full frame is
+        not already cached, avoiding full materialization for small samples.
         """
         sample_rows = resolve_sample_rows(n_rows, ParquetEngineProperties.dataframe_sample_rows)
-        return self._read_frame(normalize_columns, read_options).head(sample_rows)
+        resolved_normalize = _resolve_normalize(self.normalize_columns, normalize_columns)
+        merged_options = self._merge_read_options(read_options)
+        full_key = (resolved_normalize, _freeze(merged_options))
+        if full_key in self._frame_cache:
+            return self._frame_cache[full_key].head(sample_rows)
+
+        existing_n = merged_options.get("n_rows")
+        effective_n = sample_rows if existing_n is None else min(sample_rows, existing_n)
+        sample_call_options = {**read_options, "n_rows": effective_n}
+        return self._read_frame(normalize_columns, sample_call_options).head(sample_rows)
 
     def to_dataframe(self, normalize_columns=None, **read_options):
         """Return the file as a Polars DataFrame."""
@@ -162,7 +235,7 @@ class ParquetReaderEngine:
         """
         df = self._read_frame(normalize_columns, read_options)
         if self._connection is None:
-            self._connection = private_in_memory_connection()
+            self._connection = private_in_memory_connection(disable_external_access=True, lock_configuration=True)
         self._connection.register(self.db_table, df.to_arrow())
         return self._connection.sql(sql_query)
 
@@ -185,10 +258,22 @@ class ParquetWriterEngine:
         "excel": ("excel_export_filename", "write_excel"),
     }
 
-    def __init__(self, filepath, normalize_columns=False, **read_options):
+    def __init__(
+        self,
+        filepath,
+        normalize_columns=False,
+        *,
+        max_uncompressed_bytes: int | None = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+        **read_options,
+    ):
         self.filepath = Path(filepath)
         self.normalize_columns = normalize_columns
-        self._reader = ParquetReaderEngine(self.filepath, normalize_columns=normalize_columns, **read_options)
+        self._reader = ParquetReaderEngine(
+            self.filepath,
+            normalize_columns=normalize_columns,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            **read_options,
+        )
 
     def close(self):
         """Release any resources held by the backing reader engine."""
@@ -200,7 +285,7 @@ class ParquetWriterEngine:
         default_filename = getattr(ParquetEngineProperties, default_attr)
         filename = set_parquet_export_filename(default_filename, out_filename)
         df = self._reader.to_dataframe(normalize_columns)
-        getattr(df, writer_method)(filename, **write_options)
+        polars_write_atomic(df, writer_method, filename, **write_options)
 
     def write_csv(self, out_filename=None, normalize_columns=None, **write_options):
         """Export to CSV."""

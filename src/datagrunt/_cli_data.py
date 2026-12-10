@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import importlib
 import importlib.util
 import io
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -22,6 +24,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
+from datagrunt.core.file_io._safe_write import validate_export_filename
+from datagrunt.core.file_io.fileproperties import validate_regular_file
 from datagrunt.mcp.config import MAX_ALLOWED_CHARS, MAX_ALLOWED_ROWS, MCPServerConfig
 from datagrunt.mcp.exceptions import DatagruntMCPError
 from datagrunt.mcp.sandbox import PathSandbox
@@ -52,6 +56,27 @@ __all__ = [
 # Generous local-CLI defaults (local users choose their own files; bomb guards remain active).
 _CLI_DEFAULT_MAX_FILE_BYTES = 1024 * 1024 * 1024  # 1 GiB
 _CLI_DEFAULT_MAX_CHARS = MAX_ALLOWED_CHARS
+_CLI_MAX_STDIN_SQL_CHARS = 1024 * 1024  # 1 MiB cap for `datagrunt query -` stdin SQL
+
+# Terminal control sequences stripped from human-facing CLI output (CLI-M1):
+# ANSI CSI, OSC, DCS/APC/PM/SOS, 2-byte ESC, and 8-bit C1 CSI/OSC sequences.
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\)?"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x9d[^\x07\x9c]*(?:\x07|\x9c)?"
+)
+_TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]")
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/OSC escape sequences, C0/C1 controls, and bidi overrides for terminal output."""
+    cleaned = _TERMINAL_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    return _TERMINAL_CONTROL_RE.sub("", cleaned)
+
 
 # Note: .tsv is intentionally omitted so datagrunt convert never silently writes commas into a .tsv file.
 _TABULAR_EXT_TO_FORMAT: dict[str, str] = {
@@ -86,14 +111,14 @@ _CLI_DOMAIN_ERRORS = (
 
 
 def _handle_cli_error(exc: Exception, err: TextIO, *, extra_hint: str | None = None) -> int:
+    msg = _sanitize_terminal_text(str(exc))
     if isinstance(exc, ImportError):
-        msg = str(exc)
         if extra_hint and "uv pip install" not in msg:
             err.write(f"Error: {msg}. Install with: {extra_hint}\n")
         else:
             err.write(f"Error: {msg}\n")
         return 2
-    err.write(f"Error: {exc}\n")
+    err.write(f"Error: {msg}\n")
     return 1
 
 
@@ -118,14 +143,37 @@ def _warn_if_truncated(res: Mapping[str, Any], err: TextIO, *, unit: str = "rows
 
 
 def _resolve_output_path(raw: str) -> Path:
-    """Resolve only the parent directory of an output path, refusing a symlink final component."""
-    expanded = Path(raw).expanduser()
+    """Validate and resolve only the parent directory of an output path, refusing symlinks and invalid names."""
+    validated = validate_export_filename(raw, raw, param_name="output path")
+    expanded = Path(validated).expanduser()
+    if expanded.name in ("", ".", ".."):
+        raise ValueError(f"Output path must name a file or target, not {raw!r}")
     if expanded.is_symlink():
         raise ValueError(f"Refusing to write to symlink destination: {expanded}")
     parent = expanded.parent.resolve()
     target = parent / expanded.name
     if target.is_symlink():
         raise ValueError(f"Refusing to write to symlink destination: {target}")
+    return target
+
+
+def _resolve_cache_dir(raw: str) -> Path:
+    """Validate ``--cache-dir`` and refuse URI schemes, symlinks, or non-directory paths."""
+    if not raw or not raw.strip():
+        raise ValueError(f"--cache-dir must not be empty: {raw!r}")
+    if "\x00" in raw:
+        raise ValueError("--cache-dir must not contain NUL bytes.")
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw.lstrip()):
+        raise ValueError(f"--cache-dir must be a local filesystem path, not a URI: {raw!r}")
+    expanded = Path(raw).expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"Refusing to use symlink as --cache-dir: {expanded}")
+    parent = expanded.parent.resolve()
+    target = parent / expanded.name if expanded.name else expanded.resolve()
+    if target.is_symlink():
+        raise ValueError(f"Refusing to use symlink as --cache-dir: {target}")
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"--cache-dir exists and is not a directory: {target}")
     return target
 
 
@@ -165,8 +213,9 @@ def _format_cell(val: Any) -> str:
     if val is None:
         return ""
     if isinstance(val, (dict, list)):
-        return json.dumps(val, ensure_ascii=False)
-    text = str(val).replace("\r\n", " ").replace("\n", " ")
+        text = _sanitize_terminal_text(json.dumps(val, ensure_ascii=False))
+    else:
+        text = _sanitize_terminal_text(str(val))
     if len(text) > 80:
         return text[:77] + "..."
     return text
@@ -175,13 +224,14 @@ def _format_cell(val: Any) -> str:
 def _render_table(columns: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> str:
     if not columns:
         return "(empty)\n"
+    safe_cols = [_sanitize_terminal_text(str(col)) for col in columns]
     str_rows = [[_format_cell(row.get(col)) for col in columns] for row in rows]
-    widths = [len(str(col)) for col in columns]
+    widths = [len(col) for col in safe_cols]
     for r in str_rows:
         for idx, cell in enumerate(r):
             if len(cell) > widths[idx]:
                 widths[idx] = len(cell)
-    header = " | ".join(str(col).ljust(widths[i]) for i, col in enumerate(columns))
+    header = " | ".join(safe_cols[i].ljust(widths[i]) for i in range(len(safe_cols)))
     sep = "-+-".join("-" * w for w in widths)
     lines = [header, sep]
     for r in str_rows:
@@ -213,17 +263,17 @@ def _render_tabular_output(
 
 def _format_inspect_human(info: Mapping[str, Any]) -> str:
     lines = [
-        f"Path:      {info.get('path')}",
-        f"Format:    {info.get('format')}",
+        f"Path:      {_sanitize_terminal_text(str(info.get('path')))}",
+        f"Format:    {_sanitize_terminal_text(str(info.get('format')))}",
     ]
     if info.get("size_bytes") is not None:
         lines.append(f"Size:      {info['size_bytes']} bytes")
     if info.get("delimiter") is not None:
         lines.append(f"Delimiter: {info['delimiter']!r}")
     if info.get("sheets") is not None:
-        lines.append(f"Sheets:    {', '.join(str(s) for s in info['sheets'])}")
+        lines.append(f"Sheets:    {', '.join(_sanitize_terminal_text(str(s)) for s in info['sheets'])}")
         if info.get("selected_sheet") is not None:
-            lines.append(f"Selected:  {info['selected_sheet']}")
+            lines.append(f"Selected:  {_sanitize_terminal_text(str(info['selected_sheet']))}")
     if info.get("row_count") is not None:
         lines.append(f"Rows:      {info['row_count']}")
     if info.get("page_count") is not None:
@@ -232,10 +282,63 @@ def _format_inspect_human(info: Mapping[str, Any]) -> str:
         lines.append(f"Elements:  {info['element_count']} (hidden: {info.get('hidden_element_count', 0)})")
     if info.get("columns"):
         cols = info["columns"]
-        lines.append(f"Columns ({len(cols)}): {', '.join(str(c) for c in cols)}")
+        lines.append(f"Columns ({len(cols)}): {', '.join(_sanitize_terminal_text(str(c)) for c in cols)}")
     if info.get("db_table"):
-        lines.append(f"SQL table: data (or {info['db_table']})")
+        lines.append(f"SQL table: data (or {_sanitize_terminal_text(str(info['db_table']))})")
     return "\n".join(lines) + "\n"
+
+
+def _publish_staged_file(tmp: Path, target: Path, *, overwrite: bool) -> None:
+    """Publish ``tmp`` to ``target`` without TOCTOU overwrite or symlink following."""
+    if not overwrite:
+        if hasattr(os, "link"):
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                raise ValueError(f"Output file already exists: {target} (pass --overwrite to replace).") from None
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EXDEV, getattr(errno, "ENOTSUP", -1)):
+                    raise
+                # Fallback on filesystems without hard links: re-check and open O_EXCL.
+                data = tmp.read_bytes()
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(str(target), flags, 0o644)
+                except FileExistsError:
+                    raise ValueError(f"Output file already exists: {target} (pass --overwrite to replace).") from None
+                try:
+                    view = memoryview(data)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(fd, view[written:])
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                tmp.unlink(missing_ok=True)
+            return
+        # Platforms without os.link
+        data = tmp.read_bytes()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(target), flags, 0o644)
+        except FileExistsError:
+            raise ValueError(f"Output file already exists: {target} (pass --overwrite to replace).") from None
+        finally:
+            tmp.unlink(missing_ok=True)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return
+
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write to symlink destination: {target}")
+    os.replace(tmp, target)
 
 
 def _write_output(text: str, *, out_path: str | None, out_stream: TextIO, overwrite: bool = False) -> None:
@@ -278,9 +381,7 @@ def _write_output(text: str, *, out_path: str | None, out_stream: TextIO, overwr
         os.close(fd)
 
     try:
-        if target.is_symlink():
-            raise ValueError(f"Refusing to write to symlink destination: {target}")
-        os.replace(tmp, target)
+        _publish_staged_file(tmp, target, overwrite=overwrite)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -445,7 +546,14 @@ def main_query(
     if not _validate_row_limit("--limit", args.limit, err):
         return 2
 
-    sql_text = in_stream.read().strip() if args.sql == "-" else args.sql
+    if args.sql == "-":
+        raw_sql = in_stream.read(_CLI_MAX_STDIN_SQL_CHARS + 1)
+        if len(raw_sql) > _CLI_MAX_STDIN_SQL_CHARS:
+            err.write(f"Error: SQL query from stdin exceeds maximum size ({_CLI_MAX_STDIN_SQL_CHARS} characters).\n")
+            return 2
+        sql_text = raw_sql.strip()
+    else:
+        sql_text = args.sql
     if not sql_text:
         err.write("Error: SQL query must not be empty.\n")
         return 2
@@ -543,8 +651,11 @@ def main_convert(
     if args.json_output:
         out.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
     else:
-        written = ", ".join(res.get("output_paths", [res.get("output_path")]))
-        out.write(f"Converted {res['source_format']} -> {res['output_format']}: {written}\n")
+        written = ", ".join(_sanitize_terminal_text(str(p)) for p in res.get("output_paths", [res.get("output_path")]))
+        out.write(
+            f"Converted {_sanitize_terminal_text(str(res['source_format']))} -> "
+            f"{_sanitize_terminal_text(str(res['output_format']))}: {written}\n"
+        )
     out.flush()
     return 0
 
@@ -726,7 +837,10 @@ def main_pdf(
             if args.json_output:
                 out.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
             else:
-                out.write(f"Exported PDF -> {res['output_format']}: {res['output_path']}\n")
+                out.write(
+                    f"Exported PDF -> {_sanitize_terminal_text(str(res['output_format']))}: "
+                    f"{_sanitize_terminal_text(str(res['output_path']))}\n"
+                )
             out.flush()
             return 0
 
@@ -758,7 +872,7 @@ def main_pdf(
             else:
                 out.write(
                     f"Extracted corpus: {summary['document_count']} document(s), "
-                    f"{summary['failure_count']} failure(s) -> {summary['output_dir']}\n"
+                    f"{summary['failure_count']} failure(s) -> {_sanitize_terminal_text(str(summary['output_dir']))}\n"
                 )
             out.flush()
             return 0
@@ -771,9 +885,9 @@ def main_pdf(
             if args.json_output:
                 out.write(json.dumps(res, indent=2, ensure_ascii=False) + "\n")
             else:
+                corpus_dir = _sanitize_terminal_text(str(res.get("corpus_dir")))
                 out.write(
-                    f"Corpus: {res.get('corpus_dir')} | documents={res.get('entry_count')} "
-                    f"failures={res.get('failure_count')}\n"
+                    f"Corpus: {corpus_dir} | documents={res.get('entry_count')} failures={res.get('failure_count')}\n"
                 )
             out.flush()
             return 0
@@ -789,7 +903,14 @@ def main_pdf(
 
 
 def _load_schema_class(spec: str) -> type[Any]:
-    """Load a Pydantic ``BaseModel`` subclass from ``pkg.mod:Class`` or ``path/to/file.py:Class``."""
+    """Load a Pydantic ``BaseModel`` subclass from ``pkg.mod:Class`` or ``path/to/file.py:Class``.
+
+    Security:
+        Loading a schema executes the referenced Python module or ``.py`` file
+        in the current interpreter process. Only pass trusted operator-authored
+        schema modules or ``.py`` files; non-``.py`` filesystem paths are
+        rejected.
+    """
     try:
         from pydantic import BaseModel
     except ImportError as exc:
@@ -808,10 +929,9 @@ def _load_schema_class(spec: str) -> type[Any]:
         raise ValueError(f"--schema must be 'module.path:ClassName' or 'file.py:ClassName', got {spec!r}")
 
     source_path = Path(source)
-    if source.endswith(".py") or source_path.is_file():
+    if source.endswith(".py"):
         resolved = source_path.expanduser().resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Schema file not found: {resolved}")
+        validate_regular_file(resolved, missing_message=f"Schema file not found: {resolved}")
         mod_name = f"_datagrunt_cli_schema_{secrets.token_hex(6)}"
         mod_spec = importlib.util.spec_from_file_location(mod_name, resolved)
         if mod_spec is None or mod_spec.loader is None:
@@ -825,6 +945,13 @@ def _load_schema_class(spec: str) -> type[Any]:
             sys.modules.pop(mod_name, None)
             raise
     else:
+        if "/" in source or "\\" in source or source_path.exists():
+            raise ValueError(
+                f"--schema file path must have a '.py' suffix (got {source!r}); "
+                "pass a '.py' file path or an importable Python module name."
+            )
+        if not all(part.isidentifier() for part in source.split(".")):
+            raise ValueError(f"--schema module name must be a valid dotted Python identifier, got {source!r}")
         module = importlib.import_module(source)
 
     cls = getattr(module, class_name, None)
@@ -903,7 +1030,10 @@ def main_rationalize(
     parser.add_argument(
         "--schema",
         required=True,
-        help="Pydantic BaseModel subclass as 'module.path:ClassName' or 'path/to/schema.py:ClassName'.",
+        help=(
+            "Pydantic BaseModel subclass as 'module.path:ClassName' or 'path/to/schema.py:ClassName' "
+            "(executes trusted Python code)."
+        ),
     )
     parser.add_argument("--prompt", required=True, help="Extraction instruction prompt.")
     parser.add_argument(
@@ -914,6 +1044,7 @@ def main_rationalize(
     )
     parser.add_argument("--min-families", type=int, default=1, help="Minimum agreeing model families (default: 1).")
     parser.add_argument("-o", "--out", default=None, help="Write full provenance JSONL to this path.")
+    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing --out file.")
     parser.add_argument("--cache-dir", default=None, help="Optional on-disk response cache directory.")
     parser.add_argument(
         "--vertex-project",
@@ -940,6 +1071,17 @@ def main_rationalize(
     try:
         from datagrunt import rationalize
 
+        out_target: Path | None = None
+        if args.out:
+            out_target = _resolve_output_path(args.out)
+            if out_target.exists():
+                if not args.overwrite:
+                    raise ValueError(f"Output file already exists: {out_target} (pass --overwrite to replace).")
+                if out_target.is_dir():
+                    raise ValueError(f"Output path is a directory: {out_target}")
+
+        cache_dir: Path | None = _resolve_cache_dir(args.cache_dir) if args.cache_dir else None
+
         schema_cls = _load_schema_class(args.schema)
         models = _resolve_rationalize_models(
             args.model,
@@ -954,11 +1096,17 @@ def main_rationalize(
             models=tuple(models),
             min_families=args.min_families,
             multimodal=not bool(args.no_multimodal),
-            cache_dir=args.cache_dir,
+            cache_dir=cache_dir,
         )
-        if args.out:
-            out_target = _resolve_output_path(args.out)
-            result.to_jsonl(out_target)
+        if out_target is not None:
+            out_target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_target.parent / f".{out_target.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                result.to_jsonl(tmp)
+                _publish_staged_file(tmp, out_target, overwrite=bool(args.overwrite))
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
     except (ImportError, *_CLI_DOMAIN_ERRORS) as exc:
         return _handle_cli_error(exc, err, extra_hint='uv pip install "datagrunt[pdf,rationalize]"')
 
@@ -973,7 +1121,7 @@ def main_rationalize(
     else:
         out.write(
             f"Rationalized {payload['record_count']} record(s) "
-            f"({payload['needs_review_count']} needs_review) -> {args.out}\n"
+            f"({payload['needs_review_count']} needs_review) -> {_sanitize_terminal_text(str(args.out))}\n"
         )
     out.flush()
     return 0
