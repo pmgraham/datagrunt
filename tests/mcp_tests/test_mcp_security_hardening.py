@@ -184,11 +184,12 @@ class TestMCPHTTPSecurityHardening:
         )
         sec = _build_transport_security(http_cfg)
         assert sec is not None
-        assert "https://mcp.example.com" in sec.allowed_origins
-        assert "http://mcp.example.com" not in sec.allowed_origins
-        # Loopback host patterns still allow both http and https for local tooling
-        assert "http://127.0.0.1:*" in sec.allowed_origins
-        assert "https://127.0.0.1:*" in sec.allowed_origins
+        # Non-loopback host derives https:// only; loopback host allows both http:// and https://.
+        assert sec.allowed_origins == [
+            "https://mcp.example.com",
+            "http://127.0.0.1:*",
+            "https://127.0.0.1:*",
+        ]
 
         assert _host_pattern_is_loopback("[::1]:*") is True
         assert _host_pattern_is_loopback("[::1") is False
