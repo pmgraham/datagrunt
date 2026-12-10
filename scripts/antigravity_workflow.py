@@ -7,6 +7,7 @@ import argparse
 import ast
 import asyncio
 import hashlib
+import keyword
 import os
 import re
 import secrets
@@ -569,6 +570,33 @@ def _collect_module_exports(mod_file: Path, is_package: bool) -> set[str]:
     return names
 
 
+_BARE_SIGNATURE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:async\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*(?=\()"
+)
+
+
+def _parse_python_snippet(code: str) -> ast.Module:
+    """Parse a fenced Python block, accepting single bare API signature fences like `Cls(a, *, b=1)`."""
+    try:
+        return ast.parse(code)
+    except SyntaxError as original_exc:
+        stripped = code.strip()
+        match = _BARE_SIGNATURE_RE.match(stripped)
+        if match is None:
+            raise
+        dotted_name = match.group(1)
+        if any(keyword.iskeyword(part) for part in dotted_name.split(".")):
+            raise
+        rest = stripped[match.end() :]
+        try:
+            sig_tree = ast.parse(f"def _sig{rest}:\n    pass\n")
+        except SyntaxError:
+            raise original_exc from None
+        if len(sig_tree.body) != 1 or not isinstance(sig_tree.body[0], ast.FunctionDef):
+            raise original_exc from None
+        return sig_tree
+
+
 def validate_python_code_samples(content: str, *, src_root: Path | None = None) -> list[str]:
     """Verify `datagrunt` imports and syntax in fenced Python code blocks without executing them."""
     resolved_src = _resolve_datagrunt_src_root(src_root)
@@ -589,7 +617,7 @@ def validate_python_code_samples(content: str, *, src_root: Path | None = None) 
 
     for start_line, code in extract_python_code_blocks(content):
         try:
-            tree = ast.parse(code)
+            tree = _parse_python_snippet(code)
         except SyntaxError as exc:
             line_detail = f"line {start_line + (exc.lineno or 1) - 1}"
             errors.append(f"Python code block syntax error at {line_detail}: {exc.msg}")
