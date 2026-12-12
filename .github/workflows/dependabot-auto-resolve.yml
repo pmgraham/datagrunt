@@ -25,77 +25,28 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependabot-${{ github.event_name == 'issues' && format('issue-{0}', github.event.issue.number) || github.event_name == 'workflow_run' && format('ci-run-{0}', github.event.workflow_run.id) || format('{0}-{1}', github.event_name, github.run_id) }}
+  group: >-
+    ${{
+      github.event_name == 'issues' && (
+        (github.event.issue.user.login == 'dependabot[bot]' || github.event.label.name == 'dependabot') &&
+        format('dependabot-issue-{0}', github.event.issue.number) ||
+        format('dependabot-noop-{0}', github.run_id)
+      ) ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion != 'success' &&
+        format('dependabot-noop-{0}', github.run_id)
+      ) ||
+      'dependabot-auto-resolve-sweep'
+    }}
   cancel-in-progress: false
 
 jobs:
-  resolve-on-ci-complete:
-    name: Resolve Dependabot PR after CI completion
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      (
-        github.event.workflow_run.actor.login == 'dependabot[bot]' ||
-        startsWith(github.event.workflow_run.head_branch, 'dependabot/')
-      )
-    permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Checkout main branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-        with:
-          ref: main
-          persist-credentials: false
-
-      - name: Install tesseract-ocr for PDF OCR support
-        run: |
-          set -euo pipefail
-          timeout 300 ./scripts/ci/install_tesseract.sh
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.12"
-          activate-environment: true
-          enable-cache: false
-
-      - name: Lookup open PR for CI branch and resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-        run: |
-          set -euo pipefail
-          PR_NUM="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$HEAD_BRANCH" --state open --json number --jq '.[0].number')"
-          if [ -z "$PR_NUM" ] || [ "$PR_NUM" = "null" ]; then
-            echo "No open PR found for branch $HEAD_BRANCH; skipping."
-            exit 0
-          fi
-          gh auth setup-git
-          uv pip install --quiet pyyaml==6.0.4
-          args=(
-            --repo "$GITHUB_REPOSITORY"
-            --pr "$PR_NUM"
-          )
-          if [ -n "${GEMINI_API_KEY:-}" ]; then
-            uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4
-            args+=(--use-ai)
-          fi
-          python3 scripts/dependabot_resolver.py resolve-pr "${args[@]}"
-
   resolve-issue:
     name: Resolve Dependabot issue
     if: >-
       github.event_name == 'issues' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'dependabot') &&
       (
         github.event.issue.user.login == 'dependabot[bot]' ||
         (
@@ -111,6 +62,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -119,6 +71,14 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+
+      - name: Mint optional Dependabot App token
+        id: app-token
+        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
 
       - name: Install tesseract-ocr for PDF OCR support
         run: |
@@ -137,7 +97,7 @@ jobs:
 
       - name: Resolve Dependabot issue
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
@@ -156,7 +116,19 @@ jobs:
 
   discover:
     name: Discover open Dependabot PRs and issues
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (
+          github.event.workflow_run.actor.login == 'dependabot[bot]' ||
+          startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+        )
+      )
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -164,6 +136,7 @@ jobs:
     outputs:
       prs: ${{ steps.discover.outputs.prs }}
       issues: ${{ steps.discover.outputs.issues }}
+      base_sha: ${{ steps.discover.outputs.base_sha }}
       has_prs: ${{ steps.discover.outputs.has_prs }}
       has_issues: ${{ steps.discover.outputs.has_issues }}
     steps:
@@ -179,32 +152,85 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY")"
+          python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump >/dev/null
+          BASE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --skip-blocked --base-sha "$BASE_SHA")"
+          echo "base_sha=$BASE_SHA"
           echo "$DISCOVER_JSON"
-          python3 - <<'PY' "$DISCOVER_JSON"
+          python3 - <<'PY' "$DISCOVER_JSON" "$BASE_SHA"
           import json
           import os
           import sys
 
           data = json.loads(sys.argv[1])
+          base_sha = sys.argv[2]
           prs = data.get("prs", [])
           issues = data.get("issues", [])
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"prs={json.dumps(prs)}\n")
               fh.write(f"issues={json.dumps(issues)}\n")
+              fh.write(f"base_sha={base_sha}\n")
               fh.write(f"has_prs={'true' if prs else 'false'}\n")
               fh.write(f"has_issues={'true' if issues else 'false'}\n")
           PY
 
+  baseline:
+    name: Capture main before-snapshot
+    needs: [discover]
+    if: needs.discover.outputs.has_prs == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Install tesseract-ocr for PDF OCR support
+        run: |
+          set -euo pipefail
+          timeout 300 ./scripts/ci/install_tesseract.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+
+      - name: Capture before snapshot on main
+        run: |
+          set -euo pipefail
+          uv pip install --quiet pyyaml==6.0.4
+          mkdir -p /tmp/baseline
+          python3 scripts/dependabot_resolver.py snapshot \
+            --repo-dir . \
+            --label before \
+            --out /tmp/baseline/before.json
+
+      - name: Upload baseline before-snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-snapshot
+          path: /tmp/baseline/before.json
+          retention-days: 1
+          if-no-files-found: error
+
   sweep-prs:
     name: Verify Dependabot PR #${{ matrix.pr }}
-    needs: discover
+    needs: [discover]
     if: needs.discover.outputs.has_prs == 'true'
     permissions:
       contents: read
       pull-requests: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -232,12 +258,13 @@ jobs:
           activate-environment: true
           enable-cache: false
 
-      - name: Verify Dependabot PR in isolated worktree
+      - name: Verify Dependabot PR after-snapshot in isolated worktree
         env:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PR_NUMBER: ${{ matrix.pr }}
-          INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
+          BASE_SHA: ${{ needs.discover.outputs.base_sha }}
+          INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}
         run: |
           set -euo pipefail
           gh auth setup-git
@@ -246,6 +273,8 @@ jobs:
           args=(
             --repo "$GITHUB_REPOSITORY"
             --pr "$PR_NUMBER"
+            --after-only
+            --base-sha "$BASE_SHA"
             --dry-run
             --snapshot-dir /tmp/pr-snapshots
             --out-json "/tmp/pr-snapshots/result-${PR_NUMBER}.json"
@@ -266,7 +295,7 @@ jobs:
 
   merge-prs:
     name: Serialized merge of verified Dependabot PRs
-    needs: [discover, sweep-prs]
+    needs: [discover, baseline, sweep-prs]
     if: >-
       !cancelled() &&
       needs.discover.result == 'success' &&
@@ -277,13 +306,21 @@ jobs:
       pull-requests: write
       issues: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: main
           persist-credentials: false
+
+      - name: Mint optional Dependabot App token
+        id: app-token
+        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
 
       - name: Install tesseract-ocr for PDF OCR support
         run: |
@@ -300,6 +337,13 @@ jobs:
           activate-environment: true
           enable-cache: false
 
+      - name: Download baseline before-snapshot
+        if: needs.baseline.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: baseline-snapshot
+          path: /tmp/baseline
+
       - name: Download verified PR snapshots
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -309,10 +353,10 @@ jobs:
 
       - name: Sequentially merge verified Dependabot PRs
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PRS_JSON: ${{ needs.discover.outputs.prs }}
-          INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
+          INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}
         run: |
           set -euo pipefail
           gh auth setup-git
@@ -321,7 +365,12 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
             --prs-json "$PRS_JSON"
             --snapshot-dir /tmp/pr-snapshots
+            --wait-for-bump
+            --max-runtime-seconds 2700
           )
+          if [ -f /tmp/baseline/before.json ]; then
+            args+=(--baseline-snapshot /tmp/baseline/before.json)
+          fi
           if [ "${INPUT_USE_AI:-true}" = "true" ] && [ -n "${GEMINI_API_KEY:-}" ]; then
             uv pip install --quiet google-antigravity==0.1.24 python-dotenv==1.2.4
             args+=(--use-ai)
@@ -330,7 +379,7 @@ jobs:
 
   sweep-issues:
     name: Sweep Dependabot issue #${{ matrix.issue }}
-    needs: [discover, sweep-prs, merge-prs]
+    needs: [discover, baseline, sweep-prs, merge-prs]
     if: >-
       !cancelled() &&
       needs.discover.result == 'success' &&
@@ -339,6 +388,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -352,6 +402,14 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+
+      - name: Mint optional Dependabot App token
+        id: app-token
+        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
 
       - name: Install tesseract-ocr for PDF OCR support
         run: |
@@ -370,11 +428,11 @@ jobs:
 
       - name: Resolve Dependabot issue
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ISSUE_NUMBER: ${{ matrix.issue }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          INPUT_USE_AI: ${{ github.event_name == 'schedule' && 'true' || inputs.use_ai }}
+          INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}
         run: |
           set -euo pipefail
           gh auth setup-git
