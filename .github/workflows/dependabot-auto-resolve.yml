@@ -72,9 +72,22 @@ jobs:
           ref: main
           persist-credentials: false
 
+      - name: Check optional Dependabot App secrets
+        id: app-secret-check
+        env:
+          HAS_APP_ID: ${{ secrets.DEPENDABOT_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" = "true" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint optional Dependabot App token
         id: app-token
-        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        if: steps.app-secret-check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.DEPENDABOT_APP_ID }}
@@ -314,9 +327,22 @@ jobs:
           ref: main
           persist-credentials: false
 
+      - name: Check optional Dependabot App secrets
+        id: app-secret-check
+        env:
+          HAS_APP_ID: ${{ secrets.DEPENDABOT_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" = "true" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint optional Dependabot App token
         id: app-token
-        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        if: steps.app-secret-check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.DEPENDABOT_APP_ID }}
@@ -403,9 +429,22 @@ jobs:
           ref: main
           persist-credentials: false
 
+      - name: Check optional Dependabot App secrets
+        id: app-secret-check
+        env:
+          HAS_APP_ID: ${{ secrets.DEPENDABOT_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" = "true" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint optional Dependabot App token
         id: app-token
-        if: ${{ secrets.DEPENDABOT_APP_ID != '' && secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        if: steps.app-secret-check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.DEPENDABOT_APP_ID }}
