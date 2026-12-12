@@ -164,11 +164,14 @@ docs/superpowers/
 # Local test/scratch outputs
 outputs/
 
-# Local/custom scripts stay local — except the CI wheel smoke test, which CI runs.
+# Local/custom scripts stay local — except tracked CI and workflow automation scripts.
 scripts/*
 !scripts/smoke_wheel.py
 !scripts/antigravity_workflow.py
 !scripts/verify_site_deploy.py
+!scripts/dependabot_resolver.py
+!scripts/ci/
+!scripts/ci/*
 
 # Antigravity session & brain directories
 .antigravity_sessions/
