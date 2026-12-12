@@ -598,6 +598,10 @@ def _extract_title_package_hint(title: str, body: str) -> str:
     return ""
 
 
+_CARGO_URL_HOSTS: Final[frozenset[str]] = frozenset({"crates.io"})
+_PIP_URL_HOSTS: Final[frozenset[str]] = frozenset({"pypi.org", "files.pythonhosted.org"})
+
+
 def _extract_url_hosts(text: str) -> set[str]:
     hosts: set[str] = set()
     for raw_url in re.findall(r"https?://[^\s)\]>\"'`]+", text):
@@ -635,7 +639,12 @@ def _infer_ecosystem_from_files(
         combined = f"{title}\n{body}".lower()
         url_hosts = _extract_url_hosts(f"{title}\n{body}")
         pkg_hint = _extract_title_package_hint(title, body).lower()
-        if "in /rust" in combined or "cargo.toml" in combined or "cargo.lock" in combined or "crates.io" in url_hosts:
+        if (
+            "in /rust" in combined
+            or "cargo.toml" in combined
+            or "cargo.lock" in combined
+            or bool(url_hosts & _CARGO_URL_HOSTS)
+        ):
             return "cargo"
         if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
             return "github-actions"
@@ -644,7 +653,7 @@ def _infer_ecosystem_from_files(
         if (
             "pyproject.toml" in combined
             or "uv.lock" in combined
-            or bool(url_hosts & {"pypi.org", "files.pythonhosted.org"})
+            or bool(url_hosts & _PIP_URL_HOSTS)
             or re.search(r"\b(?:pip|pypi|requirements?)\b", combined) is not None
         ):
             return "pip"
