@@ -1,0 +1,1688 @@
+"""Unit and integration-style tests for scripts/dependabot_resolver.py and dependabot-auto-resolve workflow."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+import yaml  # type: ignore[import-untyped]
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = ROOT / "scripts"
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "dependabot-auto-resolve.yml"
+SKILL_PATH = ROOT / ".agents" / "skills" / "dependabot-auto-resolve" / "SKILL.md"
+
+
+def _load_resolver_module():
+    path = SCRIPTS_DIR / "dependabot_resolver.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing resolver script: {path}")
+    spec = importlib.util.spec_from_file_location("dependabot_resolver", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["dependabot_resolver"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_snapshot(
+    dr,
+    *,
+    label: str = "before",
+    commit_sha: str = "abc1234",
+    cargo_clippy_ok: bool = True,
+    cargo_fmt_ok: bool = True,
+    rust_tests_passed: tuple[str, ...] = ("delimiter::tests::tab_is_candidate_char",),
+    rust_tests_failed: tuple[str, ...] = (),
+    rust_tests_skipped: tuple[str, ...] = (),
+    py_rust_tests_passed: tuple[str, ...] = ("tests/test_cli.py::test_cli_help",),
+    py_rust_tests_failed: tuple[str, ...] = (),
+    py_rust_tests_skipped: tuple[str, ...] = (),
+    py_fallback_tests_passed: tuple[str, ...] = ("tests/test_cli.py::test_cli_help",),
+    py_fallback_tests_failed: tuple[str, ...] = (),
+    py_fallback_tests_skipped: tuple[str, ...] = (),
+    ruff_ok: bool = True,
+    mypy_ok: bool = True,
+    smoke_ok: bool = True,
+    errors: tuple[str, ...] = (),
+):
+    return dr.VerificationSnapshot(
+        label=label,
+        commit_sha=commit_sha,
+        cargo_clippy_ok=cargo_clippy_ok,
+        cargo_fmt_ok=cargo_fmt_ok,
+        rust_tests_passed=rust_tests_passed,
+        rust_tests_failed=rust_tests_failed,
+        rust_tests_skipped=rust_tests_skipped,
+        py_rust_tests_passed=py_rust_tests_passed,
+        py_rust_tests_failed=py_rust_tests_failed,
+        py_rust_tests_skipped=py_rust_tests_skipped,
+        py_fallback_tests_passed=py_fallback_tests_passed,
+        py_fallback_tests_failed=py_fallback_tests_failed,
+        py_fallback_tests_skipped=py_fallback_tests_skipped,
+        ruff_ok=ruff_ok,
+        mypy_ok=mypy_ok,
+        smoke_ok=smoke_ok,
+        errors=errors,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Input validators
+# ---------------------------------------------------------------------------
+
+
+def test_validate_repo_accepts_valid_and_rejects_malicious() -> None:
+    dr = _load_resolver_module()
+    assert dr.validate_repo("pmgraham/datagrunt") == "pmgraham/datagrunt"
+    assert dr.validate_repo("org_1/my.repo-2") == "org_1/my.repo-2"
+
+    for bad in (
+        "",
+        "datagrunt",
+        "a/b/c",
+        "-owner/repo",
+        "owner/-repo",
+        "owner/..repo",
+        "../evil",
+        "owner/.hidden",
+        ".hidden/repo",
+        "owner/repo name",
+        "owner/repo\n",
+        "owner/" + "x" * 200,
+    ):
+        with pytest.raises(ValueError):
+            dr.validate_repo(bad)
+
+
+def test_validate_git_ref_accepts_valid_and_rejects_malicious() -> None:
+    dr = _load_resolver_module()
+    assert dr.validate_git_ref("main") == "main"
+    assert dr.validate_git_ref("HEAD~1") == "HEAD~1"
+    assert dr.validate_git_ref("refs/heads/dependabot/cargo/rust/fancy-regex-0.20.2") == (
+        "refs/heads/dependabot/cargo/rust/fancy-regex-0.20.2"
+    )
+    assert dr.validate_git_ref("v5.8.2") == "v5.8.2"
+
+    for bad in (
+        "",
+        "-b",
+        "--upload-pack=evil",
+        "a..b",
+        "refs/../etc/passwd",
+        "branch with space",
+        "main;id",
+        "main\n",
+        "a" * 257,
+    ):
+        with pytest.raises(ValueError):
+            dr.validate_git_ref(bad)
+
+
+def test_validate_positive_int_accepts_valid_and_rejects_invalid() -> None:
+    dr = _load_resolver_module()
+    assert dr.validate_positive_int(1) == 1
+    assert dr.validate_positive_int("42") == 42
+    assert dr.validate_positive_int(" 7 ") == 7
+
+    for bad in (0, -1, -999, "0", "-5", "12abc", "٢", "", "   ", True, False, 1.5, None):
+        with pytest.raises(ValueError):
+            dr.validate_positive_int(bad)
+
+
+# ---------------------------------------------------------------------------
+# 2. Trust gates & containment
+# ---------------------------------------------------------------------------
+
+
+def test_is_trusted_dependabot_pr_and_issue_gates() -> None:
+    dr = _load_resolver_module()
+    trusted_pr = {
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+    }
+    assert dr.is_trusted_dependabot_pr(trusted_pr, "pmgraham/datagrunt")[0] is True
+
+    app_pr = {
+        "author": {"login": "app/dependabot"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "PmGraham"},
+    }
+    assert dr.is_trusted_dependabot_pr(app_pr, "pmgraham/datagrunt")[0] is True
+
+    assert dr.is_trusted_dependabot_pr({**trusted_pr, "author": {"login": "evil"}}, "pmgraham/datagrunt")[0] is False
+    assert dr.is_trusted_dependabot_pr({**trusted_pr, "isDraft": True}, "pmgraham/datagrunt")[0] is False
+    assert dr.is_trusted_dependabot_pr({**trusted_pr, "isDraft": None}, "pmgraham/datagrunt")[0] is False
+    assert dr.is_trusted_dependabot_pr({**trusted_pr, "isCrossRepository": True}, "pmgraham/datagrunt")[0] is False
+    assert dr.is_trusted_dependabot_pr({**trusted_pr, "isCrossRepository": None}, "pmgraham/datagrunt")[0] is False
+    assert (
+        dr.is_trusted_dependabot_pr(
+            {k: v for k, v in trusted_pr.items() if k != "isCrossRepository"},
+            "pmgraham/datagrunt",
+        )[0]
+        is False
+    )
+    assert (
+        dr.is_trusted_dependabot_pr(
+            {k: v for k, v in trusted_pr.items() if k != "headRepositoryOwner"},
+            "pmgraham/datagrunt",
+        )[0]
+        is False
+    )
+    assert (
+        dr.is_trusted_dependabot_pr(
+            {**trusted_pr, "headRepositoryOwner": {"login": "attacker"}},
+            "pmgraham/datagrunt",
+        )[0]
+        is False
+    )
+
+    bot_issue = {"author": {"login": "dependabot[bot]"}, "authorAssociation": "NONE", "labels": []}
+    assert dr.is_trusted_dependabot_issue(bot_issue)[0] is True
+
+    owner_labeled = {
+        "author": {"login": "pmgraham"},
+        "authorAssociation": "OWNER",
+        "labels": [{"name": "Dependabot"}],
+    }
+    assert dr.is_trusted_dependabot_issue(owner_labeled)[0] is True
+
+    untrusted_issue = {
+        "author": {"login": "stranger"},
+        "authorAssociation": "NONE",
+        "labels": [{"name": "dependabot"}],
+    }
+    assert dr.is_trusted_dependabot_issue(untrusted_issue)[0] is False
+
+
+def test_verify_changed_files_containment_for_datagrunt_ecosystems() -> None:
+    dr = _load_resolver_module()
+
+    assert dr.verify_changed_files_containment(["pyproject.toml"], "pip") == (True, ())
+    assert dr.verify_changed_files_containment(["pyproject.toml", "uv.lock"], "pip") == (True, ())
+    assert dr.verify_changed_files_containment(["rust/Cargo.lock"], "cargo") == (True, ())
+    assert dr.verify_changed_files_containment(
+        ["rust/Cargo.toml", "rust/Cargo.lock", "rust/datagrunt-core/Cargo.toml", "rust/datagrunt-python/Cargo.toml"],
+        "cargo",
+    ) == (True, ())
+    assert dr.verify_changed_files_containment([".github/workflows/ci.yml"], "github-actions") == (True, ())
+    assert dr.verify_changed_files_containment([".github/actions/setup/action.yaml"], "github-actions") == (True, ())
+
+    assert dr.verify_changed_files_containment([], "cargo") == (False, ("<no-changed-files>",))
+    assert dr.verify_changed_files_containment(["pyproject.toml", "src/datagrunt/__init__.py"], "pip") == (
+        False,
+        ("src/datagrunt/__init__.py",),
+    )
+    assert dr.verify_changed_files_containment(["rust/Cargo.lock", "rust/datagrunt-core/src/lib.rs"], "cargo") == (
+        False,
+        ("rust/datagrunt-core/src/lib.rs",),
+    )
+    assert dr.verify_changed_files_containment(["rust/Cargo.lock"], "pip")[0] is False
+    assert dr.verify_changed_files_containment(["pyproject.toml"], "cargo")[0] is False
+
+    for bad in ("../pyproject.toml", "/etc/passwd", ".git/config", "pyproject.toml\x00evil", "rust\\Cargo.lock"):
+        ok, violations = dr.verify_changed_files_containment([bad], "pip")
+        assert ok is False
+        assert bad in violations
+
+
+# ---------------------------------------------------------------------------
+# 3. Parsing & breaking-change detection
+# ---------------------------------------------------------------------------
+
+
+def test_parse_dependency_update_across_datagrunt_ecosystems() -> None:
+    dr = _load_resolver_module()
+
+    cargo_patch = dr.parse_dependency_update(
+        "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+        "",
+        ["rust/Cargo.toml", "rust/Cargo.lock"],
+    )
+    assert cargo_patch == dr.DependencyUpdate(
+        package="fancy-regex",
+        from_version="0.20.0",
+        to_version="0.20.2",
+        ecosystem="cargo",
+        bump_type="patch",
+    )
+
+    pip_dev = dr.parse_dependency_update(
+        "chore(deps-dev): update ruff requirement from <0.17,>=0.15.17 to >=0.15.17,<0.18",
+        "Updates the requirements on [ruff](https://github.com/astral-sh/ruff) to permit the latest version.",
+        ["pyproject.toml"],
+    )
+    assert pip_dev.ecosystem == "pip"
+    assert pip_dev.package == "ruff"
+    assert pip_dev.bump_type == "minor"
+
+    pip_major = dr.parse_dependency_update(
+        "chore(deps): update duckdb requirement from >=1.5.3 to >=2.0.0",
+        "Bumps [duckdb](https://github.com/duckdb/duckdb) from `1.5.3` to `2.0.0`.",
+        ["pyproject.toml"],
+    )
+    assert pip_major.ecosystem == "pip"
+    assert pip_major.package == "duckdb"
+    assert pip_major.bump_type == "major"
+
+    gha_patch = dr.parse_dependency_update(
+        "chore(deps): bump astral-sh/setup-uv from 10.4.0 to 10.4.2",
+        "",
+        [".github/workflows/ci.yml", ".github/workflows/auto-publish-site.yml"],
+    )
+    assert gha_patch.ecosystem == "github-actions"
+    assert gha_patch.package == "astral-sh/setup-uv"
+    assert gha_patch.bump_type == "patch"
+
+    gha_digest = dr.parse_dependency_update(
+        "chore(deps): bump actions/checkout from 1111111 to 2222222",
+        "",
+        [".github/workflows/ci.yml"],
+    )
+    assert gha_digest.ecosystem == "github-actions"
+    assert gha_digest.bump_type == "digest"
+
+    issue_pip_known = dr.parse_dependency_update(
+        "Bump ruff from 0.17.0 to 0.17.7", "Please update ruff", (), repo_dir=ROOT
+    )
+    assert issue_pip_known.ecosystem == "pip"
+    assert issue_pip_known.package == "ruff"
+
+    false_pip = dr.parse_dependency_update("Update pipeline config from 1.0.0 to 2.0.0", "Deploy pipeline tuning", ())
+    assert false_pip.ecosystem == "unknown"
+
+
+def test_detect_breaking_changes_datagrunt_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("USE_VERTEX", raising=False)
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "datagrunt"\nrequires-python = ">=3.11"\ndependencies = [\n    "duckdb>=1.5.3",\n]\n'
+        '[project.optional-dependencies]\npdf = [\n    "Pillow>=13.0.0",\n]\ndev = [\n    "ruff>=0.15.17,<0.18",\n]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "rust" / "datagrunt-python").mkdir(parents=True)
+    (tmp_path / "rust" / "datagrunt-python" / "Cargo.toml").write_text(
+        '[package]\nname = "datagrunt-python"\n[dependencies]\npyo3 = { version = "0.30", '
+        'features = ["extension-module", "abi3-py311"] }\n',
+        encoding="utf-8",
+    )
+
+    minor_pip = dr.DependencyUpdate("polars", "1.41.2", "1.42.0", "pip", "minor")
+    for marker_body in (
+        "BREAKING CHANGE: removed legacy API",
+        "This release is backwards-incompatible with 1.x.",
+        "Drops support for Python 3.11.",
+    ):
+        rep = dr.detect_breaking_changes(minor_pip, marker_body, "", tmp_path, use_ai=False)
+        assert rep.has_breaking_changes is True
+        assert rep.reasons
+
+    # Raising requires-python above >=3.11 breaks datagrunt's Python floor
+    py_floor_rep = dr.detect_breaking_changes(minor_pip, "", '+requires-python = ">=3.12"\n', tmp_path)
+    assert py_floor_rep.has_breaking_changes is True
+    assert "incompatible_python_version" in py_floor_rep.signals
+
+    # Removing abi3-py311 breaks wheel ABI floor
+    cargo_upd = dr.DependencyUpdate("pyo3", "0.30.1", "0.31.0", "cargo", "major")
+    (tmp_path / "rust" / "datagrunt-python" / "Cargo.toml").write_text(
+        '[package]\nname = "datagrunt-python"\n[dependencies]\npyo3 = { version = "0.31", '
+        'features = ["extension-module"] }\n',
+        encoding="utf-8",
+    )
+    abi_rep = dr.detect_breaking_changes(
+        cargo_upd,
+        "Updated pyo3",
+        '+++ b/rust/datagrunt-python/Cargo.toml\n+pyo3 = { version = "0.31", features = ["extension-module"] }\n',
+        tmp_path,
+    )
+    assert abi_rep.has_breaking_changes is True
+    assert "abi3_py311_missing" in abi_rep.signals
+
+    # Restore abi3-py311 and verify clean minor update passes
+    (tmp_path / "rust" / "datagrunt-python" / "Cargo.toml").write_text(
+        '[package]\nname = "datagrunt-python"\n[dependencies]\npyo3 = { version = "0.30", '
+        'features = ["extension-module", "abi3-py311"] }\n',
+        encoding="utf-8",
+    )
+    clean_rep = dr.detect_breaking_changes(minor_pip, "Bug fixes and performance improvements.", "", tmp_path)
+    assert clean_rep.has_breaking_changes is False
+
+    # Adding an upper bound to a runtime dependency violates datagrunt library dependency policy
+    upper_bound_diff = '+++ b/pyproject.toml\n+    "duckdb>=1.5.3,<2.0",\n'
+    upper_rep = dr.detect_breaking_changes(minor_pip, "Update duckdb", upper_bound_diff, tmp_path)
+    assert upper_rep.has_breaking_changes is True
+    assert "runtime_dependency_upper_bounded" in upper_rep.signals
+
+
+def test_detect_breaking_changes_github_actions_allowlist_and_sha_pinning(tmp_path: Path) -> None:
+    dr = _load_resolver_module()
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    ci_yml = wf_dir / "ci.yml"
+    gha_update = dr.DependencyUpdate("actions/checkout", "v4", "v5", "github-actions", "major")
+
+    # Unpinned tag fails
+    ci_yml.write_text(
+        "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - uses: actions/checkout@v5\n",
+        encoding="utf-8",
+    )
+    rep_unpinned = dr.detect_breaking_changes(
+        gha_update, "", "+++ b/.github/workflows/ci.yml\n+      - uses: actions/checkout@v5\n", tmp_path
+    )
+    assert rep_unpinned.has_breaking_changes is True
+    assert "unpinned_github_action" in rep_unpinned.signals
+
+    # Disallowed third-party action fails even when SHA-pinned
+    sha = "b4ffde65f46336ab88eb53be808477a3936bae11"
+    ci_yml.write_text(
+        "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        f"    steps:\n      - uses: evil-org/action@{sha}\n",
+        encoding="utf-8",
+    )
+    rep_disallowed = dr.detect_breaking_changes(
+        gha_update, "", f"+++ b/.github/workflows/ci.yml\n+      - uses: evil-org/action@{sha}\n", tmp_path
+    )
+    assert rep_disallowed.has_breaking_changes is True
+    assert "disallowed_github_action" in rep_disallowed.signals
+
+    # Tab indentation fails YAML validation
+    ci_yml.write_text("name: CI\non: [push]\njobs:\n\ttest:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+    rep_yaml = dr.detect_breaking_changes(gha_update, "", "+++ b/.github/workflows/ci.yml\n", tmp_path)
+    assert rep_yaml.has_breaking_changes is True
+    assert "invalid_workflow_yaml" in rep_yaml.signals
+
+    # Allowed + 40-char SHA pinned passes
+    ci_yml.write_text(
+        "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        f"    steps:\n      - uses: actions/checkout@{sha} # v5\n",
+        encoding="utf-8",
+    )
+    rep_ok = dr.detect_breaking_changes(
+        gha_update, "", f"+++ b/.github/workflows/ci.yml\n+      - uses: actions/checkout@{sha} # v5\n", tmp_path
+    )
+    assert rep_ok.has_breaking_changes is False
+
+
+def test_pillow_security_floor_and_missing_pyyaml_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "datagrunt"\nrequires-python = ">=3.11"\ndependencies = ["duckdb>=1.5.3"]\n',
+        encoding="utf-8",
+    )
+
+    for bad_spec in ("Pillow", "Pillow==12.0.0", "Pillow>=12.9.0", "Pillow>=13.0.0,<14"):
+        failures: list[str] = []
+        signals: list[str] = []
+        dr._check_pillow_spec(bad_spec, failures, signals)
+        assert failures
+        assert "pillow_security_floor_lowered" in signals
+
+    ok_failures: list[str] = []
+    ok_signals: list[str] = []
+    dr._check_pillow_spec("Pillow>=13.0.0", ok_failures, ok_signals)
+    assert ok_failures == []
+    assert ok_signals == []
+
+    monkeypatch.setattr(
+        dr.importlib,
+        "import_module",
+        lambda name: (
+            (_ for _ in ()).throw(ImportError("No module named yaml"))
+            if name == "yaml"
+            else importlib.import_module(name)
+        ),
+    )
+    yaml_errs = dr._check_yaml_structure("name: CI\non: [push]\n", ".github/workflows/ci.yml")
+    assert yaml_errs
+    assert "PyYAML" in yaml_errs[0]
+
+
+# ---------------------------------------------------------------------------
+# 4. Antigravity SDK read-only review & ToolCall security policies
+# ---------------------------------------------------------------------------
+
+
+def test_ai_review_scrubs_env_falls_back_and_enforces_readonly_toolcall_policies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    assert dr.resolve_model_chain("") == ("gemini-4-hydrogen", "gemini-4-neon")
+    assert dr.is_retryable_model_error(RuntimeError("429 RESOURCE_EXHAUSTED"))
+    assert dr.is_retryable_model_error(RuntimeError("503 UNAVAILABLE"))
+    assert not dr.is_retryable_model_error(RuntimeError("400 Bad Request"))
+
+    repo_dir = tmp_path / "datagrunt"
+    (repo_dir / ".git").mkdir(parents=True)
+    (repo_dir / "README.md").write_text("datagrunt\n", encoding="utf-8")
+    (repo_dir / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
+    (repo_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope\n", encoding="utf-8")
+    escape_link = repo_dir / "escape.txt"
+    escape_link.symlink_to(outside)
+
+    class FakeToolCall:
+        def __init__(self, name: str, args: dict | None = None, canonical_path: str | None = None) -> None:
+            self.name = name
+            self.args = args or {}
+            self.canonical_path = canonical_path
+
+    class FakePolicy:
+        @staticmethod
+        def allow_all():
+            raise AssertionError("allow_all must never be called")
+
+        @staticmethod
+        def deny_all():
+            return ("deny_all", {})
+
+        @staticmethod
+        def deny(tool: str, **kwargs):
+            return ("deny", {"tool": tool, **kwargs})
+
+        @staticmethod
+        def allow(tool: str, **kwargs):
+            return ("allow", {"tool": tool, **kwargs})
+
+        @staticmethod
+        def workspace_only(workspaces):
+            return [("workspace_only", {"workspaces": list(workspaces)})]
+
+    policies = dr.build_readonly_agent_policies(repo_dir=repo_dir, policy_module=FakePolicy)
+    assert ("deny_all", {}) in policies
+    assert any(kind == "deny" and meta["tool"] == "run_command" for kind, meta in policies)
+    allowed = {meta["tool"]: meta for kind, meta in policies if kind == "allow"}
+    assert set(allowed) == {"view_file", "list_directory", "search_directory", "find_file", "finish"}
+
+    pred = allowed["view_file"]["when"]
+    assert pred(FakeToolCall("view_file", canonical_path=str(repo_dir / "README.md"))) is True
+    assert pred({"file_path": str(repo_dir / ".env.example")}) is True
+    assert pred(FakeToolCall("view_file", canonical_path=str(repo_dir / ".env"))) is False
+    assert pred(FakeToolCall("view_file", canonical_path=str(repo_dir / ".git" / "config"))) is False
+    assert pred(FakeToolCall("view_file", canonical_path=str(escape_link))) is False
+    assert pred(FakeToolCall("view_file", canonical_path=str(outside))) is False
+    assert pred({}) is False
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
+    monkeypatch.setenv("GH_TOKEN", "gho_secret")
+    monkeypatch.setenv("BUMP_APP_PRIVATE_KEY", "pem_secret")
+    monkeypatch.setenv("SITE_APP_PRIVATE_KEY", "pem_secret2")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    attempted: list[str] = []
+
+    async def fake_chat(model_name: str, **_kwargs) -> str:
+        attempted.append(model_name)
+        if model_name == "gemini-4-hydrogen":
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+        return json.dumps({"has_breaking_changes": False, "confidence": "high", "reasons": [], "signals": []})
+
+    monkeypatch.setattr(dr, "_chat_with_model", fake_chat)
+    update = dr.DependencyUpdate("duckdb", "1.5.3", "2.0.0", "pip", "major")
+    report = dr.detect_breaking_changes(update, "BREAKING CHANGE: old API removed", "", repo_dir, use_ai=True)
+    assert attempted == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert report.ai_reviewed is True
+    assert report.ai_model == "gemini-4-neon"
+    assert report.has_breaking_changes is False
+    # Parent env keeps tokens so concurrent gh threads stay authenticated; scrubbed child env drops them all
+    child_env = dr.build_scrubbed_ai_env(os.environ)
+    for key in ("GITHUB_TOKEN", "GH_TOKEN", "BUMP_APP_PRIVATE_KEY", "SITE_APP_PRIVATE_KEY", "GIT_CONFIG_COUNT"):
+        assert os.environ.get(key) is not None
+        assert key not in child_env
+
+
+def test_chat_with_model_uses_types_capabilities_without_run_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    captured: dict[str, object] = {}
+
+    class FakeBuiltinTools:
+        VIEW_FILE = "view_file"
+        LIST_DIR = "list_directory"
+        SEARCH_DIR = "search_directory"
+        FIND_FILE = "find_file"
+        FINISH = "finish"
+        RUN_COMMAND = "run_command"
+
+    class FakeCapabilitiesConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class FakeLocalAgentConfig:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    class FakePolicy:
+        @staticmethod
+        def deny_all():
+            return ("deny_all",)
+
+        @staticmethod
+        def deny(tool: str, **_kwargs):
+            return ("deny", tool)
+
+        @staticmethod
+        def allow(tool: str, **_kwargs):
+            return ("allow", tool)
+
+    class FakeAgent:
+        def __init__(self, config):
+            self.config = config
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def chat(self, prompt: str):
+            async def _gen():
+                yield '{"has_breaking_changes": false}'
+
+            return _gen()
+
+    fake_types = types.ModuleType("google.antigravity.types")
+    setattr(fake_types, "BuiltinTools", FakeBuiltinTools)
+    setattr(fake_types, "CapabilitiesConfig", FakeCapabilitiesConfig)
+    fake_hooks = types.ModuleType("google.antigravity.hooks")
+    setattr(fake_hooks, "policy", FakePolicy)
+    fake_ag = types.ModuleType("google.antigravity")
+    setattr(fake_ag, "Agent", FakeAgent)
+    setattr(fake_ag, "LocalAgentConfig", FakeLocalAgentConfig)
+    setattr(fake_ag, "hooks", fake_hooks)
+    setattr(fake_ag, "types", fake_types)
+    fake_google = types.ModuleType("google")
+    setattr(fake_google, "antigravity", fake_ag)
+
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.antigravity", fake_ag)
+    monkeypatch.setitem(sys.modules, "google.antigravity.hooks", fake_hooks)
+    monkeypatch.setitem(sys.modules, "google.antigravity.hooks.policy", FakePolicy)
+    monkeypatch.setitem(sys.modules, "google.antigravity.types", fake_types)
+
+    raw_out = asyncio.run(
+        dr._chat_with_model(
+            "gemini-4-hydrogen",
+            system_instructions="sys",
+            prompt="check",
+            app_data_dir=str(tmp_path / "brain"),
+            save_dir=str(tmp_path / "sessions"),
+            repo_dir=tmp_path,
+            use_vertex=False,
+            gcp_project=None,
+            gcp_location="us-central1",
+        )
+    )
+    assert "has_breaking_changes" in raw_out
+    caps = captured["capabilities"]
+    assert isinstance(caps, FakeCapabilitiesConfig)
+    assert caps.kwargs["enable_subagents"] is False
+    assert FakeBuiltinTools.RUN_COMMAND not in caps.kwargs["enabled_tools"]
+
+
+def test_ai_review_subprocess_env_isolation_and_fail_closed_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_parent_secret")
+    monkeypatch.setenv("GH_TOKEN", "gho_parent_secret")
+    monkeypatch.setenv("BUMP_APP_PRIVATE_KEY", "pem_parent")
+    monkeypatch.setenv("SITE_APP_PRIVATE_KEY", "pem_parent2")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-ai-key")
+
+    scrubbed = dr.build_scrubbed_ai_env(os.environ)
+    assert scrubbed.get("GEMINI_API_KEY") == "test-ai-key"
+    for forbidden in ("GITHUB_TOKEN", "GH_TOKEN", "BUMP_APP_PRIVATE_KEY", "SITE_APP_PRIVATE_KEY", "GIT_CONFIG_COUNT"):
+        assert forbidden not in scrubbed
+        assert os.environ.get(forbidden) is not None
+
+    long_body = ("Release notes filler.\n" * 800) + "\n## Breaking Changes\nBREAKING CHANGE: legacy API removed.\n"
+    excerpt = dr._prepare_ai_body_excerpt(long_body, max_chars=2000)
+    assert len(excerpt) <= 2100
+    assert "BREAKING CHANGE: legacy API removed." in excerpt
+
+    captured_child: dict[str, object] = {}
+
+    def fake_run_ai_subproc(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        captured_child["cmd"] = cmd
+        captured_child["env"] = dict(env or {})
+        captured_child["stdin"] = stdin_text
+        return (
+            0,
+            json.dumps({"verdict": {"has_breaking_changes": False, "confidence": "high"}, "model": "gemini-4-neon"}),
+            "",
+        )
+
+    monkeypatch.setattr(dr, "run_command", fake_run_ai_subproc)
+    update = dr.DependencyUpdate("duckdb", "1.5.3", "2.0.0", "pip", "major")
+    verdict, model = dr._run_ai_breaking_change_review_isolated(update, long_body, "", tmp_path)
+    assert verdict is not None and verdict["has_breaking_changes"] is False
+    assert model == "gemini-4-neon"
+    child_env = captured_child["env"]
+    assert isinstance(child_env, dict)
+    assert "GH_TOKEN" not in child_env and "GITHUB_TOKEN" not in child_env and "GIT_CONFIG_COUNT" not in child_env
+    assert child_env.get("GEMINI_API_KEY") == "test-ai-key"
+    assert os.environ.get("GH_TOKEN") == "gho_parent_secret"
+
+    monkeypatch.setattr(dr, "_run_ai_breaking_change_review_isolated", lambda *a, **kw: (None, None))
+    none_rep = dr.detect_breaking_changes(update, "BREAKING CHANGE: removed", "", tmp_path, use_ai=True)
+    assert none_rep.has_breaking_changes is True
+    assert "ai_review_inconclusive" in none_rep.signals
+
+    monkeypatch.setattr(
+        dr,
+        "_run_ai_breaking_change_review_isolated",
+        lambda *a, **kw: (
+            {"has_breaking_changes": False, "confidence": "low", "reasons": [], "signals": []},
+            "gemini-4-hydrogen",
+        ),
+    )
+    low_conf_rep = dr.detect_breaking_changes(update, "Major update", "", tmp_path, use_ai=True)
+    assert low_conf_rep.has_breaking_changes is True
+    assert "ai_review_inconclusive" in low_conf_rep.signals
+
+
+# ---------------------------------------------------------------------------
+# 5. Snapshot parsers & zero-functional-loss invariant
+# ---------------------------------------------------------------------------
+
+
+def test_parse_cargo_test_output_and_pytest_junitxml_and_verbose(tmp_path: Path) -> None:
+    dr = _load_resolver_module()
+
+    cargo_stdout = "\n".join(
+        [
+            "running 3 tests",
+            "test delimiter::tests::tab_is_candidate_char ... ok",
+            "test dialect::tests::broken_case ... FAILED",
+            "test rows::tests::ignored_case ... ignored",
+        ]
+    )
+    c_pass, c_fail, c_skip = dr.parse_cargo_test_output(cargo_stdout)
+    assert c_pass == ("delimiter::tests::tab_is_candidate_char",)
+    assert c_fail == ("dialect::tests::broken_case",)
+    assert c_skip == ("rows::tests::ignored_case",)
+
+    py_stdout = "\n".join(
+        [
+            "tests/test_a.py::test_ok PASSED [ 25%]",
+            "[gw0] [ 50%] PASSED tests/test_a.py::test_xdist_ok",
+            "tests/test_a.py::test_bad FAILED [ 75%]",
+            "tests/test_b.py::test_skip SKIPPED [100%]",
+            "FAILED tests/test_a.py::test_bad - AssertionError",
+        ]
+    )
+    p_pass, p_fail, p_skip = dr.parse_pytest_verbose(py_stdout)
+    assert p_pass == ("tests/test_a.py::test_ok", "tests/test_a.py::test_xdist_ok")
+    assert p_fail == ("tests/test_a.py::test_bad",)
+    assert p_skip == ("tests/test_b.py::test_skip",)
+
+    xml_path = tmp_path / "junit.xml"
+    xml_path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<testsuites><testsuite name='pytest' tests='3'>"
+        "<testcase classname='tests.test_a' name='test_ok' time='0.01'/>"
+        "<testcase classname='tests.test_a' name='test_fail' time='0.01'><failure message='boom'/></testcase>"
+        "<testcase classname='tests.test_b' name='test_skip' time='0.01'><skipped message='skip'/></testcase>"
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    x_pass, x_fail, x_skip = dr.parse_pytest_junitxml(xml_path)
+    assert x_pass == ("tests.test_a::test_ok",)
+    assert x_fail == ("tests.test_a::test_fail",)
+    assert x_skip == ("tests.test_b::test_skip",)
+
+
+def test_verification_snapshot_roundtrip_and_zero_functional_loss() -> None:
+    dr = _load_resolver_module()
+    before = _make_snapshot(
+        dr,
+        label="before",
+        rust_tests_passed=("t::a", "t::b"),
+        py_rust_tests_passed=("tests/a.py::t1", "tests/a.py::t2"),
+        py_fallback_tests_passed=("tests/a.py::t1", "tests/a.py::t2"),
+    )
+    restored = dr.VerificationSnapshot.from_dict(json.loads(json.dumps(before.to_dict())))
+    assert restored == before
+
+    after_ok = _make_snapshot(
+        dr,
+        label="after",
+        rust_tests_passed=("t::a", "t::b", "t::c"),
+        py_rust_tests_passed=("tests/a.py::t1", "tests/a.py::t2"),
+        py_fallback_tests_passed=("tests/a.py::t1", "tests/a.py::t2"),
+    )
+    assert dr.compare_before_after_snapshots(before, after_ok).has_functional_loss is False
+
+    for bad_snap in (
+        _make_snapshot(dr, label="after", cargo_clippy_ok=False),
+        _make_snapshot(dr, label="after", cargo_fmt_ok=False),
+        _make_snapshot(dr, label="after", ruff_ok=False),
+        _make_snapshot(dr, label="after", mypy_ok=False),
+        _make_snapshot(dr, label="after", smoke_ok=False),
+        _make_snapshot(dr, label="after", rust_tests_passed=("t::a",), rust_tests_failed=("t::b",)),
+        _make_snapshot(
+            dr,
+            label="after",
+            rust_tests_passed=("t::a",),
+            py_rust_tests_passed=("tests/a.py::t1",),
+            py_fallback_tests_passed=("tests/a.py::t1",),
+        ),
+        _make_snapshot(dr, label="after", py_fallback_tests_passed=()),
+    ):
+        assert dr.compare_before_after_snapshots(before, bad_snap).has_functional_loss is True
+
+    assert (
+        dr.compare_before_after_snapshots(
+            before,
+            _make_snapshot(
+                dr,
+                label="after",
+                rust_tests_passed=before.rust_tests_passed,
+                py_rust_tests_passed=before.py_rust_tests_passed,
+                py_fallback_tests_passed=before.py_fallback_tests_passed,
+                smoke_ok=False,
+            ),
+            require_smoke=False,
+        ).has_functional_loss
+        is False
+    )
+
+    assert (
+        dr.compare_before_after_snapshots(
+            _make_snapshot(dr, label="before", errors=("uv sync failed",)), after_ok
+        ).has_functional_loss
+        is True
+    )
+    assert (
+        dr.compare_before_after_snapshots(
+            _make_snapshot(dr, label="before", py_rust_tests_passed=()), after_ok
+        ).has_functional_loss
+        is True
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Parallel resolution orchestration, discovery & CLI
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_dependabot_prs_parallel_concurrency_merge_403_and_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    repo = "pmgraham/datagrunt"
+    lock = threading.Lock()
+    gh_calls: list[list[str]] = []
+    active = 0
+    max_active = 0
+
+    pr_metas = {
+        10: {
+            "number": 10,
+            "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+            "body": "Patch update",
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "baseRefName": "main",
+            "baseRefOid": "0000000000000000000000000000000000000000",
+            "headRefName": "dependabot/cargo/rust/fancy-regex-0.20.2",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "files": [{"path": "rust/Cargo.lock"}],
+            "labels": [],
+            "state": "OPEN",
+        },
+        11: {
+            "number": 11,
+            "title": "chore(deps-dev): update ruff requirement from <0.17,>=0.15.17 to >=0.15.17,<0.18",
+            "body": "Patch/minor dev bump",
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "baseRefName": "main",
+            "baseRefOid": "0000000000000000000000000000000000000000",
+            "headRefName": "dependabot/pip/ruff-0.17.7",
+            "headRefOid": "2222222222222222222222222222222222222222",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "files": [{"path": "pyproject.toml"}],
+            "labels": [],
+            "state": "OPEN",
+        },
+        12: {
+            "number": 12,
+            "title": "chore(deps): bump duckdb from 1.5.3 to 1.6.0",
+            "body": "Minor update",
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "baseRefName": "main",
+            "baseRefOid": "0000000000000000000000000000000000000000",
+            "headRefName": "dependabot/pip/duckdb-1.6.0",
+            "headRefOid": "3333333333333333333333333333333333333333",
+            "mergeStateStatus": "CLEAN",
+            "mergeable": "MERGEABLE",
+            "files": [{"path": "pyproject.toml"}],
+            "labels": [],
+            "state": "OPEN",
+        },
+    }
+
+    def fake_create_wt(repo_dir: Path, wt_path: Path, ref: str, branch_name: str | None = None) -> None:
+        wt_path.mkdir(parents=True, exist_ok=True)
+
+    def fake_remove_wt(repo_dir: Path, wt_path: Path) -> None:
+        return None
+
+    def fake_capture_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            if label == "after" and "dg-pr-12-" in wt_path.parent.name:
+                return _make_snapshot(dr, label="after", py_fallback_tests_passed=())
+            return _make_snapshot(dr, label=label, commit_sha="0000000000000000000000000000000000000000")
+        finally:
+            with lock:
+                active -= 1
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            assert "FETCH_HEAD" not in argv, f"Parallel git command must never rely on FETCH_HEAD: {argv}"
+            if argv[1:3] == ["rev-parse", "refs/remotes/origin/main"] or argv[1:3] == ["rev-parse", "origin/main"]:
+                return 0, "0000000000000000000000000000000000000000", ""
+            if len(argv) >= 3 and argv[1] == "rev-parse" and argv[2].startswith("refs/remotes/origin/dg-pr-"):
+                pr_suffix = argv[2].rsplit("-", 1)[-1]
+                return 0, pr_metas[int(pr_suffix)]["headRefOid"], ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            with lock:
+                gh_calls.append(argv)
+            sub = argv[1:3]
+            if sub == ["pr", "view"]:
+                return 0, json.dumps(pr_metas[int(argv[3])]), ""
+            if sub == ["pr", "checks"]:
+                return 0, json.dumps([{"name": "CI gate", "state": "SUCCESS", "bucket": "pass"}]), ""
+            if sub == ["pr", "review"]:
+                if int(argv[3]) == 11:
+                    return 1, "", "HTTP 403: Resource not accessible by integration (can_approve_pull_request_reviews)"
+                return 0, "approved", ""
+            if sub == ["pr", "merge"]:
+                return 0, "merged", ""
+            if sub in (["pr", "comment"], ["pr", "edit"]):
+                return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", fake_create_wt)
+    monkeypatch.setattr(dr, "_remove_worktree", fake_remove_wt)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture_snapshot)
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+
+    results = dr.resolve_dependabot_prs_parallel(repo, [10, 11, 12], tmp_path, max_workers=3, dry_run=False)
+    assert max_active >= 2
+    assert [r.number for r in results] == [10, 11, 12]
+
+    r10, r11, r12 = results
+    assert r10.action == "merged" and r10.approved is True and r10.merged is True
+    assert r11.action == "merged" and r11.approved is False and r11.merged is True
+    assert r11.details["approval_note"] is not None
+    assert r12.action == "blocked" and r12.merged is False
+
+    assert any(c[:4] == ["gh", "pr", "merge", "10"] and "--squash" in c and "--delete-branch" in c for c in gh_calls)
+    assert any(c[:4] == ["gh", "pr", "merge", "11"] and "--squash" in c and "--delete-branch" in c for c in gh_calls)
+    assert not any(c[:4] == ["gh", "pr", "merge", "12"] for c in gh_calls)
+    assert any(c[:4] == ["gh", "pr", "comment", "12"] for c in gh_calls)
+
+
+def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    repo = "pmgraham/datagrunt"
+    lock = threading.Lock()
+    gh_calls: list[list[str]] = []
+
+    issue_metas = {
+        21: {
+            "number": 21,
+            "title": "Bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+            "body": "Tracking issue",
+            "author": {"login": "pmgraham"},
+            "authorAssociation": "OWNER",
+            "labels": [{"name": "dependabot"}],
+            "state": "OPEN",
+        },
+        22: {
+            "number": 22,
+            "title": "Bump ruff from 0.17.0 to 0.17.7",
+            "body": "Please update ruff",
+            "author": {"login": "dependabot[bot]"},
+            "authorAssociation": "NONE",
+            "labels": [],
+            "state": "OPEN",
+        },
+    }
+    candidate_prs = [
+        {
+            "number": 494,
+            "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+            "body": "Resolves #21",
+            "author": {"login": "dependabot[bot]"},
+            "state": "MERGED",
+            "url": "https://github.com/pmgraham/datagrunt/pull/494",
+        }
+    ]
+
+    def fake_create_wt(repo_dir: Path, wt_path: Path, ref: str, branch_name: str | None = None) -> None:
+        wt_path.mkdir(parents=True, exist_ok=True)
+
+    def fake_remove_wt(repo_dir: Path, wt_path: Path) -> None:
+        return None
+
+    def fake_apply_update(wt_path: Path, update, *, repo: str, gh_env):
+        return True, "Updated pip dependency ruff -> 0.17.7"
+
+    def fake_capture_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        if label == "after":
+            return _make_snapshot(dr, label="after", py_rust_tests_passed=())
+        return _make_snapshot(dr, label="before")
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["status", "--porcelain"]:
+                return 0, "M  pyproject.toml", ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            with lock:
+                gh_calls.append(argv)
+            sub = argv[1:3]
+            if sub == ["pr", "list"]:
+                return 0, json.dumps(candidate_prs), ""
+            if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+                num = int(argv[-1].rsplit("/", 1)[-1])
+                return 0, json.dumps(issue_metas[num]), ""
+            if sub in (["issue", "close"], ["issue", "comment"]):
+                return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", fake_create_wt)
+    monkeypatch.setattr(dr, "_remove_worktree", fake_remove_wt)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", fake_apply_update)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture_snapshot)
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+
+    results = dr.resolve_dependabot_issues_parallel(repo, [21, 22], tmp_path, max_workers=2, dry_run=False)
+    r21, r22 = results
+    assert r21.action == "linked" and r21.closed is True and r21.details["linked_pr"] == 494
+    assert any(c[:4] == ["gh", "issue", "close", "21"] for c in gh_calls)
+
+    assert r22.action == "blocked" and r22.closed is False and r22.merged is False
+    assert any(c[:4] == ["gh", "issue", "comment", "22"] for c in gh_calls)
+    assert not any(c[:4] == ["gh", "issue", "close", "22"] for c in gh_calls)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in gh_calls)
+
+
+def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    gh_calls: list[list[str]] = []
+
+    def fake_checks_exit8(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        return 8, json.dumps([{"name": "ci-gate", "bucket": "pending"}]), ""
+
+    monkeypatch.setattr(dr, "run_command", fake_checks_exit8)
+    status8, detail8 = dr._check_pr_ci_status("pmgraham/datagrunt", 10, gh_env={})
+    assert status8 == "pending"
+    assert "ci-gate" in detail8
+
+    def fake_checks_no_reported(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        return 1, "", "no checks reported on the 'main' branch"
+
+    monkeypatch.setattr(dr, "run_command", fake_checks_no_reported)
+    status_none, _ = dr._check_pr_ci_status("pmgraham/datagrunt", 10, gh_env={})
+    assert status_none == "pending"
+
+    def fake_checks_fail_json(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        return 1, json.dumps([{"name": "cargo-test", "bucket": "fail"}]), ""
+
+    monkeypatch.setattr(dr, "run_command", fake_checks_fail_json)
+    status_fail, detail_fail = dr._check_pr_ci_status("pmgraham/datagrunt", 10, gh_env={})
+    assert status_fail == "fail"
+    assert "cargo-test" in detail_fail
+
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (True, "All passing"))
+
+    # Self-opened automation PR skips `gh pr review --approve` (avoids HTTP 422 self-approval error)
+    gh_calls.clear()
+
+    def fake_self_pr(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        gh_calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "review"]:
+            raise AssertionError("Self-PR must not invoke gh pr review --approve")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_self_pr)
+    approved_self, merged_self, note_self, err_self = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        55,
+        {"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "CLEAN"},
+        "audit",
+        gh_env={},
+    )
+    assert approved_self is False and merged_self is True and err_self is None
+    assert note_self is not None and "Self-opened" in note_self
+    assert any(c[:3] == ["gh", "pr", "comment"] for c in gh_calls)
+
+    # github-actions ecosystem returns clear maintainer note when workflow token lacks `workflows` scope
+    def fake_workflow_refused(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            return 1, "", "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml`"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_workflow_refused)
+    app_wf, merged_wf, _, err_wf = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        56,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN"},
+        "audit",
+        gh_env={},
+        ecosystem="github-actions",
+    )
+    assert app_wf is True and merged_wf is False
+    assert err_wf is not None and "workflows" in err_wf
+
+    # BEHIND strict failure posts `@dependabot rebase` rather than calling update-branch
+    behind_calls: list[list[str]] = []
+
+    def fake_behind(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        behind_calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            return 1, "", "Pull request is out of date with base branch"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_behind)
+    _, merged_behind, _, err_behind = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        57,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BEHIND"},
+        "audit",
+        gh_env={},
+    )
+    assert merged_behind is False and err_behind is not None and "@dependabot rebase" in err_behind
+    assert any(c[:3] == ["gh", "pr", "comment"] and "@dependabot rebase" in c for c in behind_calls)
+
+
+def test_find_matching_dependabot_pr_and_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    upd = dr.DependencyUpdate("ruff", "0.17.0", "0.17.7", "pip", "minor")
+    candidates = [
+        {
+            "number": 100,
+            "title": "Bump other from 1 to 2",
+            "body": "Closes #20 and #21",
+            "author": {"login": "dependabot[bot]"},
+            "state": "OPEN",
+        },
+        {
+            "number": 101,
+            "title": "Bump ruff from 0.17.0 to 0.17.7",
+            "body": "Related to #2",
+            "author": {"login": "dependabot[bot]"},
+            "state": "CLOSED",
+        },
+        {
+            "number": 102,
+            "title": "Bump unrelated-pkg",
+            "body": "Fixes #2 cleanly",
+            "author": {"login": "dependabot[bot]"},
+            "state": "OPEN",
+        },
+    ]
+    matched = dr._find_matching_dependabot_pr(2, upd, candidates)
+    assert matched is not None and matched["number"] == 102
+    assert (
+        dr._find_matching_dependabot_pr(2, dr.DependencyUpdate("none", "", "", "unknown", "unknown"), [candidates[0]])
+        is None
+    )
+
+    monkeypatch.setattr(
+        dr,
+        "resolve_dependabot_prs_parallel",
+        lambda *a, **kw: [dr.ResolutionResult("pr", 10, "blocked", False, False, False, "loss", {})],
+    )
+    assert dr.main(["resolve-pr", "--repo", "pmgraham/datagrunt", "--pr", "10", "--repo-dir", str(tmp_path)]) == 0
+
+    monkeypatch.setattr(
+        dr,
+        "resolve_dependabot_prs_parallel",
+        lambda *a, **kw: [dr.ResolutionResult("pr", 10, "error", False, False, False, "boom", {})],
+    )
+    assert dr.main(["resolve-pr", "--repo", "pmgraham/datagrunt", "--pr", "10", "--repo-dir", str(tmp_path)]) == 1
+
+    monkeypatch.setattr(
+        dr,
+        "resolve_dependabot_issues_parallel",
+        lambda *a, **kw: [dr.ResolutionResult("issue", 20, "blocked", False, False, False, "loss", {})],
+    )
+    assert dr.main(["resolve-issue", "--repo", "pmgraham/datagrunt", "--issue", "20", "--repo-dir", str(tmp_path)]) == 0
+
+    monkeypatch.setattr(
+        dr,
+        "resolve_dependabot_issues_parallel",
+        lambda *a, **kw: [dr.ResolutionResult("issue", 20, "error", False, False, False, "boom", {})],
+    )
+    assert dr.main(["resolve-issue", "--repo", "pmgraham/datagrunt", "--issue", "20", "--repo-dir", str(tmp_path)]) == 1
+
+
+def test_parallel_pr_reverification_on_moved_base_and_cmd_merge_prs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    fetch_count = 0
+
+    def fake_fetch_base(repo_dir, base_ref, *, gh_env, fetch_lock=None):
+        nonlocal fetch_count
+        fetch_count += 1
+        # 1st call builds `before` on sha_a; 2nd call inside merge_lock sees base moved to sha_b;
+        # subsequent calls stay on sha_b so re-verification converges and merges.
+        return (True, "aaaa" * 10) if fetch_count == 1 else (True, "bbbb" * 10)
+
+    pr_meta = {
+        "number": 77,
+        "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+        "body": "Patch bump",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "baseRefOid": "aaaa" * 10,
+        "headRefName": "dependabot/cargo/rust/fancy-regex-0.20.2",
+        "headRefOid": "cccc" * 10,
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    monkeypatch.setattr(dr, "_gh_json", lambda *a, **kw: pr_meta)
+    monkeypatch.setattr(dr, "_fetch_base_ref", fake_fetch_base)
+    monkeypatch.setattr(dr, "_fetch_pr_head_ref", lambda *a, **kw: (True, "refs/remotes/origin/dg-pr-77"))
+    monkeypatch.setattr(dr, "_cleanup_ref", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_trial_merge_pr_head", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(dr, "_approve_and_merge_pr", lambda *a, **kw: (True, True, None, None))
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None: (0, "+patch\n", ""),
+    )
+    snap_calls: list[str] = []
+
+    def fake_snap(wt_path, label, *, run_smoke=True):
+        snap_calls.append(label)
+        sha = ("aaaa" * 10) if len(snap_calls) <= 2 else ("bbbb" * 10)
+        return _make_snapshot(dr, label=label, commit_sha=sha)
+
+    monkeypatch.setattr(dr, "capture_snapshot", fake_snap)
+    res_list = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [77], tmp_path, max_workers=1)
+    assert len(res_list) == 1
+    assert res_list[0].action == "merged" and res_list[0].merged is True
+    assert fetch_count >= 3
+
+    # Test merge-prs fast-path when base matches snapshot SHA vs fallback when base moved
+    snap_root = tmp_path / "snaps"
+    for pr_n, sha in ((10, "aaaa" * 10), (11, "dddd" * 10)):
+        d = snap_root / f"pr-{pr_n}"
+        d.mkdir(parents=True)
+        (d / "before.json").write_text(
+            json.dumps(_make_snapshot(dr, label="before", commit_sha=sha).to_dict()), encoding="utf-8"
+        )
+        (d / "after.json").write_text(
+            json.dumps(_make_snapshot(dr, label="after", commit_sha=sha).to_dict()), encoding="utf-8"
+        )
+
+    monkeypatch.setattr(dr, "_gh_json", lambda args, **kw: {**pr_meta, "number": int(args[2])})
+    monkeypatch.setattr(dr, "_fetch_base_ref", lambda *a, **kw: (True, "aaaa" * 10))
+    fast_evals: list[int] = []
+    fallbacks: list[int] = []
+
+    def _fake_eval(eval_args) -> int:
+        fast_evals.append(int(eval_args.pr))
+        return 0
+
+    def _fake_parallel(repo, prs, *a, **kw):
+        out = []
+        for p in prs:
+            fallbacks.append(p)
+            out.append(dr.ResolutionResult("pr", p, "merged", True, True, True, "reverified", {}))
+        return out
+
+    monkeypatch.setattr(dr, "_cmd_evaluate_pr", _fake_eval)
+    monkeypatch.setattr(dr, "resolve_dependabot_prs_parallel", _fake_parallel)
+    rc_merge_cmd = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[10, 11]",
+            "--snapshot-dir",
+            str(snap_root),
+        ]
+    )
+    assert rc_merge_cmd == 0
+    assert fast_evals == [10]
+    assert fallbacks == [11]
+    capsys.readouterr()
+
+
+def test_list_worktree_changed_files_and_evil_ubuntu_mirror_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+
+    def fake_wt_git(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        if cmd == ["git", "diff", "--name-only", "HEAD"]:
+            return 0, "pyproject.toml\n", ""
+        if cmd == ["git", "ls-files", "--others", "--exclude-standard"]:
+            return 0, "rust/Cargo.lock\n", ""
+        raise AssertionError(f"Unexpected git command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_wt_git)
+    changed = dr._list_worktree_changed_files(tmp_path)
+    assert changed == ["pyproject.toml", "rust/Cargo.lock"]
+
+    # Ensure lookalike domain https://evilubuntu.com/ is rejected by install_tesseract.sh regex
+    script_path = SCRIPTS_DIR / "ci" / "install_tesseract.sh"
+    fake_apt = tmp_path / "etc-apt"
+    (fake_apt / "sources.list.d").mkdir(parents=True)
+    (fake_apt / "sources.list").write_text(
+        "deb https://evilubuntu.com/ubuntu noble main\ndeb https://archive.ubuntu.com/ubuntu/ noble main\n",
+        encoding="utf-8",
+    )
+    probe = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -euo pipefail; APT_ETC_DIR="{fake_apt}" USE_SUDO=0; source "{script_path}"; '
+            'prepare_isolated_sources; cat "${WORK}/sources.list"',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "evilubuntu.com" not in probe.stdout
+    assert "archive.ubuntu.com" in probe.stdout
+
+
+def test_discover_open_dependabot_and_cli_evaluate_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    prs = [
+        {
+            "number": 30,
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+        },
+        {
+            "number": 15,
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": True,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+        },
+    ]
+    issues = [
+        {"number": 44, "user": {"login": "dependabot[bot]"}, "author_association": "NONE", "labels": []},
+        {
+            "number": 8,
+            "user": {"login": "pmgraham"},
+            "author_association": "OWNER",
+            "labels": [{"name": "dependabot"}],
+        },
+        {
+            "number": 30,
+            "user": {"login": "dependabot[bot]"},
+            "pull_request": {"url": "https://api.github.com/repos/pmgraham/datagrunt/pulls/30"},
+        },
+    ]
+
+    def fake_discover(cmd, cwd=None, *, timeout=30.0, env=None):
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps(prs), ""
+        if cmd[:2] == ["gh", "api"] and "/issues?" in cmd[-1]:
+            return 0, json.dumps([issues]), ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_discover)
+    assert dr.main(["discover", "--repo", "pmgraham/datagrunt"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"prs": [30], "issues": [8, 44]}
+
+    before_path = tmp_path / "before.json"
+    after_ok_path = tmp_path / "after_ok.json"
+    after_loss_path = tmp_path / "after_loss.json"
+    out_ok_path = tmp_path / "result_ok.json"
+    out_block_path = tmp_path / "result_block.json"
+
+    before_path.write_text(json.dumps(_make_snapshot(dr, label="before").to_dict()), encoding="utf-8")
+    after_ok_path.write_text(json.dumps(_make_snapshot(dr, label="after").to_dict()), encoding="utf-8")
+    after_loss_path.write_text(
+        json.dumps(_make_snapshot(dr, label="after", rust_tests_passed=()).to_dict()), encoding="utf-8"
+    )
+
+    pr_meta = {
+        "number": 5,
+        "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+        "body": "Minor patch bump.",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/cargo/rust/fancy-regex-0.20.2",
+        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    def fake_eval(cmd, cwd=None, *, timeout=30.0, env=None):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_meta), ""
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            return 0, "+version = 0.20.2\n", ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_eval)
+
+    rc_ok = dr.main(
+        [
+            "evaluate-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "5",
+            "--before-snapshot",
+            str(before_path),
+            "--after-snapshot",
+            str(after_ok_path),
+            "--dry-run",
+            "--out-json",
+            str(out_ok_path),
+        ]
+    )
+    assert rc_ok == 0
+    assert json.loads(out_ok_path.read_text(encoding="utf-8"))["action"] == "dry-run-ready"
+    capsys.readouterr()
+
+    rc_block = dr.main(
+        [
+            "evaluate-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "5",
+            "--before-snapshot",
+            str(before_path),
+            "--after-snapshot",
+            str(after_loss_path),
+            "--dry-run",
+            "--out-json",
+            str(out_block_path),
+        ]
+    )
+    assert rc_block == 1
+    assert json.loads(out_block_path.read_text(encoding="utf-8"))["action"] == "blocked"
+
+
+def test_dependabot_workflow_and_skill_security_invariants() -> None:
+    assert WORKFLOW_PATH.is_file(), f"Missing workflow: {WORKFLOW_PATH}"
+    assert SKILL_PATH.is_file(), f"Missing skill: {SKILL_PATH}"
+
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(wf, dict)
+    assert wf.get("permissions") == {"contents": "read"}
+
+    triggers = wf.get("on") if "on" in wf else wf.get(True)
+    assert isinstance(triggers, dict)
+    assert "pull_request_target" not in triggers, "Never use pull_request_target in Dependabot auto-resolver"
+    assert set(triggers) >= {"workflow_run", "issues", "schedule", "workflow_dispatch"}
+
+    jobs = wf["jobs"]
+    assert set(jobs) == {
+        "resolve-on-ci-complete",
+        "resolve-issue",
+        "discover",
+        "sweep-prs",
+        "merge-prs",
+        "sweep-issues",
+    }
+    assert jobs["sweep-prs"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert jobs["merge-prs"]["permissions"] == {"contents": "write", "pull-requests": "write", "issues": "write"}
+    assert "!cancelled()" in jobs["merge-prs"]["if"]
+    assert "!cancelled()" in jobs["sweep-issues"]["if"]
+    raw_wf_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "pyyaml==6.0.4" in raw_wf_text
+    assert "|| true" not in raw_wf_text
+    assert "git config --global" not in raw_wf_text
+    assert jobs["sweep-prs"]["strategy"]["max-parallel"] == 8
+    assert jobs["sweep-issues"]["strategy"]["max-parallel"] == 8
+
+    for job_id, job in jobs.items():
+        assert isinstance(job.get("timeout-minutes"), int) and 1 <= job["timeout-minutes"] <= 60
+        for step in job.get("steps") or []:
+            if "actions/checkout@" in str(step.get("uses", "")):
+                assert step.get("with", {}).get("persist-credentials") is False
+            if "astral-sh/setup-uv@" in str(step.get("uses", "")):
+                assert step.get("with", {}).get("enable-cache") is False
+            if "actions/cache@" in str(step.get("uses", "")):
+                raise AssertionError(f"Privileged resolver job {job_id} must not use untrusted actions/cache")
+            if "run" in step:
+                cmd = str(step["run"])
+                assert "${{" not in cmd, f"Inline GitHub expression in {job_id} run block"
+                assert "set -euo pipefail" in cmd, f"Missing set -euo pipefail in {job_id}"
+
+
+def test_annotated_action_tag_dereference_and_empty_pr_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    tag_sha = "1111111111111111111111111111111111111111"
+    commit_sha = "2222222222222222222222222222222222222222"
+
+    def fake_run(cmd, cwd=None, *, timeout=30.0, env=None):
+        if cmd[:3] == ["gh", "api", "repos/actions/checkout/git/ref/tags/v4"]:
+            return 0, json.dumps({"object": {"type": "tag", "sha": tag_sha}}), ""
+        if cmd[:3] == ["gh", "api", f"repos/actions/checkout/git/tags/{tag_sha}"]:
+            return 0, json.dumps({"object": {"type": "commit", "sha": commit_sha}}), ""
+        if cmd[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(dr, "run_command", fake_run)
+    resolved = dr._resolve_github_action_commit_sha("actions/checkout", "v4", gh_env={})
+    assert resolved == commit_sha
+
+    status, detail = dr._check_pr_ci_status("pmgraham/datagrunt", 10, gh_env={})
+    assert status == "pending"
+    assert "No CI checks" in detail
+
+
+def test_stale_base_branch_deferral_and_trial_merge_conflict_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    repo = "pmgraham/datagrunt"
+    gh_calls: list[list[str]] = []
+
+    pr_meta = {
+        "number": 77,
+        "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "baseRefOid": "0000000000000000000000000000000000000000",
+        "headRefName": "dependabot/cargo/rust/fancy-regex-0.20.2",
+        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mergeStateStatus": "CLEAN",
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "state": "OPEN",
+    }
+
+    base_fetches = 0
+
+    def fake_create_wt(repo_dir: Path, wt_path: Path, ref: str, branch_name: str | None = None) -> None:
+        wt_path.mkdir(parents=True, exist_ok=True)
+
+    def fake_remove_wt(repo_dir: Path, wt_path: Path) -> None:
+        return None
+
+    def fake_capture_snapshot(wt_path: Path, label: str, *, run_smoke: bool = True):
+        return _make_snapshot(dr, label=label, commit_sha="0000000000000000000000000000000000000000")
+
+    def fake_run_command(cmd, cwd=None, *, timeout=30.0, env=None):
+        nonlocal base_fetches
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[:3] == ["git", "fetch", "origin"] and ":refs/remotes/origin/main" in argv[3]:
+                base_fetches += 1
+                return 0, "", ""
+            if argv[1:3] == ["rev-parse", "refs/remotes/origin/main"]:
+                # Base branch advances before merge_lock check
+                sha = "0" * 40 if base_fetches <= 1 else "9" * 40
+                return 0, sha, ""
+            if len(argv) >= 3 and argv[1] == "rev-parse" and argv[2].startswith("refs/remotes/origin/dg-pr-"):
+                return 0, "a" * 40, ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            gh_calls.append(argv)
+            if argv[1:3] == ["pr", "view"]:
+                return 0, json.dumps(pr_meta), ""
+            if argv[1:3] in (["pr", "comment"], ["pr", "edit"]):
+                return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", fake_create_wt)
+    monkeypatch.setattr(dr, "_remove_worktree", fake_remove_wt)
+    monkeypatch.setattr(dr, "capture_snapshot", fake_capture_snapshot)
+    monkeypatch.setattr(dr, "run_command", fake_run_command)
+
+    stale_res = dr.resolve_dependabot_prs_parallel(repo, [77], tmp_path, max_workers=1, dry_run=False)[0]
+    assert stale_res.action == "blocked"
+    assert stale_res.merged is False
+    assert "advancing" in stale_res.summary.lower()
+    assert base_fetches >= 3
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in gh_calls)
+
+    # Also verify trial-merge conflict blocks PR cleanly without snapshot or merge
+    monkeypatch.setattr(dr, "_trial_merge_pr_head", lambda wt, sha: (False, "Trial merge conflict"))
+    conflict_res = dr.resolve_dependabot_prs_parallel(repo, [77], tmp_path, max_workers=1, dry_run=False)[0]
+    assert conflict_res.action == "blocked"
+    assert conflict_res.merged is False
+    assert "conflict" in conflict_res.summary.lower()
+
+
+def test_install_tesseract_script_isolates_apt_sources(tmp_path: Path) -> None:
+    script_path = SCRIPTS_DIR / "ci" / "install_tesseract.sh"
+    assert script_path.is_file()
+
+    apt_etc = tmp_path / "etc_apt"
+    (apt_etc / "sources.list.d").mkdir(parents=True)
+    (apt_etc / "sources.list").write_text(
+        "deb http://archive.ubuntu.com/ubuntu noble main\n"
+        "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n",
+        encoding="utf-8",
+    )
+    (apt_etc / "sources.list.d" / "ubuntu.sources").write_text(
+        "URIs: http://archive.ubuntu.com/ubuntu/\n", encoding="utf-8"
+    )
+    (apt_etc / "sources.list.d" / "microsoft-prod.list").write_text(
+        "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n",
+        encoding="utf-8",
+    )
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    marker = tmp_path / "installed.flag"
+    apt_log = tmp_path / "apt_sources_seen.txt"
+    fake_tess = fake_bin / "fake-tesseract"
+
+    fake_apt = fake_bin / "fake-apt-get"
+    fake_apt.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == Dir::Etc::sourcelist=* ]]; then\n'
+        '    cat "${arg#Dir::Etc::sourcelist=}" >> "$APT_LOG"\n'
+        "  fi\n"
+        '  if [[ "$arg" == Dir::Etc::sourceparts=* ]]; then\n'
+        '    ls -1 "${arg#Dir::Etc::sourceparts=}" >> "$APT_LOG"\n'
+        "  fi\n"
+        '  if [[ "$arg" == "install" ]]; then\n'
+        '    touch "$MARKER_FILE"\n'
+        '    printf \'#!/usr/bin/env bash\\necho "tesseract 5.3.4"\\n\' > "$TESS_OUT"\n'
+        '    chmod +x "$TESS_OUT"\n'
+        "  fi\n"
+        "done\n",
+        encoding="utf-8",
+    )
+    fake_apt.chmod(0o755)
+
+    env = {
+        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "APT_ETC_DIR": str(apt_etc),
+        "APT_GET_BIN": str(fake_apt),
+        "TESSERACT_BIN": str(fake_tess),
+        "TESS_OUT": str(fake_tess),
+        "USE_SUDO": "0",
+        "MARKER_FILE": str(marker),
+        "APT_LOG": str(apt_log),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    res = subprocess.run(["bash", str(script_path)], env=env, capture_output=True, text=True, check=False, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert marker.is_file()
+    seen = apt_log.read_text(encoding="utf-8")
+    assert "packages.microsoft.com" not in seen
+    assert "microsoft-prod.list" not in seen
+    assert "ubuntu.sources" in seen

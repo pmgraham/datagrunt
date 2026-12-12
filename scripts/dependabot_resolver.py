@@ -1,0 +1,3693 @@
+#!/usr/bin/env python3
+"""Parallel Dependabot PR and issue auto-resolver with zero-functional-loss verification."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any, Final
+
+try:
+    importlib.import_module("dotenv").load_dotenv()
+except Exception:
+    pass
+
+_DEFAULT_MODELS: Final[tuple[str, ...]] = ("gemini-4-hydrogen", "gemini-4-neon")
+_RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
+    "429",
+    "resource_exhausted",
+    "quota exceeded",
+    "503",
+    "unavailable",
+    "high demand",
+)
+_GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/@~^][A-Za-z0-9._/@~^-]*$")
+_REPO_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_SHORT_OR_FULL_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^(?:sha256:)?[0-9a-f]{7,64}$", re.IGNORECASE)
+_FULL_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
+_SEMVER_RE: Final[re.Pattern[str]] = re.compile(r"^[vV=<>~^!]*\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_TRUSTED_BOT_LOGINS: Final[frozenset[str]] = frozenset({"dependabot[bot]", "app/dependabot"})
+_SELF_BOT_LOGINS: Final[frozenset[str]] = frozenset({"github-actions[bot]", "app/github-actions"})
+_TRUSTED_ISSUE_ASSOCIATIONS: Final[frozenset[str]] = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+_PIP_FILES: Final[frozenset[str]] = frozenset({"pyproject.toml", "uv.lock"})
+_CARGO_FILES: Final[frozenset[str]] = frozenset(
+    {
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/datagrunt-core/Cargo.toml",
+        "rust/datagrunt-python/Cargo.toml",
+    }
+)
+_ALLOWED_ACTION_PREFIXES: Final[tuple[str, ...]] = (
+    "./.github/",
+    "actions/",
+    "github/",
+    "pmgraham/",
+    "PyO3/maturin-action@",
+    "astral-sh/setup-uv@",
+    "dtolnay/rust-toolchain@",
+    "pypa/gh-action-pypi-publish@",
+)
+_RUNTIME_DEPS_KNOWN: Final[frozenset[str]] = frozenset(
+    {
+        "duckdb",
+        "polars",
+        "pyarrow",
+        "xlsxwriter",
+        "fastexcel",
+        "pypdfium2",
+        "pillow",
+        "pydantic",
+        "httpx",
+        "httpx2",
+        "anyio",
+        "mcp",
+    }
+)
+_KNOWN_PIP_PACKAGES: Final[frozenset[str]] = _RUNTIME_DEPS_KNOWN | frozenset(
+    {
+        "pytest",
+        "pytest-cov",
+        "pytest-xdist",
+        "ruff",
+        "mypy",
+        "bumpver",
+        "maturin",
+        "pre-commit",
+        "reportlab",
+        "hypothesis",
+        "markdown-it-py",
+    }
+)
+
+_CMD_TIMEOUT_SECONDS: Final[float] = 60.0
+_BUILD_TIMEOUT_SECONDS: Final[float] = 480.0
+_TEST_TIMEOUT_SECONDS: Final[float] = 1200.0
+_SMOKE_TIMEOUT_SECONDS: Final[float] = 120.0
+_CI_POLL_INTERVAL_SECONDS: Final[float] = 10.0
+_CI_MAX_POLL_SECONDS: Final[float] = 600.0
+_ISSUE_PR_CI_WAIT_SECONDS: Final[float] = 30.0
+_AI_SUBPROCESS_TIMEOUT_SECONDS: Final[float] = 240.0
+_MAX_DIFF_CHARS: Final[int] = 25_000
+_MAX_BODY_CHARS: Final[int] = 12_000
+_MAX_REVERIFY_ATTEMPTS: Final[int] = 2
+
+_SCRUBBED_ENV_VARS: Final[tuple[str, ...]] = (
+    "SITE_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "BUMP_APP_PRIVATE_KEY",
+    "SITE_APP_PRIVATE_KEY",
+    "GIT_CONFIG_COUNT",
+)
+_AI_ALLOWED_ENV_KEYS: Final[tuple[str, ...]] = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "GEMINI_API_KEY",
+    "USE_VERTEX",
+    "GCP_PROJECT",
+    "GCP_LOCATION",
+    "ANTIGRAVITY_MODELS",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+)
+_PATH_ARG_KEY_FRAGMENTS: Final[tuple[str, ...]] = ("path", "file", "dir", "target", "root", "dest", "src")
+_READ_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "view_file",
+    "list_directory",
+    "search_directory",
+    "find_file",
+)
+_SENSITIVE_FILENAMES: Final[frozenset[str]] = frozenset(
+    {
+        ".env",
+        "providers.env",
+        "providers.json",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials.json",
+    }
+)
+_SENSITIVE_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key", ".p12", ".pfx")
+_SENSITIVE_DIR_PARTS: Final[frozenset[str]] = frozenset(
+    {
+        ".git",
+        ".antigravity_sessions",
+        ".antigravity_brain",
+    }
+)
+_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
+
+_BREAKING_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
+    ("breaking_change_header", re.compile(r"\bBREAKING[ -]CHANGE\b")),
+    (
+        "breaking_changes_phrase",
+        re.compile(
+            r"(?<!no\s)(?<!without\s)(?<!non-)\bbreaking\s+changes?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("backward_incompatible", re.compile(r"\bbackwards?[- ]incompatible\b", re.IGNORECASE)),
+    ("drops_support", re.compile(r"\bdrops?\s+(?:support\s+for\s+)?[a-z0-9._-]+", re.IGNORECASE)),
+    ("no_longer_supported", re.compile(r"\bno\s+longer\s+supported\b", re.IGNORECASE)),
+)
+_CARGO_TEST_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
+_PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:\[gw\d+\]\s+\[\s*\d+%\]\s+(?:(PASSED|FAILED|ERROR|SKIPPED)\s+(\S+?\.py::\S+)|(\S+?\.py::\S+)\s+(PASSED|FAILED|ERROR|SKIPPED))|"
+    r"([^\s]+?\.py::\S+)\s+(PASSED|FAILED|ERROR|SKIPPED)(?:\s+\[.*\])?)$"
+)
+_PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
+_TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
+    re.IGNORECASE,
+)
+_TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s;]+)",
+    re.IGNORECASE,
+)
+_BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
+    r"Bumps\s+\[([^\]]+)\](?:\([^)]*\))?\s+from\s+`?([^\s`]+)`?\s+to\s+`?([^\s`]+)`?",
+    re.IGNORECASE,
+)
+_PY_REQ_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:requires[- ]python\s*=\s*[\"']>=?|requires?\s+python\s*(?:>=?\s*)?|python\s*>=)\s*(\d+\.\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_PY_DROP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:drops?\s+(?:support\s+for\s+)?python|python\s+(\d+\.\d+)\s+(?:is\s+)?no\s+longer\s+supported)"
+    r"(?:\s+(\d+\.\d+))?",
+    re.IGNORECASE,
+)
+_USES_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)(.*)$")
+
+_GIT_FETCH_LOCK: Final[threading.Lock] = threading.Lock()
+
+
+def validate_repo(repo: str) -> str:
+    """Validate a GitHub `owner/repo` identifier, rejecting traversal, whitespace, and leading dashes."""
+    if not isinstance(repo, str) or not repo or len(repo) > 200:
+        raise ValueError(f"Invalid repository identifier: {repo!r}")
+    if any(ch.isspace() for ch in repo) or repo.startswith("-") or ".." in repo:
+        raise ValueError(f"Invalid repository identifier: {repo!r}")
+    parts = repo.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Repository must be in 'owner/repo' format: {repo!r}")
+    owner, name = parts
+    if _REPO_SEGMENT_RE.fullmatch(owner) is None or _REPO_SEGMENT_RE.fullmatch(name) is None:
+        raise ValueError(f"Invalid repository owner or name in {repo!r}")
+    return repo
+
+
+def validate_git_ref(ref: str) -> str:
+    """Validate a git commit/ref argument, rejecting leading dashes, traversal, and whitespace."""
+    if not isinstance(ref, str) or not ref or len(ref) > 256:
+        raise ValueError(f"Invalid git ref: {ref!r}")
+    if ref.startswith("-") or ".." in ref or _GIT_REF_RE.fullmatch(ref) is None:
+        raise ValueError(f"Invalid git ref: {ref!r}")
+    return ref
+
+
+def validate_positive_int(val: object) -> int:
+    """Validate a positive integer PR or issue number, rejecting booleans and non-positive values."""
+    if isinstance(val, bool):
+        raise ValueError(f"Boolean is not a valid positive integer: {val!r}")
+    if isinstance(val, int):
+        if val <= 0:
+            raise ValueError(f"Value must be a positive integer: {val!r}")
+        return val
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not (cleaned.isascii() and cleaned.isdigit()):
+            raise ValueError(f"Invalid positive integer string: {val!r}")
+        parsed = int(cleaned)
+        if parsed <= 0:
+            raise ValueError(f"Value must be a positive integer: {val!r}")
+        return parsed
+    raise ValueError(f"Expected int or str for positive integer, got {type(val).__name__}")
+
+
+def _validate_relative_path(raw: str) -> str:
+    """Validate and normalize a relative POSIX repository path, rejecting traversal and NUL bytes."""
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or "\\" in raw:
+        raise ValueError(f"Invalid repository file path: {raw!r}")
+    if raw.startswith("/"):
+        raise ValueError(f"Absolute paths are not allowed: {raw!r}")
+    posix = PurePosixPath(raw)
+    if ".." in posix.parts or "." in posix.parts:
+        raise ValueError(f"Path traversal is not allowed: {raw!r}")
+    normalized = posix.as_posix()
+    if normalized in ("", ".") or normalized.startswith(".git/"):
+        raise ValueError(f"Invalid repository file path: {raw!r}")
+    return normalized
+
+
+@dataclass(frozen=True)
+class VerificationSnapshot:
+    """Immutable verification snapshot of Rust, Python (both backends), lint, type, and smoke state."""
+
+    label: str
+    commit_sha: str
+    cargo_clippy_ok: bool
+    cargo_fmt_ok: bool
+    rust_tests_passed: tuple[str, ...]
+    rust_tests_failed: tuple[str, ...]
+    rust_tests_skipped: tuple[str, ...]
+    py_rust_tests_passed: tuple[str, ...]
+    py_rust_tests_failed: tuple[str, ...]
+    py_rust_tests_skipped: tuple[str, ...]
+    py_fallback_tests_passed: tuple[str, ...]
+    py_fallback_tests_failed: tuple[str, ...]
+    py_fallback_tests_skipped: tuple[str, ...]
+    ruff_ok: bool
+    mypy_ok: bool
+    smoke_ok: bool
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize snapshot to a JSON-compatible dictionary."""
+        return {
+            "label": self.label,
+            "commit_sha": self.commit_sha,
+            "cargo_clippy_ok": self.cargo_clippy_ok,
+            "cargo_fmt_ok": self.cargo_fmt_ok,
+            "rust_tests_passed": list(self.rust_tests_passed),
+            "rust_tests_failed": list(self.rust_tests_failed),
+            "rust_tests_skipped": list(self.rust_tests_skipped),
+            "py_rust_tests_passed": list(self.py_rust_tests_passed),
+            "py_rust_tests_failed": list(self.py_rust_tests_failed),
+            "py_rust_tests_skipped": list(self.py_rust_tests_skipped),
+            "py_fallback_tests_passed": list(self.py_fallback_tests_passed),
+            "py_fallback_tests_failed": list(self.py_fallback_tests_failed),
+            "py_fallback_tests_skipped": list(self.py_fallback_tests_skipped),
+            "ruff_ok": self.ruff_ok,
+            "mypy_ok": self.mypy_ok,
+            "smoke_ok": self.smoke_ok,
+            "errors": list(self.errors),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> VerificationSnapshot:
+        """Deserialize a snapshot from a JSON-loaded mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Snapshot payload must be a mapping")
+
+        def _tuple_strs(key: str) -> tuple[str, ...]:
+            raw = data.get(key, ())
+            if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+                raise ValueError(f"Snapshot field '{key}' must be a sequence of strings")
+            return tuple(str(item) for item in raw)
+
+        return cls(
+            label=str(data.get("label", "")),
+            commit_sha=str(data.get("commit_sha", "")),
+            cargo_clippy_ok=bool(data.get("cargo_clippy_ok", False)),
+            cargo_fmt_ok=bool(data.get("cargo_fmt_ok", False)),
+            rust_tests_passed=_tuple_strs("rust_tests_passed"),
+            rust_tests_failed=_tuple_strs("rust_tests_failed"),
+            rust_tests_skipped=_tuple_strs("rust_tests_skipped"),
+            py_rust_tests_passed=_tuple_strs("py_rust_tests_passed"),
+            py_rust_tests_failed=_tuple_strs("py_rust_tests_failed"),
+            py_rust_tests_skipped=_tuple_strs("py_rust_tests_skipped"),
+            py_fallback_tests_passed=_tuple_strs("py_fallback_tests_passed"),
+            py_fallback_tests_failed=_tuple_strs("py_fallback_tests_failed"),
+            py_fallback_tests_skipped=_tuple_strs("py_fallback_tests_skipped"),
+            ruff_ok=bool(data.get("ruff_ok", False)),
+            mypy_ok=bool(data.get("mypy_ok", False)),
+            smoke_ok=bool(data.get("smoke_ok", False)),
+            errors=_tuple_strs("errors"),
+        )
+
+
+@dataclass(frozen=True)
+class FunctionalLossReport:
+    """Result of comparing before and after VerificationSnapshots for functional regressions."""
+
+    has_functional_loss: bool
+    missing_rust_tests: tuple[str, ...]
+    missing_py_rust_tests: tuple[str, ...]
+    missing_py_fallback_tests: tuple[str, ...]
+    new_rust_failures: tuple[str, ...]
+    new_py_rust_failures: tuple[str, ...]
+    new_py_fallback_failures: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DependencyUpdate:
+    """Parsed dependency bump metadata from a Dependabot PR or issue."""
+
+    package: str
+    from_version: str
+    to_version: str
+    ecosystem: str
+    bump_type: str
+
+
+@dataclass(frozen=True)
+class BreakingChangeReport:
+    """Assessment of potential breaking changes across deterministic and optional AI checks."""
+
+    has_breaking_changes: bool
+    confidence: str
+    reasons: tuple[str, ...]
+    signals: tuple[str, ...]
+    ai_reviewed: bool
+    ai_model: str | None
+
+
+@dataclass(frozen=True)
+class ResolutionResult:
+    """Outcome record for evaluating or resolving a single Dependabot PR or issue."""
+
+    kind: str
+    number: int
+    action: str
+    approved: bool
+    merged: bool
+    closed: bool
+    summary: str
+    details: dict[str, object] = field(default_factory=dict)
+
+
+def run_command(
+    cmd: Sequence[str],
+    cwd: Path | str | None = None,
+    *,
+    timeout: float = _CMD_TIMEOUT_SECONDS,
+    env: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
+) -> tuple[int, str, str]:
+    """Run a subprocess argv sequence with shell=False and a bounded timeout."""
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
+        raise TypeError("cmd must be a non-empty sequence of string arguments")
+    argv = list(cmd)
+    if any(not isinstance(part, str) or not part for part in argv):
+        raise ValueError("every command argument must be a non-empty string")
+    if timeout <= 0 or timeout > 3600:
+        raise ValueError(f"timeout out of bounds (0, 3600]: {timeout}")
+    try:
+        res = subprocess.run(
+            argv,
+            shell=False,
+            text=True,
+            input=stdin_text,
+            capture_output=True,
+            cwd=cwd,
+            timeout=timeout,
+            env=dict(env) if env is not None else None,
+        )
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return 124, out.strip(), f"Command timed out after {timeout}s: {' '.join(argv)}"
+    except OSError as exc:
+        return 127, "", f"Failed to execute {argv[0]}: {exc}"
+
+
+def is_trusted_dependabot_pr(pr_meta: Mapping[str, object], expected_repo: str) -> tuple[bool, str]:
+    """Verify PR originates from trusted Dependabot in the expected repository and is not a draft or fork."""
+    checked_repo = validate_repo(expected_repo)
+    expected_owner, _ = checked_repo.split("/")
+    if not isinstance(pr_meta, Mapping):
+        return False, "PR metadata must be a mapping"
+
+    author = pr_meta.get("author")
+    login = author.get("login") if isinstance(author, Mapping) else None
+    if not isinstance(login, str) or login not in _TRUSTED_BOT_LOGINS:
+        return False, f"Untrusted PR author login: {login!r}"
+
+    if pr_meta.get("isDraft") is not False:
+        return False, "Draft or indeterminate-draft PRs are excluded from auto-resolution"
+
+    if pr_meta.get("isCrossRepository") is not False:
+        return False, "Cross-repository / fork or indeterminate-origin PRs are untrusted"
+
+    head_owner = pr_meta.get("headRepositoryOwner")
+    head_login = head_owner.get("login") if isinstance(head_owner, Mapping) else None
+    if not isinstance(head_login, str) or head_login.lower() != expected_owner.lower():
+        return False, f"Untrusted headRepositoryOwner: {head_login!r} != {expected_owner!r}"
+
+    return True, f"Trusted Dependabot PR from {login}"
+
+
+def is_trusted_dependabot_issue(issue_meta: Mapping[str, object]) -> tuple[bool, str]:
+    """Verify issue was opened by Dependabot or labeled 'dependabot' by a repository maintainer."""
+    if not isinstance(issue_meta, Mapping):
+        return False, "Issue metadata must be a mapping"
+
+    author = issue_meta.get("author")
+    if not isinstance(author, Mapping):
+        author = issue_meta.get("user")
+    login = author.get("login") if isinstance(author, Mapping) else None
+    if isinstance(login, str) and login in _TRUSTED_BOT_LOGINS:
+        return True, f"Trusted Dependabot issue from {login}"
+
+    raw_labels = issue_meta.get("labels", ())
+    label_names: set[str] = set()
+    if isinstance(raw_labels, Sequence) and not isinstance(raw_labels, (str, bytes)):
+        for item in raw_labels:
+            if isinstance(item, Mapping):
+                name = item.get("name")
+                if isinstance(name, str) and name.strip():
+                    label_names.add(name.strip().lower())
+            elif isinstance(item, str) and item.strip():
+                label_names.add(item.strip().lower())
+
+    raw_assoc = issue_meta.get("authorAssociation")
+    if not raw_assoc:
+        raw_assoc = issue_meta.get("author_association")
+    assoc = str(raw_assoc or "").upper()
+    if "dependabot" in label_names and assoc in _TRUSTED_ISSUE_ASSOCIATIONS:
+        return True, f"Trusted dependabot-labeled issue from {assoc}"
+
+    return False, f"Untrusted issue author={login!r}, association={assoc!r}, labels={sorted(label_names)}"
+
+
+def _is_allowed_workflow_path(normalized_path: str) -> bool:
+    posix = PurePosixPath(normalized_path)
+    if posix.parent == PurePosixPath(".github/workflows") and posix.suffix in {".yml", ".yaml"} and bool(posix.stem):
+        return True
+    parts = posix.parts
+    return (
+        len(parts) == 4
+        and parts[0] == ".github"
+        and parts[1] == "actions"
+        and bool(parts[2])
+        and parts[3] in {"action.yml", "action.yaml"}
+    )
+
+
+def verify_changed_files_containment(changed_files: Sequence[str], ecosystem: str) -> tuple[bool, tuple[str, ...]]:
+    """Enforce path traversal safety and strict per-ecosystem file allowlists."""
+    if not changed_files:
+        return False, ("<no-changed-files>",)
+
+    violations: list[str] = []
+    for raw in changed_files:
+        try:
+            norm = _validate_relative_path(raw)
+        except ValueError:
+            violations.append(str(raw))
+            continue
+
+        if ecosystem == "pip":
+            allowed = norm in _PIP_FILES
+        elif ecosystem == "cargo":
+            allowed = norm in _CARGO_FILES
+        elif ecosystem == "github-actions":
+            allowed = _is_allowed_workflow_path(norm)
+        elif ecosystem == "unknown":
+            allowed = norm in _PIP_FILES or norm in _CARGO_FILES or _is_allowed_workflow_path(norm)
+        else:
+            allowed = False
+
+        if not allowed:
+            violations.append(norm)
+
+    return len(violations) == 0, tuple(violations)
+
+
+def _read_repo_pip_packages(repo_dir: Path | None) -> set[str]:
+    packages: set[str] = set(_KNOWN_PIP_PACKAGES)
+    if repo_dir is None:
+        return packages
+    pyproject = repo_dir / "pyproject.toml"
+    if not pyproject.is_file():
+        return packages
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except Exception:
+        return packages
+    project = data.get("project", {}) if isinstance(data, dict) else {}
+    if not isinstance(project, dict):
+        return packages
+    specs: list[str] = []
+    if isinstance(project.get("dependencies"), list):
+        specs.extend(str(s) for s in project["dependencies"])
+    opt = project.get("optional-dependencies", {})
+    if isinstance(opt, dict):
+        for group in opt.values():
+            if isinstance(group, list):
+                specs.extend(str(s) for s in group)
+    for spec in specs:
+        m = re.match(r"^\s*([A-Za-z0-9._-]+)", spec)
+        if m:
+            packages.add(m.group(1).lower())
+    return packages
+
+
+def _read_repo_cargo_packages(repo_dir: Path | None) -> set[str]:
+    packages: set[str] = set()
+    if repo_dir is None:
+        return packages
+    for rel in ("rust/datagrunt-core/Cargo.toml", "rust/datagrunt-python/Cargo.toml", "rust/Cargo.toml"):
+        p = repo_dir / rel
+        if not p.is_file():
+            continue
+        try:
+            data = tomllib.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for sec in ("dependencies", "dev-dependencies"):
+            deps = data.get(sec, {}) if isinstance(data, dict) else {}
+            if isinstance(deps, dict):
+                packages.update(str(k).lower() for k in deps.keys())
+    return packages
+
+
+def _extract_title_package_hint(title: str, body: str) -> str:
+    m1 = _TITLE_BUMP_RE.search(title or "")
+    if m1 is not None:
+        return m1.group(1).strip("`\"' ")
+    m2 = _BODY_BUMPS_RE.search(body or "")
+    if m2 is not None:
+        return m2.group(1).strip("`\"' ")
+    m3 = _TITLE_BUMP_IN_RE.search(title or "")
+    if m3 is not None:
+        return m3.group(1).strip("`\"' ")
+    return ""
+
+
+def _infer_ecosystem_from_files(
+    changed_files: Sequence[str],
+    title: str,
+    body: str,
+    *,
+    repo_dir: Path | None = None,
+) -> str:
+    ecosystems: set[str] = set()
+    for raw in changed_files:
+        try:
+            norm = _validate_relative_path(raw)
+        except ValueError:
+            return "unknown"
+        if norm in _PIP_FILES:
+            ecosystems.add("pip")
+        elif norm in _CARGO_FILES:
+            ecosystems.add("cargo")
+        elif _is_allowed_workflow_path(norm):
+            ecosystems.add("github-actions")
+        else:
+            ecosystems.add("other")
+
+    if len(ecosystems) == 1 and "other" not in ecosystems:
+        return next(iter(ecosystems))
+    if not ecosystems:
+        combined = f"{title}\n{body}".lower()
+        pkg_hint = _extract_title_package_hint(title, body).lower()
+        if "in /rust" in combined or "cargo.toml" in combined or "cargo.lock" in combined or "crates.io" in combined:
+            return "cargo"
+        if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
+            return "github-actions"
+        if "/" in pkg_hint and any(pkg_hint.startswith(p.rstrip("@").lower()) for p in _ALLOWED_ACTION_PREFIXES):
+            return "github-actions"
+        if (
+            "pyproject.toml" in combined
+            or "uv.lock" in combined
+            or re.search(r"\b(?:pip|pypi|requirements?)\b", combined) is not None
+        ):
+            return "pip"
+        if pkg_hint:
+            if pkg_hint in _read_repo_pip_packages(repo_dir):
+                return "pip"
+            if pkg_hint in _read_repo_cargo_packages(repo_dir):
+                return "cargo"
+    return "unknown"
+
+
+def _parse_semver_tuple(version: str) -> tuple[int, int, int] | None:
+    cleaned = version.strip()
+    if not cleaned:
+        return None
+    if "," in cleaned:
+        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+        for part in parts:
+            if part.startswith(">="):
+                cleaned = part
+                break
+        else:
+            cleaned = parts[0]
+    match = _SEMVER_RE.match(cleaned)
+    if match is None:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def _classify_bump(from_version: str, to_version: str) -> str:
+    from_clean = from_version.strip()
+    to_clean = to_version.strip()
+    if _SHORT_OR_FULL_SHA_RE.fullmatch(from_clean) or _SHORT_OR_FULL_SHA_RE.fullmatch(to_clean):
+        return "digest"
+    if "," in from_clean or "," in to_clean:
+        from_parts = [p.strip() for p in from_clean.split(",") if p.strip()]
+        to_parts = [p.strip() for p in to_clean.split(",") if p.strip()]
+        from_changed = [p for p in from_parts if p not in to_parts] or from_parts
+        to_changed = [p for p in to_parts if p not in from_parts] or to_parts
+        from_clean = from_changed[-1]
+        to_clean = to_changed[-1]
+    from_ver = _parse_semver_tuple(from_clean)
+    to_ver = _parse_semver_tuple(to_clean)
+    if from_ver is None or to_ver is None:
+        return "unknown"
+    if to_ver[0] != from_ver[0]:
+        return "major"
+    if to_ver[1] != from_ver[1]:
+        return "minor"
+    if to_ver[2] != from_ver[2]:
+        return "patch"
+    return "patch" if from_version.strip() != to_version.strip() else "unknown"
+
+
+def parse_dependency_update(
+    title: str,
+    body: str,
+    changed_files: Sequence[str],
+    *,
+    repo_dir: Path | None = None,
+) -> DependencyUpdate:
+    """Extract package name, version transition, ecosystem, and semver bump type."""
+    title_str = title or ""
+    body_str = body or ""
+    ecosystem = _infer_ecosystem_from_files(changed_files, title_str, body_str, repo_dir=repo_dir)
+
+    package = ""
+    from_version = ""
+    to_version = ""
+
+    match = _TITLE_BUMP_RE.search(title_str)
+    if match is not None:
+        package = match.group(1).strip("`\"' ")
+        from_version = match.group(2).strip("`\"' ")
+        to_version = match.group(3).strip("`\"' ")
+    else:
+        body_match = _BODY_BUMPS_RE.search(body_str)
+        if body_match is not None:
+            package = body_match.group(1).strip("`\"' ")
+            from_version = body_match.group(2).strip("`\"' ")
+            to_version = body_match.group(3).strip("`\"' ")
+        else:
+            to_match = _TITLE_BUMP_IN_RE.search(title_str)
+            if to_match is not None:
+                package = to_match.group(1).strip("`\"' ")
+                to_version = to_match.group(2).strip("`\"' ")
+
+    bump_type = _classify_bump(from_version, to_version)
+    return DependencyUpdate(
+        package=package,
+        from_version=from_version,
+        to_version=to_version,
+        ecosystem=ecosystem,
+        bump_type=bump_type,
+    )
+
+
+def _read_repo_python_min_version(repo_dir: Path) -> tuple[int, int, int] | None:
+    pyproject = repo_dir / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    text = pyproject.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r'requires-python\s*=\s*"[^"]*?(\d+)\.(\d+)(?:\.(\d+))?[^"]*"', text)
+    if match is not None:
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+    return None
+
+
+def _added_diff_lines(diff_text: str) -> str:
+    added: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+    return "\n".join(added)
+
+
+def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            rel = line[6:].strip()
+            try:
+                norm = _validate_relative_path(rel)
+            except ValueError:
+                continue
+            if _is_allowed_workflow_path(norm) and norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+    return paths
+
+
+def _check_yaml_structure(content: str, path_label: str) -> list[str]:
+    errors: list[str] = []
+    if not content.strip():
+        return [f"Workflow file {path_label} is empty"]
+
+    try:
+        yaml_mod: Any = importlib.import_module("yaml")
+    except ImportError:
+        return [f"PyYAML is required to validate workflow file {path_label}"]
+
+    try:
+        loaded = yaml_mod.safe_load(content)
+        if not isinstance(loaded, dict):
+            errors.append(f"Workflow file {path_label} top-level YAML must be a mapping")
+    except Exception as exc:
+        errors.append(f"Workflow file {path_label} invalid YAML: {exc}")
+
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+            errors.append(f"{path_label}:{lineno}: tab indentation is invalid in YAML")
+            break
+    return errors
+
+
+def _validate_uses_ref(ref_spec: str, location: str, failures: list[str], signals: list[str]) -> None:
+    if ref_spec.startswith("./") or ref_spec.startswith("docker://"):
+        if not ref_spec.startswith("./.github/"):
+            failures.append(f"{location}: local action '{ref_spec}' outside ./.github/")
+            if "disallowed_github_action" not in signals:
+                signals.append("disallowed_github_action")
+        return
+    if not ref_spec.startswith(_ALLOWED_ACTION_PREFIXES):
+        failures.append(f"{location}: action '{ref_spec}' is outside repository allowlist")
+        if "disallowed_github_action" not in signals:
+            signals.append("disallowed_github_action")
+    if "@" not in ref_spec:
+        failures.append(f"{location}: action reference missing '@<sha>' pin: {ref_spec}")
+        if "unpinned_github_action" not in signals:
+            signals.append("unpinned_github_action")
+        return
+    _, _, ref = ref_spec.partition("@")
+    if _FULL_SHA_RE.fullmatch(ref) is None:
+        failures.append(f"{location}: action '{ref_spec}' is not pinned to a 40-char lowercase commit SHA")
+        if "unpinned_github_action" not in signals:
+            signals.append("unpinned_github_action")
+
+
+def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], list[str]]:
+    """Verify SHA pinning, repository allowlist, and YAML validity for GitHub Actions workflow files."""
+    failures: list[str] = []
+    signals: list[str] = []
+    changed_paths = _extract_changed_workflow_paths(diff_text)
+
+    if not changed_paths and (repo_dir / ".github" / "workflows").is_dir():
+        for wf in sorted((repo_dir / ".github" / "workflows").iterdir()):
+            if wf.is_file() and wf.suffix in {".yml", ".yaml"}:
+                changed_paths.append(wf.relative_to(repo_dir).as_posix())
+
+    for rel_path in changed_paths:
+        target = repo_dir / rel_path
+        if not target.is_file():
+            continue
+        content = target.read_text(encoding="utf-8", errors="replace")
+        yaml_errs = _check_yaml_structure(content, rel_path)
+        if yaml_errs:
+            failures.extend(yaml_errs)
+            if "invalid_workflow_yaml" not in signals:
+                signals.append("invalid_workflow_yaml")
+
+        for lineno, line in enumerate(content.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            uses_match = _USES_RE.match(line)
+            if uses_match is None:
+                continue
+            ref_spec = uses_match.group(1).strip("\"'")
+            _validate_uses_ref(ref_spec, f"{rel_path}:{lineno}", failures, signals)
+
+    for line in _added_diff_lines(diff_text).splitlines():
+        if line.strip().startswith("#"):
+            continue
+        uses_match = _USES_RE.match(line)
+        if uses_match is None:
+            continue
+        ref_spec = uses_match.group(1).strip("\"'")
+        _validate_uses_ref(ref_spec, "Diff", failures, signals)
+
+    return failures, list(dict.fromkeys(signals))
+
+
+def _check_pillow_spec(spec: str, failures: list[str], signals: list[str]) -> None:
+    if not spec.lower().startswith("pillow"):
+        return
+    rest = spec[len("pillow") :].strip()
+    if "<" in rest or "==" in rest or not rest.startswith(">="):
+        failures.append(f"Pillow runtime floor must remain '>=13.0.0' or higher without upper bounds: {spec!r}")
+        signals.append("pillow_security_floor_lowered")
+        return
+    ver = _parse_semver_tuple(rest[2:])
+    if ver is None or ver < (13, 0, 0):
+        failures.append(f"Pillow floor lowered below >=13.0.0: {spec!r}")
+        signals.append("pillow_security_floor_lowered")
+
+
+def _check_datagrunt_manifest_invariants(
+    repo_dir: Path, added_diff: str, ecosystem: str
+) -> tuple[list[str], list[str]]:
+    """Check datagrunt-specific Python floor, PyO3 abi3-py311 ABI, and library dependency-floor rules."""
+    failures: list[str] = []
+    signals: list[str] = []
+
+    pyproject_path = repo_dir / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            failures.append(f"Invalid pyproject.toml: {exc}")
+            signals.append("invalid_pyproject")
+            data = {}
+
+        project = data.get("project", {}) if isinstance(data, dict) else {}
+        if isinstance(project, dict):
+            req_py = project.get("requires-python")
+            if isinstance(req_py, str) and req_py.strip() != ">=3.11":
+                failures.append(f"pyproject.toml requires-python changed from '>=3.11' to {req_py!r}")
+                signals.append("incompatible_python_version")
+
+            runtime_specs: list[str] = []
+            deps = project.get("dependencies", [])
+            if isinstance(deps, list):
+                runtime_specs.extend(str(item) for item in deps)
+            opt_deps = project.get("optional-dependencies", {})
+            if isinstance(opt_deps, dict):
+                for group_name, items in opt_deps.items():
+                    if str(group_name) == "dev":
+                        continue
+                    if isinstance(items, list):
+                        runtime_specs.extend(str(item) for item in items)
+
+            for spec in runtime_specs:
+                if "<" in spec:
+                    failures.append(
+                        f"Runtime dependency {spec!r} adds an upper bound, violating library floor policy (#307)"
+                    )
+                    signals.append("runtime_dependency_upper_bounded")
+                _check_pillow_spec(spec, failures, signals)
+
+    for line in added_diff.splitlines():
+        dep_match = re.match(r'^\s*["\']([A-Za-z0-9._-]+)(?:\[[^\]]+\])?([^"\']*)["\']\s*,?\s*$', line)
+        if dep_match is not None:
+            pkg_name = dep_match.group(1).lower()
+            constraint = dep_match.group(2)
+            if pkg_name in _RUNTIME_DEPS_KNOWN and "<" in constraint:
+                msg = f"Diff adds upper bound to runtime dependency '{pkg_name}{constraint}', violating #307"
+                if msg not in failures:
+                    failures.append(msg)
+                if "runtime_dependency_upper_bounded" not in signals:
+                    signals.append("runtime_dependency_upper_bounded")
+            if pkg_name == "pillow":
+                _check_pillow_spec(f"{pkg_name}{constraint}", failures, signals)
+
+    py_cargo = repo_dir / "rust" / "datagrunt-python" / "Cargo.toml"
+    if py_cargo.is_file():
+        try:
+            cargo_data = tomllib.loads(py_cargo.read_text(encoding="utf-8"))
+        except Exception as exc:
+            failures.append(f"Invalid rust/datagrunt-python/Cargo.toml: {exc}")
+            signals.append("invalid_cargo_toml")
+            cargo_data = {}
+        deps = cargo_data.get("dependencies", {}) if isinstance(cargo_data, dict) else {}
+        pyo3 = deps.get("pyo3", {}) if isinstance(deps, dict) else {}
+        features = pyo3.get("features", []) if isinstance(pyo3, dict) else []
+        if isinstance(features, list) and "abi3-py311" not in features:
+            failures.append("rust/datagrunt-python/Cargo.toml must retain PyO3 'abi3-py311' feature")
+            signals.append("abi3_py311_missing")
+    elif ecosystem == "cargo" and "pyo3" in added_diff and "abi3-py311" not in added_diff:
+        failures.append("Diff modifies pyo3 without retaining 'abi3-py311' feature")
+        signals.append("abi3_py311_missing")
+
+    return failures, list(dict.fromkeys(signals))
+
+
+def resolve_model_chain(raw_env: str | None = None) -> tuple[str, ...]:
+    """Return ordered Antigravity models (primary gemini-4-hydrogen, fallback gemini-4-neon)."""
+    source = raw_env if raw_env is not None else os.getenv("ANTIGRAVITY_MODELS", "")
+    parsed = tuple(part.strip() for part in source.split(",") if part.strip())
+    return parsed or _DEFAULT_MODELS
+
+
+def is_retryable_model_error(exc: BaseException) -> bool:
+    """Return True when an agent error reflects model quota (429) or capacity (503)."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _RETRYABLE_ERROR_MARKERS)
+
+
+def scrub_sensitive_env(env: dict[str, str] | None = None) -> list[str]:
+    """Remove repository tokens and git auth headers from a target mapping (or os.environ)."""
+    target = os.environ if env is None else env
+    removed: list[str] = []
+    for key in _SCRUBBED_ENV_VARS:
+        if target.pop(key, None) is not None:
+            removed.append(key)
+    for key in list(target.keys()):
+        if key.startswith("GIT_CONFIG_"):
+            target.pop(key, None)
+            removed.append(key)
+    return removed
+
+
+def build_scrubbed_ai_env(source_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted environment for isolated AI child processes with zero repo tokens."""
+    src = os.environ if source_env is None else source_env
+    cleaned: dict[str, str] = {}
+    for key in _AI_ALLOWED_ENV_KEYS:
+        val = src.get(key)
+        if val is not None:
+            cleaned[key] = val
+    scrub_sensitive_env(cleaned)
+    return cleaned
+
+
+def _extract_tool_call_targets(tool_call: object) -> tuple[str | None, list[str]]:
+    canonical = getattr(tool_call, "canonical_path", None)
+    canonical_str = canonical if isinstance(canonical, str) and canonical else None
+
+    raw_args = getattr(tool_call, "args", tool_call)
+    paths: list[str] = []
+    if isinstance(raw_args, dict):
+        for key, value in raw_args.items():
+            if not isinstance(key, str):
+                continue
+            low = key.lower()
+            if not any(frag in low for frag in _PATH_ARG_KEY_FRAGMENTS):
+                continue
+            if isinstance(value, str) and value.strip():
+                paths.append(value.strip())
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    if isinstance(item, str) and item.strip():
+                        paths.append(item.strip())
+    return canonical_str, paths
+
+
+def _has_symlink_component(path: Path, *stop_ats: Path) -> bool:
+    stops = set(stop_ats)
+    cur = path
+    while True:
+        if cur in stops:
+            return False
+        if os.path.islink(cur):
+            return True
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def _resolve_tool_path(raw: str, *, base_dir: Path) -> tuple[Path, Path] | None:
+    if "\x00" in raw:
+        return None
+    normalized = raw
+    if normalized.lower().startswith("file://"):
+        if not normalized.lower().startswith("file:///"):
+            return None
+        normalized = normalized[len("file://") :]
+    elif _SCHEME_RE.match(normalized):
+        return None
+
+    candidate = Path(normalized).expanduser() if normalized.startswith("~") else Path(normalized)
+    if not candidate.is_absolute():
+        candidate = base_dir / candidate
+    try:
+        return candidate, candidate.resolve(strict=False)
+    except OSError:
+        return None
+
+
+def _is_sensitive_path(resolved: Path) -> bool:
+    if any(part.lower() in _SENSITIVE_DIR_PARTS for part in resolved.parts):
+        return True
+    name = resolved.name.lower()
+    if name == ".env.example":
+        return False
+    if name in _SENSITIVE_FILENAMES or name.startswith(".env."):
+        return True
+    return name.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _is_allowed_read_path(tool_call: object, *, repo_dir: Path) -> bool:
+    canonical, arg_paths = _extract_tool_call_targets(tool_call)
+    resolved_repo = repo_dir.resolve()
+
+    candidates: list[str] = []
+    if canonical is not None:
+        candidates.append(canonical)
+    candidates.extend(arg_paths)
+    if not candidates:
+        return False
+
+    for raw in candidates:
+        pair = _resolve_tool_path(raw, base_dir=resolved_repo)
+        if pair is None:
+            return False
+        abs_candidate, resolved = pair
+        if not resolved.is_relative_to(resolved_repo):
+            return False
+        if _has_symlink_component(abs_candidate, repo_dir, resolved_repo):
+            return False
+        if _is_sensitive_path(resolved):
+            return False
+    return True
+
+
+def build_readonly_agent_policies(
+    *,
+    repo_dir: Path,
+    policy_module: object | None = None,
+    types_module: object | None = None,
+) -> list[Any]:
+    """Build deny-all + strictly read-only Antigravity policies scoped to repo_dir."""
+    policy_mod: Any = (
+        policy_module if policy_module is not None else importlib.import_module("google.antigravity.hooks.policy")
+    )
+
+    resolved_repo = repo_dir.resolve()
+
+    def _allow_read(tool_call: Any) -> bool:
+        return _is_allowed_read_path(tool_call, repo_dir=resolved_repo)
+
+    tool_call_cls = getattr(types_module, "ToolCall", None) if types_module is not None else None
+    if isinstance(tool_call_cls, type):
+        _allow_read.__annotations__ = {"tool_call": tool_call_cls, "return": bool}
+
+    policies: list[Any] = [
+        policy_mod.deny_all(),
+        policy_mod.deny(
+            "run_command",
+            name="deny_shell_execution",
+            reason="Shell command execution is disabled during Dependabot breaking-change review.",
+        ),
+    ]
+    workspace_only = getattr(policy_mod, "workspace_only", None)
+    if callable(workspace_only):
+        policies.extend(workspace_only([resolved_repo]))
+
+    for tool_name in _READ_TOOL_NAMES:
+        policies.append(policy_mod.allow(tool_name, when=_allow_read, name=f"allow_{tool_name}_readonly"))
+
+    policies.append(policy_mod.allow("finish", name="allow_finish"))
+    return policies
+
+
+async def _chat_with_model(
+    model_name: str,
+    *,
+    system_instructions: str,
+    prompt: str,
+    app_data_dir: str,
+    save_dir: str,
+    repo_dir: Path,
+    use_vertex: bool,
+    gcp_project: str | None,
+    gcp_location: str,
+) -> str:
+    ag_mod: Any = importlib.import_module("google.antigravity")
+    hooks_mod: Any = importlib.import_module("google.antigravity.hooks")
+    Agent = ag_mod.Agent
+    LocalAgentConfig = ag_mod.LocalAgentConfig
+    types = ag_mod.types
+    policy = hooks_mod.policy
+
+    tools_enum = getattr(types, "BuiltinTools", None)
+    caps_cls = getattr(types, "CapabilitiesConfig", None)
+    capabilities = None
+    if caps_cls is not None and tools_enum is not None:
+        capabilities = caps_cls(
+            enable_subagents=False,
+            enabled_tools=[
+                tools_enum.VIEW_FILE,
+                tools_enum.LIST_DIR,
+                tools_enum.SEARCH_DIR,
+                tools_enum.FIND_FILE,
+                tools_enum.FINISH,
+            ],
+        )
+
+    policies = build_readonly_agent_policies(repo_dir=repo_dir, policy_module=policy, types_module=types)
+    config_kwargs: dict[str, object] = {
+        "model": model_name,
+        "system_instructions": system_instructions,
+        "app_data_dir": app_data_dir,
+        "save_dir": save_dir,
+        "workspaces": [str(repo_dir.resolve())],
+        "policies": policies,
+    }
+    if capabilities is not None:
+        config_kwargs["capabilities"] = capabilities
+    if use_vertex:
+        config_kwargs["vertex"] = True
+        if gcp_project:
+            config_kwargs["project"] = gcp_project
+        if gcp_location:
+            config_kwargs["location"] = gcp_location
+
+    config = LocalAgentConfig(**config_kwargs)
+    chunks: list[str] = []
+    async with Agent(config) as agent:
+        response = await agent.chat(prompt)
+        async for token in response:
+            chunks.append(str(token))
+    return "".join(chunks)
+
+
+_DEFAULT_CHAT_WITH_MODEL: Final[Any] = _chat_with_model
+
+
+def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
+    text = raw_text.strip()
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    candidates = [fenced.group(1)] if fenced else []
+    brace_start = text.find("{")
+    brace_end = text.rfind("}")
+    if brace_start != -1 and brace_end > brace_start:
+        candidates.append(text[brace_start : brace_end + 1])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _prepare_ai_body_excerpt(pr_body: str, max_chars: int = _MAX_BODY_CHARS) -> str:
+    if len(pr_body) <= max_chars:
+        return pr_body
+    head_len = max_chars // 2
+    head = pr_body[:head_len]
+    tail = pr_body[head_len:]
+    focus_re = re.compile(
+        r"(breaking|incompatible|drops?\s+support|no\s+longer\s+supported|migration|removed|deprecated)",
+        re.IGNORECASE,
+    )
+    excerpts: list[str] = []
+    budget = max_chars - head_len - 128
+    cursor = 0
+    for match in focus_re.finditer(tail):
+        if budget <= 0:
+            break
+        start = max(cursor, match.start() - 300)
+        end = min(len(tail), match.end() + 900)
+        if end <= start:
+            continue
+        snippet = tail[start:end][:budget]
+        excerpts.append(snippet)
+        budget -= len(snippet) + 16
+        cursor = end
+    if excerpts:
+        return f"{head}\n\n[... truncated ...]\n\n" + "\n...\n".join(excerpts)
+    return pr_body[:max_chars]
+
+
+async def _run_ai_breaking_change_review_inproc(
+    update: DependencyUpdate,
+    pr_body: str,
+    diff_text: str,
+    repo_dir: Path,
+    *,
+    models: Sequence[str] | None = None,
+) -> tuple[dict[str, object] | None, str | None]:
+    resolved_repo = repo_dir.resolve()
+    body_excerpt = _prepare_ai_body_excerpt(pr_body, _MAX_BODY_CHARS)
+    with tempfile.TemporaryDirectory(prefix="dg-ag-review-") as tmp_dir:
+        save_dir = str(Path(tmp_dir) / "sessions")
+        app_data_dir = str(Path(tmp_dir) / "brain")
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(app_data_dir, exist_ok=True)
+
+        system_instructions = (
+            "You are a read-only dependency security & compatibility reviewer for Datagrunt.\n"
+            f"Inspect code strictly under `{resolved_repo}` using read-only tools.\n"
+            "Determine whether this dependency update introduces breaking changes affecting Datagrunt "
+            "(Python >=3.11 + PyO3 abi3-py311 Rust extension).\n"
+            "Respond ONLY with a single JSON object matching:\n"
+            '{"has_breaking_changes": boolean, "confidence": "high"|"medium"|"low", '
+            '"reasons": ["..."], "signals": ["..."]}'
+        )
+        prompt = (
+            f"Package: {update.package}\n"
+            f"Transition: {update.from_version} -> {update.to_version} "
+            f"(ecosystem={update.ecosystem}, bump={update.bump_type})\n\n"
+            f"--- PR BODY / RELEASE NOTES ---\n{body_excerpt}\n\n"
+            f"--- GIT DIFF ---\n{diff_text[:_MAX_DIFF_CHARS]}"
+        )
+
+        use_vertex = os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+        gcp_project = os.getenv("GCP_PROJECT")
+        gcp_location = os.getenv("GCP_LOCATION", "us-central1")
+        model_chain = tuple(models) if models is not None else resolve_model_chain()
+
+        last_exc: Exception | None = None
+        for idx, model_name in enumerate(model_chain):
+            try:
+                raw_output = await _chat_with_model(
+                    model_name,
+                    system_instructions=system_instructions,
+                    prompt=prompt,
+                    app_data_dir=app_data_dir,
+                    save_dir=save_dir,
+                    repo_dir=resolved_repo,
+                    use_vertex=use_vertex,
+                    gcp_project=gcp_project,
+                    gcp_location=gcp_location,
+                )
+                return _extract_json_verdict(raw_output), model_name
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(model_chain) and is_retryable_model_error(exc):
+                    continue
+                return None, model_name
+
+        if last_exc is not None:
+            return None, model_chain[-1] if model_chain else None
+    return None, None
+
+
+def _run_ai_breaking_change_review_isolated(
+    update: DependencyUpdate,
+    pr_body: str,
+    diff_text: str,
+    repo_dir: Path,
+    *,
+    models: Sequence[str] | None = None,
+) -> tuple[dict[str, object] | None, str | None]:
+    """Run AI breaking-change review in an isolated child subprocess with scrubbed repository tokens."""
+    if _chat_with_model is not _DEFAULT_CHAT_WITH_MODEL:
+        return asyncio.run(_run_ai_breaking_change_review_inproc(update, pr_body, diff_text, repo_dir, models=models))
+
+    payload = json.dumps(
+        {
+            "update": asdict(update),
+            "pr_body": pr_body,
+            "diff_text": diff_text,
+            "repo_dir": str(repo_dir.resolve()),
+            "models": list(models) if models is not None else None,
+        }
+    )
+    scrubbed_env = build_scrubbed_ai_env(os.environ)
+    rc, out, _ = run_command(
+        [sys.executable, str(Path(__file__).resolve()), "_ai-review"],
+        cwd=repo_dir,
+        timeout=_AI_SUBPROCESS_TIMEOUT_SECONDS,
+        env=scrubbed_env,
+        stdin_text=payload,
+    )
+    if rc != 0 or not out:
+        return None, None
+    try:
+        res = json.loads(out)
+    except json.JSONDecodeError:
+        return None, None
+    if not isinstance(res, dict):
+        return None, None
+    verdict = res.get("verdict")
+    model = res.get("model")
+    return (
+        verdict if isinstance(verdict, dict) else None,
+        str(model) if isinstance(model, str) and model else None,
+    )
+
+
+def _has_ai_credentials() -> bool:
+    return bool(os.getenv("GEMINI_API_KEY")) or os.getenv("USE_VERTEX", "").lower() in ("true", "1", "yes")
+
+
+def detect_breaking_changes(
+    update: DependencyUpdate,
+    pr_body: str,
+    diff_text: str,
+    repo_dir: Path,
+    *,
+    use_ai: bool = False,
+) -> BreakingChangeReport:
+    """Assess breaking changes deterministically, with optional read-only AI impact verification."""
+    resolved_repo = Path(repo_dir).resolve()
+    body_text = pr_body or ""
+    diff_str = diff_text or ""
+    added_diff = _added_diff_lines(diff_str)
+
+    hard_failures: list[str] = []
+    marker_reasons: list[str] = []
+    signals: list[str] = []
+
+    if update.bump_type == "major":
+        signals.append("major_version_bump")
+
+    for signal_name, pattern in _BREAKING_PATTERNS:
+        if pattern.search(body_text):
+            signals.append(signal_name)
+            marker_reasons.append(f"Release notes match breaking-change marker '{signal_name}'")
+
+    repo_py = _read_repo_python_min_version(resolved_repo) or (3, 11, 0)
+    for source_text in (body_text, added_diff):
+        for match in _PY_REQ_RE.finditer(source_text):
+            raw_ver = match.group(1)
+            req_ver = _parse_semver_tuple(raw_ver)
+            if req_ver is not None and req_ver > repo_py:
+                signals.append("incompatible_python_version")
+                hard_failures.append(
+                    f"Requires Python {raw_ver}, incompatible with pyproject.toml >={repo_py[0]}.{repo_py[1]}"
+                )
+        for match in _PY_DROP_RE.finditer(source_text):
+            raw_ver = match.group(1) or match.group(2)
+            if raw_ver:
+                dropped_ver = _parse_semver_tuple(raw_ver)
+                if dropped_ver is not None and dropped_ver >= repo_py:
+                    signals.append("drops_supported_python_version")
+                    hard_failures.append(
+                        f"Drops support for Python {raw_ver} required by pyproject.toml (>={repo_py[0]}.{repo_py[1]})"
+                    )
+
+    manifest_failures, manifest_signals = _check_datagrunt_manifest_invariants(
+        resolved_repo, added_diff, update.ecosystem
+    )
+    hard_failures.extend(manifest_failures)
+    signals.extend(manifest_signals)
+
+    if update.ecosystem == "github-actions":
+        wf_failures, wf_signals = _check_workflow_files(resolved_repo, diff_str)
+        hard_failures.extend(wf_failures)
+        signals.extend(wf_signals)
+
+    ai_reviewed = False
+    ai_model: str | None = None
+    ai_confirmed_zero_impact = False
+
+    should_run_ai = use_ai and _has_ai_credentials() and (update.bump_type == "major" or bool(marker_reasons))
+    if should_run_ai:
+        verdict, ai_model = _run_ai_breaking_change_review_isolated(update, body_text, diff_str, resolved_repo)
+        if verdict is not None:
+            ai_reviewed = True
+            ai_has_breaking = verdict.get("has_breaking_changes")
+            ai_confidence = str(verdict.get("confidence", "")).strip().lower()
+            raw_reasons = verdict.get("reasons", ())
+            raw_signals = verdict.get("signals", ())
+            ai_reasons = (
+                [str(r) for r in raw_reasons if str(r).strip()]
+                if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
+                else []
+            )
+            ai_signals = (
+                [str(s) for s in raw_signals if str(s).strip()]
+                if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes))
+                else []
+            )
+            signals.extend(ai_signals)
+
+            if ai_has_breaking is True:
+                dedup_reasons = tuple(dict.fromkeys(hard_failures + marker_reasons + ai_reasons))
+                dedup_signals = tuple(dict.fromkeys(signals))
+                return BreakingChangeReport(
+                    has_breaking_changes=True,
+                    confidence=ai_confidence or "high",
+                    reasons=dedup_reasons or ("AI review reported breaking changes",),
+                    signals=dedup_signals,
+                    ai_reviewed=True,
+                    ai_model=ai_model,
+                )
+            if ai_has_breaking is False and ai_confidence in {"high", "medium"}:
+                ai_confirmed_zero_impact = True
+            else:
+                signals.append("ai_review_inconclusive")
+                hard_failures.append(
+                    f"AI breaking-change review was inconclusive "
+                    f"(has_breaking_changes={ai_has_breaking!r}, confidence={ai_confidence!r})"
+                )
+        else:
+            signals.append("ai_review_inconclusive")
+            hard_failures.append("AI breaking-change review returned no valid verdict (fail-closed)")
+
+    reasons: list[str] = list(hard_failures)
+    if marker_reasons and not ai_confirmed_zero_impact:
+        reasons.extend(marker_reasons)
+    if update.bump_type == "major" and marker_reasons and not ai_confirmed_zero_impact:
+        reasons.append("Major version bump with breaking-change markers requires confirmed zero impact")
+
+    dedup_reasons = tuple(dict.fromkeys(reasons))
+    dedup_signals = tuple(dict.fromkeys(signals))
+    has_breaking = bool(dedup_reasons)
+
+    if has_breaking:
+        confidence = "high" if hard_failures or ai_reviewed else "medium"
+    elif update.bump_type == "major" and not ai_reviewed:
+        confidence = "medium"
+    else:
+        confidence = "high"
+
+    return BreakingChangeReport(
+        has_breaking_changes=has_breaking,
+        confidence=confidence,
+        reasons=dedup_reasons,
+        signals=dedup_signals,
+        ai_reviewed=ai_reviewed,
+        ai_model=ai_model,
+    )
+
+
+def parse_cargo_test_output(stdout: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Parse `cargo test` output into sorted `(passed, failed, skipped)` test names."""
+    statuses: dict[str, str] = {}
+    for line in stdout.splitlines():
+        match = _CARGO_TEST_LINE_RE.match(line.strip())
+        if match is None:
+            continue
+        name, state = match.group(1), match.group(2)
+        if state == "FAILED":
+            statuses[name] = "fail"
+        elif state == "ignored":
+            if statuses.get(name) != "fail":
+                statuses[name] = "skip"
+        elif state == "ok":
+            if statuses.get(name) not in {"fail", "skip"}:
+                statuses[name] = "pass"
+
+    passed = sorted(k for k, v in statuses.items() if v == "pass")
+    failed = sorted(k for k, v in statuses.items() if v == "fail")
+    skipped = sorted(k for k, v in statuses.items() if v == "skip")
+    return tuple(passed), tuple(failed), tuple(skipped)
+
+
+def parse_pytest_verbose(stdout: str) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Parse `pytest -v` (including xdist `[gwN]`) output into sorted `(passed, failed, skipped)` node IDs."""
+    statuses: dict[str, str] = {}
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _PYTEST_LINE_RE.match(stripped)
+        if match is not None:
+            if match.group(1) and match.group(2):
+                state, nodeid = match.group(1), match.group(2)
+            elif match.group(3) and match.group(4):
+                nodeid, state = match.group(3), match.group(4)
+            else:
+                nodeid, state = match.group(5), match.group(6)
+        else:
+            sum_match = _PYTEST_SUMMARY_RE.match(stripped)
+            if sum_match is None:
+                continue
+            state, nodeid = sum_match.group(1), sum_match.group(2)
+
+        if state in {"FAILED", "ERROR"}:
+            statuses[nodeid] = "fail"
+        elif state == "SKIPPED":
+            if statuses.get(nodeid) != "fail":
+                statuses[nodeid] = "skip"
+        elif state == "PASSED":
+            if statuses.get(nodeid) not in {"fail", "skip"}:
+                statuses[nodeid] = "pass"
+
+    passed = sorted(k for k, v in statuses.items() if v == "pass")
+    failed = sorted(k for k, v in statuses.items() if v == "fail")
+    skipped = sorted(k for k, v in statuses.items() if v == "skip")
+    return tuple(passed), tuple(failed), tuple(skipped)
+
+
+def parse_pytest_junitxml(xml_path: Path) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Parse pytest `--junitxml` report into sorted `(passed, failed, skipped)` identifiers."""
+    raw = xml_path.read_text(encoding="utf-8", errors="replace")
+    if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+        raise ValueError(f"Refusing to parse JUnit XML containing DTD/ENTITY declarations: {xml_path}")
+    root = ET.fromstring(raw)
+
+    statuses: dict[str, str] = {}
+    for case in root.iter("testcase"):
+        cls = case.attrib.get("classname", "").strip()
+        name = case.attrib.get("name", "").strip()
+        if not name:
+            continue
+        key = f"{cls}::{name}" if cls else name
+        if case.find("failure") is not None or case.find("error") is not None:
+            statuses[key] = "fail"
+        elif case.find("skipped") is not None:
+            if statuses.get(key) != "fail":
+                statuses[key] = "skip"
+        else:
+            if statuses.get(key) not in {"fail", "skip"}:
+                statuses[key] = "pass"
+
+    passed = sorted(k for k, v in statuses.items() if v == "pass")
+    failed = sorted(k for k, v in statuses.items() if v == "fail")
+    skipped = sorted(k for k, v in statuses.items() if v == "skip")
+    return tuple(passed), tuple(failed), tuple(skipped)
+
+
+def _clean_uv_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+def _prepare_worktree_venv(repo_dir: Path, errors: list[str]) -> Path | None:
+    venv_dir = repo_dir / ".venv"
+    venv_python = venv_dir / "bin" / "python"
+    uv_bin = shutil.which("uv")
+    if uv_bin is None:
+        errors.append("uv binary not found in PATH")
+        return venv_python if venv_python.is_file() else None
+
+    uv_env = _clean_uv_env()
+    if not venv_python.is_file():
+        rc_venv, out_v, err_v = run_command(
+            [uv_bin, "venv", "--clear"],
+            cwd=repo_dir,
+            timeout=60.0,
+            env=uv_env,
+        )
+        if rc_venv != 0:
+            errors.append(f"uv venv failed in {repo_dir}: {err_v or out_v}")
+            return None
+
+    rc_inst, out_i, err_i = run_command(
+        [uv_bin, "pip", "install", "--reinstall-package", "datagrunt", "-e", ".[dev,pdf,rationalize,mcp,agent]"],
+        cwd=repo_dir,
+        timeout=_BUILD_TIMEOUT_SECONDS,
+        env=uv_env,
+    )
+    if rc_inst != 0:
+        errors.append(f"uv pip install editable datagrunt failed in {repo_dir}: {err_i or out_i[-500:]}")
+        return None
+    return venv_python if venv_python.is_file() else None
+
+
+def _run_pytest_backend(
+    repo_dir: Path,
+    venv_bin: Path,
+    *,
+    disable_rust: bool,
+    errors: list[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    pytest_bin = venv_bin / "pytest"
+    venv_python = venv_bin / "python"
+    if not pytest_bin.is_file():
+        errors.append(f"pytest binary missing in {venv_bin}")
+        return (), (), ()
+
+    env = _clean_uv_env()
+    rc_pyv, py_ver_out, _ = run_command(
+        [str(venv_python), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
+        cwd=repo_dir,
+        timeout=15.0,
+    )
+    is_py311 = rc_pyv == 0 and py_ver_out.strip() == "3.11"
+    env["COVERAGE_CORE"] = "ctrace" if is_py311 else "sysmon"
+    if disable_rust:
+        env["DATAGRUNT_DISABLE_RUST"] = "1"
+    else:
+        env.pop("DATAGRUNT_DISABLE_RUST", None)
+
+    backend_label = "python-fallback" if disable_rust else "rust-backend"
+    all_passed: set[str] = set()
+    all_failed: set[str] = set()
+    all_skipped: set[str] = set()
+
+    with tempfile.TemporaryDirectory(prefix="dg-junit-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        main_xml = tmp_path / "main.xml"
+        nocov_xml = tmp_path / "nocov.xml"
+
+        rc_main, out_main, err_main = run_command(
+            [
+                str(pytest_bin),
+                "-n",
+                "logical",
+                "--dist=worksteal",
+                "-m",
+                "not corpus and not live and not no_cover",
+                "--cov-fail-under=95",
+                f"--junitxml={main_xml}",
+                "tests/",
+                "-q",
+            ],
+            cwd=repo_dir,
+            timeout=_TEST_TIMEOUT_SECONDS,
+            env=env,
+        )
+        if main_xml.is_file():
+            p, f, s = parse_pytest_junitxml(main_xml)
+        else:
+            p, f, s = parse_pytest_verbose(out_main)
+        all_passed.update(p)
+        all_failed.update(f)
+        all_skipped.update(s)
+        if rc_main != 0 and not f:
+            errors.append(f"pytest ({backend_label}) failed (exit {rc_main}): {err_main or out_main[-500:]}")
+
+        rc_nc, out_nc, err_nc = run_command(
+            [
+                str(pytest_bin),
+                "-p",
+                "no:cov",
+                "-o",
+                "addopts=",
+                "-m",
+                "no_cover and not corpus and not live",
+                f"--junitxml={nocov_xml}",
+                "tests/",
+                "-q",
+            ],
+            cwd=repo_dir,
+            timeout=_TEST_TIMEOUT_SECONDS,
+            env=env,
+        )
+        if nocov_xml.is_file():
+            p2, f2, s2 = parse_pytest_junitxml(nocov_xml)
+        else:
+            p2, f2, s2 = parse_pytest_verbose(out_nc)
+        all_passed.update(p2)
+        all_failed.update(f2)
+        all_skipped.update(s2)
+        if rc_nc != 0 and not f2:
+            errors.append(f"pytest no_cover ({backend_label}) failed (exit {rc_nc}): {err_nc or out_nc[-500:]}")
+
+    all_passed -= all_failed
+    all_skipped -= all_failed
+    all_skipped -= all_passed
+    return tuple(sorted(all_passed)), tuple(sorted(all_failed)), tuple(sorted(all_skipped))
+
+
+def capture_snapshot(repo_dir: Path, label: str, *, run_smoke: bool = True) -> VerificationSnapshot:
+    """Run Rust cargo checks, isolated editable build, both Python test backends, ruff, mypy, stubtest, and smoke."""
+    resolved_repo = Path(repo_dir).resolve()
+    errors: list[str] = []
+
+    rc_sha, commit_sha, _ = run_command(["git", "rev-parse", "HEAD"], cwd=resolved_repo)
+    if rc_sha != 0 or not commit_sha:
+        commit_sha = "unknown"
+
+    rust_dir = resolved_repo / "rust"
+    cargo_bin = shutil.which("cargo")
+    cargo_clippy_ok = False
+    cargo_fmt_ok = False
+    rust_passed: tuple[str, ...] = ()
+    rust_failed: tuple[str, ...] = ()
+    rust_skipped: tuple[str, ...] = ()
+
+    if cargo_bin is None or not rust_dir.is_dir():
+        errors.append("cargo binary or rust/ directory missing")
+    else:
+        cargo_env = dict(os.environ)
+        cargo_env.setdefault("CARGO_NET_RETRY", "10")
+
+        rc_ct, out_ct, err_ct = run_command(
+            [cargo_bin, "test"],
+            cwd=rust_dir,
+            timeout=_TEST_TIMEOUT_SECONDS,
+            env=cargo_env,
+        )
+        rust_passed, rust_failed, rust_skipped = parse_cargo_test_output(out_ct)
+        if rc_ct != 0 and not rust_failed:
+            errors.append(f"cargo test failed (exit {rc_ct}): {err_ct or out_ct[-500:]}")
+
+        rc_cc, out_cc, err_cc = run_command(
+            [cargo_bin, "clippy", "--all-targets", "--", "-D", "warnings"],
+            cwd=rust_dir,
+            timeout=_TEST_TIMEOUT_SECONDS,
+            env=cargo_env,
+        )
+        cargo_clippy_ok = rc_cc == 0
+        if not cargo_clippy_ok:
+            errors.append(f"cargo clippy failed: {err_cc or out_cc[-500:]}")
+
+        rc_cf, out_cf, err_cf = run_command(
+            [cargo_bin, "fmt", "--check"],
+            cwd=rust_dir,
+            timeout=_CMD_TIMEOUT_SECONDS,
+            env=cargo_env,
+        )
+        cargo_fmt_ok = rc_cf == 0
+        if not cargo_fmt_ok:
+            errors.append(f"cargo fmt --check failed: {err_cf or out_cf[-500:]}")
+
+    venv_python = _prepare_worktree_venv(resolved_repo, errors)
+    py_rust_passed: tuple[str, ...] = ()
+    py_rust_failed: tuple[str, ...] = ()
+    py_rust_skipped: tuple[str, ...] = ()
+    py_fb_passed: tuple[str, ...] = ()
+    py_fb_failed: tuple[str, ...] = ()
+    py_fb_skipped: tuple[str, ...] = ()
+    ruff_ok = False
+    mypy_ok = False
+    smoke_ok = False
+
+    if venv_python is not None:
+        venv_bin = venv_python.parent
+        py_rust_passed, py_rust_failed, py_rust_skipped = _run_pytest_backend(
+            resolved_repo, venv_bin, disable_rust=False, errors=errors
+        )
+        py_fb_passed, py_fb_failed, py_fb_skipped = _run_pytest_backend(
+            resolved_repo, venv_bin, disable_rust=True, errors=errors
+        )
+
+        ruff_bin = venv_bin / "ruff"
+        if not ruff_bin.is_file():
+            errors.append("ruff binary missing in .venv")
+        else:
+            ruff_targets = ["src", "tests"]
+            if (resolved_repo / "scripts" / "dependabot_resolver.py").is_file():
+                ruff_targets.append("scripts/dependabot_resolver.py")
+            rc_rl, out_rl, err_rl = run_command(
+                [str(ruff_bin), "check", *ruff_targets],
+                cwd=resolved_repo,
+                timeout=_CMD_TIMEOUT_SECONDS,
+            )
+            rc_rf, out_rf, err_rf = run_command(
+                [str(ruff_bin), "format", "--check", "."],
+                cwd=resolved_repo,
+                timeout=_CMD_TIMEOUT_SECONDS,
+            )
+            ruff_ok = rc_rl == 0 and rc_rf == 0
+            if rc_rl != 0:
+                errors.append(f"ruff check failed: {out_rl or err_rl}")
+            if rc_rf != 0:
+                errors.append(f"ruff format --check failed: {out_rf or err_rf}")
+
+        mypy_bin = venv_bin / "mypy"
+        if not mypy_bin.is_file():
+            errors.append("mypy binary missing in .venv")
+        else:
+            rc_my, out_my, err_my = run_command([str(mypy_bin)], cwd=resolved_repo, timeout=_TEST_TIMEOUT_SECONDS)
+            rc_st, out_st, err_st = run_command(
+                [str(venv_python), "-m", "mypy.stubtest", "datagrunt._native", "--ignore-positional-only"],
+                cwd=resolved_repo,
+                timeout=_CMD_TIMEOUT_SECONDS,
+            )
+            mypy_ok = rc_my == 0 and rc_st == 0
+            if rc_my != 0:
+                errors.append(f"mypy failed: {out_my or err_my}")
+            if rc_st != 0:
+                errors.append(f"stubtest failed: {out_st or err_st}")
+
+        if run_smoke:
+            smoke_script = resolved_repo / "scripts" / "smoke_wheel.py"
+            if not smoke_script.is_file():
+                errors.append(f"Missing smoke script: {smoke_script}")
+            else:
+                smoke_env = _clean_uv_env()
+                smoke_env.pop("DATAGRUNT_DISABLE_RUST", None)
+                with tempfile.TemporaryDirectory(prefix="dg-smoke-") as smoke_cwd:
+                    rc_sm, out_sm, err_sm = run_command(
+                        [str(venv_python), str(smoke_script)],
+                        cwd=smoke_cwd,
+                        timeout=_SMOKE_TIMEOUT_SECONDS,
+                        env=smoke_env,
+                    )
+                    rc_cli, out_cli, err_cli = run_command(
+                        [str(venv_python), "-m", "datagrunt", "--help"],
+                        cwd=smoke_cwd,
+                        timeout=_CMD_TIMEOUT_SECONDS,
+                        env=smoke_env,
+                    )
+                smoke_ok = rc_sm == 0 and rc_cli == 0
+                if rc_sm != 0:
+                    errors.append(f"smoke_wheel.py failed: {err_sm or out_sm[-500:]}")
+                if rc_cli != 0:
+                    errors.append(f"python -m datagrunt --help failed: {err_cli or out_cli[-500:]}")
+
+    return VerificationSnapshot(
+        label=label,
+        commit_sha=commit_sha,
+        cargo_clippy_ok=cargo_clippy_ok,
+        cargo_fmt_ok=cargo_fmt_ok,
+        rust_tests_passed=rust_passed,
+        rust_tests_failed=rust_failed,
+        rust_tests_skipped=rust_skipped,
+        py_rust_tests_passed=py_rust_passed,
+        py_rust_tests_failed=py_rust_failed,
+        py_rust_tests_skipped=py_rust_skipped,
+        py_fallback_tests_passed=py_fb_passed,
+        py_fallback_tests_failed=py_fb_failed,
+        py_fallback_tests_skipped=py_fb_skipped,
+        ruff_ok=ruff_ok,
+        mypy_ok=mypy_ok,
+        smoke_ok=smoke_ok,
+        errors=tuple(errors),
+    )
+
+
+def compare_before_after_snapshots(
+    before: VerificationSnapshot,
+    after: VerificationSnapshot,
+    *,
+    require_smoke: bool = True,
+) -> FunctionalLossReport:
+    """Enforce the zero-functional-loss invariant between before and after VerificationSnapshots."""
+    reasons: list[str] = []
+
+    if before.errors:
+        reasons.append(f"Before-snapshot recorded execution errors: {'; '.join(before.errors[:5])}")
+    if not before.rust_tests_passed and not before.py_rust_tests_passed and not before.py_fallback_tests_passed:
+        reasons.append("Before-snapshot did not establish any passing baseline tests")
+
+    if not after.cargo_clippy_ok:
+        reasons.append("After-snapshot failed `cargo clippy --all-targets -- -D warnings`")
+    if not after.cargo_fmt_ok:
+        reasons.append("After-snapshot failed `cargo fmt --check`")
+    if not after.ruff_ok:
+        reasons.append("After-snapshot failed `ruff check` / `ruff format --check`")
+    if not after.mypy_ok:
+        reasons.append("After-snapshot failed `mypy` / `stubtest`")
+    if require_smoke and not after.smoke_ok:
+        reasons.append("After-snapshot failed `scripts/smoke_wheel.py` / CLI smoke test")
+
+    new_rust_failures = tuple(sorted(after.rust_tests_failed))
+    if new_rust_failures:
+        reasons.append(f"Rust test failures in after-snapshot: {', '.join(new_rust_failures[:10])}")
+
+    new_py_rust_failures = tuple(sorted(after.py_rust_tests_failed))
+    if new_py_rust_failures:
+        reasons.append(f"Python (Rust backend) test failures in after-snapshot: {', '.join(new_py_rust_failures[:10])}")
+
+    new_py_fb_failures = tuple(sorted(after.py_fallback_tests_failed))
+    if new_py_fb_failures:
+        reasons.append(
+            f"Python (fallback backend) test failures in after-snapshot: {', '.join(new_py_fb_failures[:10])}"
+        )
+
+    before_rust = set(before.rust_tests_passed)
+    after_rust = set(after.rust_tests_passed)
+    missing_rust = tuple(sorted(before_rust - after_rust))
+    if missing_rust:
+        reasons.append(f"Missing previously passing Rust tests: {', '.join(missing_rust[:10])}")
+    if before_rust and not after_rust:
+        reasons.append("After-snapshot has zero passing Rust tests whereas before-snapshot had passing tests")
+
+    before_py_rust = set(before.py_rust_tests_passed)
+    after_py_rust = set(after.py_rust_tests_passed)
+    missing_py_rust = tuple(sorted(before_py_rust - after_py_rust))
+    if missing_py_rust:
+        reasons.append(f"Missing previously passing Python (Rust) tests: {', '.join(missing_py_rust[:10])}")
+    if before_py_rust and not after_py_rust:
+        reasons.append("After-snapshot has zero passing Python (Rust) tests whereas before-snapshot had passing tests")
+
+    before_py_fb = set(before.py_fallback_tests_passed)
+    after_py_fb = set(after.py_fallback_tests_passed)
+    missing_py_fb = tuple(sorted(before_py_fb - after_py_fb))
+    if missing_py_fb:
+        reasons.append(f"Missing previously passing Python (fallback) tests: {', '.join(missing_py_fb[:10])}")
+    if before_py_fb and not after_py_fb:
+        reasons.append(
+            "After-snapshot has zero passing Python (fallback) tests whereas before-snapshot had passing tests"
+        )
+
+    if after.errors:
+        reasons.append(f"After-snapshot recorded execution errors: {'; '.join(after.errors[:5])}")
+
+    has_loss = bool(
+        reasons
+        or missing_rust
+        or missing_py_rust
+        or missing_py_fb
+        or new_rust_failures
+        or new_py_rust_failures
+        or new_py_fb_failures
+    )
+    return FunctionalLossReport(
+        has_functional_loss=has_loss,
+        missing_rust_tests=missing_rust,
+        missing_py_rust_tests=missing_py_rust,
+        missing_py_fallback_tests=missing_py_fb,
+        new_rust_failures=new_rust_failures,
+        new_py_rust_failures=new_py_rust_failures,
+        new_py_fallback_failures=new_py_fb_failures,
+        reasons=tuple(reasons),
+    )
+
+
+def _capture_gh_env() -> dict[str, str]:
+    return dict(os.environ)
+
+
+def _gh_json(args: Sequence[str], *, gh_env: Mapping[str, str] | None = None) -> object:
+    rc, out, err = run_command(["gh", *args], env=gh_env)
+    if rc != 0:
+        raise RuntimeError(f"gh {' '.join(args)} failed (exit {rc}): {err or out}")
+    return json.loads(out or "null")
+
+
+def _extract_pr_changed_files(pr_meta: Mapping[str, object]) -> list[str]:
+    raw_files = pr_meta.get("files", ())
+    files: list[str] = []
+    if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes)):
+        for entry in raw_files:
+            if isinstance(entry, Mapping):
+                path = entry.get("path")
+                if isinstance(path, str) and path.strip():
+                    files.append(path.strip())
+            elif isinstance(entry, str) and entry.strip():
+                files.append(entry.strip())
+    return files
+
+
+def _format_audit_comment(
+    *,
+    kind: str,
+    number: int,
+    update: DependencyUpdate,
+    loss_report: FunctionalLossReport,
+    breaking_report: BreakingChangeReport,
+    approved_fallback_note: str | None = None,
+) -> str:
+    is_blocked = loss_report.has_functional_loss or breaking_report.has_breaking_changes
+    status = "BLOCKED (needs human review)" if is_blocked else "VERIFIED (zero functional loss)"
+    lines = [
+        f"### Dependabot Auto-Resolver Audit ({kind.upper()} #{number}): {status}",
+        "",
+        (
+            f"- **Package**: `{update.package or 'unknown'}` "
+            f"(`{update.from_version or '?'} -> {update.to_version or '?'}`)"
+        ),
+        f"- **Ecosystem / Bump**: `{update.ecosystem}` / `{update.bump_type}`",
+        f"- **Functional Loss**: `{loss_report.has_functional_loss}`",
+        (
+            f"- **Breaking Changes**: `{breaking_report.has_breaking_changes}` "
+            f"(confidence=`{breaking_report.confidence}`, ai_reviewed=`{breaking_report.ai_reviewed}`)"
+        ),
+    ]
+    if breaking_report.ai_model:
+        lines.append(f"- **AI Model**: `{breaking_report.ai_model}`")
+    if approved_fallback_note:
+        lines.append(f"- **Approval Note**: {approved_fallback_note}")
+    if loss_report.reasons:
+        lines.append("")
+        lines.append("**Functional Loss / Verification Failures:**")
+        for reason in loss_report.reasons:
+            lines.append(f"- {reason}")
+    if breaking_report.reasons:
+        lines.append("")
+        lines.append("**Breaking Change Signals / Reasons:**")
+        for reason in breaking_report.reasons:
+            lines.append(f"- {reason}")
+    return "\n".join(lines)
+
+
+def _post_pr_block(
+    repo: str,
+    pr_number: int,
+    comment_body: str,
+    *,
+    gh_env: Mapping[str, str],
+    add_label: bool = True,
+) -> None:
+    run_command(["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", comment_body], env=gh_env)
+    if not add_label:
+        return
+    rc, _, _ = run_command(
+        ["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "needs-human-review"],
+        env=gh_env,
+    )
+    if rc != 0:
+        run_command(["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "blocked"], env=gh_env)
+
+
+def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
+    """Return ('pass'|'pending'|'fail', detail) for PR checks, handling gh exit codes 0, 1, and 8."""
+    rc, out, err = run_command(
+        ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket"],
+        env=gh_env,
+    )
+    stripped_out = out.strip()
+    if stripped_out.startswith("[") and rc in (0, 1, 8):
+        try:
+            checks = json.loads(stripped_out)
+        except json.JSONDecodeError as exc:
+            return "fail", f"Invalid JSON from gh pr checks: {exc}"
+        if not isinstance(checks, list):
+            return "fail", "Unexpected gh pr checks output"
+        if not checks:
+            return "pending", "No CI checks reported yet"
+
+        failing = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") in {"fail", "cancel"}]
+        if failing:
+            return "fail", f"Failing CI checks: {', '.join(str(x) for x in failing)}"
+
+        pending = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") == "pending"]
+        if pending or rc == 8:
+            names = ", ".join(str(x) for x in pending) if pending else "in-progress checks"
+            return "pending", f"Pending CI checks: {names}"
+
+        return "pass", f"All {len(checks)} CI checks passing"
+
+    combined = f"{err}\n{out}".lower()
+    if rc == 8 or "no checks reported" in combined:
+        return "pending", err or out or "Checks pending or not reported yet"
+    return "fail", err or out or f"Failed to query gh pr checks (exit {rc})"
+
+
+def _wait_for_pr_checks(
+    repo: str,
+    pr_number: int,
+    *,
+    gh_env: Mapping[str, str],
+    max_wait_seconds: float = _CI_MAX_POLL_SECONDS,
+) -> tuple[bool, str]:
+    deadline = time.monotonic() + max_wait_seconds
+    while True:
+        status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
+        if status == "pass":
+            return True, detail
+        if status == "fail":
+            return False, detail
+        if time.monotonic() >= deadline:
+            return False, f"Timed out waiting for CI checks: {detail}"
+        time.sleep(_CI_POLL_INTERVAL_SECONDS)
+
+
+def _is_approval_permission_or_self_error(combined_err: str) -> bool:
+    low = combined_err.lower()
+    return any(
+        needle in low
+        for needle in (
+            "can_approve_pull_request_reviews",
+            "not permitted to approve pull requests",
+            "can not approve your own pull request",
+            "cannot approve your own pull request",
+            "403",
+        )
+    )
+
+
+def _approve_and_merge_pr(
+    repo: str,
+    pr_number: int,
+    pr_meta: Mapping[str, object],
+    audit_body: str,
+    *,
+    gh_env: Mapping[str, str],
+    ci_wait_seconds: float = _CI_MAX_POLL_SECONDS,
+    ecosystem: str = "unknown",
+) -> tuple[bool, bool, str | None, str | None]:
+    """Ensure CI passing, approve (with 403/self-PR fallback), and squash-merge.
+
+    Returns (approved, merged, approval_note, error_reason).
+    """
+    merge_state = str(pr_meta.get("mergeStateStatus", "")).upper()
+    if merge_state == "DIRTY":
+        return False, False, None, "PR has merge conflicts (mergeStateStatus=DIRTY)"
+
+    ci_ok, ci_detail = _wait_for_pr_checks(repo, pr_number, gh_env=gh_env, max_wait_seconds=ci_wait_seconds)
+    if not ci_ok:
+        return False, False, None, ci_detail
+
+    author = pr_meta.get("author")
+    author_login = str(author.get("login", "")) if isinstance(author, Mapping) else ""
+    approved = False
+    approval_note: str | None = None
+
+    if author_login in _SELF_BOT_LOGINS:
+        approval_note = "Self-opened automation PR; posted verification audit comment instead of self-approval."
+        run_command(
+            ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", f"{audit_body}\n\n> {approval_note}"],
+            env=gh_env,
+        )
+    else:
+        rc_rev, out_rev, err_rev = run_command(
+            ["gh", "pr", "review", str(pr_number), "--repo", repo, "--approve", "--body", audit_body],
+            env=gh_env,
+        )
+        if rc_rev == 0:
+            approved = True
+        else:
+            combined_err = f"{err_rev}\n{out_rev}"
+            if _is_approval_permission_or_self_error(combined_err):
+                approval_note = "GitHub Actions token cannot approve PR reviews; posted full audit comment."
+                comment_with_note = f"{audit_body}\n\n> {approval_note}"
+                run_command(
+                    ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", comment_with_note],
+                    env=gh_env,
+                )
+            else:
+                return False, False, None, f"PR approval failed: {err_rev or out_rev}"
+
+    rc_merge, out_merge, err_merge = run_command(
+        ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
+        env=gh_env,
+        timeout=60.0,
+    )
+    if rc_merge != 0:
+        combined_merge_err = f"{err_merge}\n{out_merge}".lower()
+        if ecosystem == "github-actions" and (
+            "workflows" in combined_merge_err
+            or "refusing to allow" in combined_merge_err
+            or "403" in combined_merge_err
+        ):
+            return (
+                approved,
+                False,
+                approval_note,
+                "GitHub Actions token lacks 'workflows' permission to merge .github/workflows/ updates; "
+                "all verification gates passed — maintainer squash-merge needed.",
+            )
+        if (
+            merge_state == "BEHIND"
+            and author_login in _TRUSTED_BOT_LOGINS
+            and (
+                "out of date" in combined_merge_err
+                or "behind" in combined_merge_err
+                or "head branch" in combined_merge_err
+            )
+        ):
+            run_command(
+                ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", "@dependabot rebase"],
+                env=gh_env,
+            )
+            return approved, False, approval_note, "Branch is BEHIND with strict checks; triggered @dependabot rebase."
+        return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
+
+    return approved, True, approval_note, None
+
+
+def _create_isolated_worktree(repo_dir: Path, wt_path: Path, ref: str, branch_name: str | None = None) -> None:
+    checked_ref = validate_git_ref(ref)
+    if branch_name is not None:
+        checked_branch = validate_git_ref(branch_name)
+        cmd = ["git", "worktree", "add", "-B", checked_branch, str(wt_path), checked_ref]
+    else:
+        cmd = ["git", "worktree", "add", "--detach", str(wt_path), checked_ref]
+    rc, _, err = run_command(cmd, cwd=repo_dir, timeout=60.0)
+    if rc != 0:
+        raise RuntimeError(f"git worktree add failed for {checked_ref}: {err}")
+
+
+def _remove_worktree(repo_dir: Path, wt_path: Path, *, fetch_lock: threading.Lock = _GIT_FETCH_LOCK) -> None:
+    with fetch_lock:
+        if wt_path.exists():
+            run_command(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo_dir, timeout=60.0)
+        run_command(["git", "worktree", "prune"], cwd=repo_dir, timeout=30.0)
+
+
+def _trial_merge_pr_head(after_wt: Path, pr_head_sha: str) -> tuple[bool, str]:
+    checked_sha = validate_git_ref(pr_head_sha)
+    rc_m, out_m, err_m = run_command(
+        [
+            "git",
+            "-c",
+            "user.name=dependabot-auto-resolver",
+            "-c",
+            "user.email=github-actions[bot]@users.noreply.github.com",
+            "merge",
+            "--no-commit",
+            "--no-ff",
+            checked_sha,
+        ],
+        cwd=after_wt,
+        timeout=60.0,
+    )
+    if rc_m != 0:
+        run_command(["git", "merge", "--abort"], cwd=after_wt, timeout=30.0)
+        return False, f"Trial merge of {checked_sha} onto base failed (conflict): {err_m or out_m}"
+    return True, ""
+
+
+def _fetch_base_ref(
+    repo_dir: Path,
+    base_ref: str,
+    *,
+    gh_env: Mapping[str, str],
+    fetch_lock: threading.Lock = _GIT_FETCH_LOCK,
+) -> tuple[bool, str]:
+    checked_base = validate_git_ref(base_ref)
+    remote_ref = f"refs/remotes/origin/{checked_base}"
+    with fetch_lock:
+        rc, _, _ = run_command(
+            ["git", "fetch", "origin", f"+{checked_base}:{remote_ref}"],
+            cwd=repo_dir,
+            timeout=60.0,
+            env=gh_env,
+        )
+        if rc == 0:
+            rc_sha, sha, _ = run_command(["git", "rev-parse", remote_ref], cwd=repo_dir)
+            if rc_sha == 0 and sha:
+                return True, sha
+    rc_fallback, fallback_sha, _ = run_command(["git", "rev-parse", f"origin/{checked_base}"], cwd=repo_dir)
+    if rc_fallback == 0 and fallback_sha:
+        return False, fallback_sha
+    return False, checked_base
+
+
+def _fetch_pr_head_ref(
+    repo_dir: Path,
+    pr_number: int,
+    *,
+    gh_env: Mapping[str, str],
+    fetch_lock: threading.Lock = _GIT_FETCH_LOCK,
+) -> tuple[str, str]:
+    checked_pr = validate_positive_int(pr_number)
+    pr_ref = f"refs/remotes/origin/dg-pr-{checked_pr}"
+    with fetch_lock:
+        rc, _, err = run_command(
+            ["git", "fetch", "origin", f"+refs/pull/{checked_pr}/head:{pr_ref}"],
+            cwd=repo_dir,
+            timeout=60.0,
+            env=gh_env,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Failed to fetch PR #{checked_pr} head: {err}")
+        rc_sha, sha, err_sha = run_command(["git", "rev-parse", pr_ref], cwd=repo_dir)
+        if rc_sha != 0 or not sha:
+            raise RuntimeError(f"Failed to resolve PR #{checked_pr} head SHA: {err_sha}")
+    return pr_ref, sha
+
+
+def _cleanup_ref(repo_dir: Path, ref_name: str, *, fetch_lock: threading.Lock = _GIT_FETCH_LOCK) -> None:
+    with fetch_lock:
+        run_command(["git", "update-ref", "-d", ref_name], cwd=repo_dir, timeout=30.0)
+
+
+def _verify_pr_against_base(
+    *,
+    repo_dir: Path,
+    pr_number: int,
+    base_ref: str,
+    update: DependencyUpdate,
+    body: str,
+    use_ai: bool,
+    gh_env: Mapping[str, str],
+) -> tuple[
+    VerificationSnapshot | None,
+    VerificationSnapshot | None,
+    FunctionalLossReport | None,
+    BreakingChangeReport | None,
+    str | None,
+]:
+    """Create isolated before/after worktrees, run snapshots, and return verification reports or conflict error."""
+    with tempfile.TemporaryDirectory(prefix=f"dg-pr-{pr_number}-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        before_wt = tmp_path / "before"
+        after_wt = tmp_path / "after"
+
+        _, base_target = _fetch_base_ref(repo_dir, base_ref, gh_env=gh_env)
+        pr_ref, pr_head_sha = _fetch_pr_head_ref(repo_dir, pr_number, gh_env=gh_env)
+
+        try:
+            _create_isolated_worktree(repo_dir, before_wt, base_target)
+            _create_isolated_worktree(repo_dir, after_wt, base_target)
+            merged_ok, merge_err_msg = _trial_merge_pr_head(after_wt, pr_head_sha)
+            if not merged_ok:
+                return None, None, None, None, merge_err_msg
+
+            before_snap = capture_snapshot(before_wt, "before", run_smoke=True)
+            after_snap = capture_snapshot(after_wt, "after", run_smoke=True)
+            loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
+
+            rc_diff, diff_text, err_diff = run_command(
+                ["git", "diff", base_target, pr_head_sha],
+                cwd=repo_dir,
+                timeout=60.0,
+            )
+            if rc_diff != 0:
+                return before_snap, after_snap, loss_report, None, f"git diff failed for PR #{pr_number}: {err_diff}"
+            breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
+            return before_snap, after_snap, loss_report, breaking_report, None
+        finally:
+            _remove_worktree(repo_dir, before_wt)
+            _remove_worktree(repo_dir, after_wt)
+            _cleanup_ref(repo_dir, pr_ref)
+
+
+def _evaluate_and_resolve_single_pr(
+    repo: str,
+    pr_number: int,
+    repo_dir: Path,
+    *,
+    dry_run: bool,
+    use_ai: bool,
+    merge_lock: threading.Lock,
+    gh_env: Mapping[str, str],
+    snapshot_dir: Path | None = None,
+) -> ResolutionResult:
+    pr_meta_raw = _gh_json(
+        [
+            "pr",
+            "view",
+            str(pr_number),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
+            "baseRefName,baseRefOid,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
+        ],
+        gh_env=gh_env,
+    )
+    if not isinstance(pr_meta_raw, Mapping):
+        return ResolutionResult("pr", pr_number, "error", False, False, False, "Invalid PR metadata response", {})
+
+    pr_state = str(pr_meta_raw.get("state", "OPEN")).upper()
+    if pr_state != "OPEN":
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=pr_state == "MERGED",
+            closed=True,
+            summary=f"PR #{pr_number} is already {pr_state}; skipping.",
+            details={"state": pr_state},
+        )
+
+    trusted, trust_reason = is_trusted_dependabot_pr(pr_meta_raw, repo)
+    if not trusted:
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=f"Untrusted PR blocked: {trust_reason}",
+            details={"trust_reason": trust_reason},
+        )
+
+    title = str(pr_meta_raw.get("title", ""))
+    body = str(pr_meta_raw.get("body", ""))
+    changed_files = _extract_pr_changed_files(pr_meta_raw)
+    update = parse_dependency_update(title, body, changed_files, repo_dir=repo_dir)
+
+    contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
+    if not contained:
+        reason = f"Changed files violate ecosystem '{update.ecosystem}' containment: {', '.join(violations)}"
+        if not dry_run:
+            _post_pr_block(
+                repo,
+                pr_number,
+                f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {reason}",
+                gh_env=gh_env,
+            )
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=reason,
+            details={"violations": list(violations), "update": asdict(update)},
+        )
+
+    base_ref = validate_git_ref(str(pr_meta_raw.get("baseRefName") or "main"))
+
+    for attempt in range(_MAX_REVERIFY_ATTEMPTS + 1):
+        before_snap, after_snap, loss_report, breaking_report, prep_err = _verify_pr_against_base(
+            repo_dir=repo_dir,
+            pr_number=pr_number,
+            base_ref=base_ref,
+            update=update,
+            body=body,
+            use_ai=use_ai,
+            gh_env=gh_env,
+        )
+        if (
+            prep_err is not None
+            or before_snap is None
+            or after_snap is None
+            or loss_report is None
+            or breaking_report is None
+        ):
+            msg = prep_err or "Verification failed before snapshots completed"
+            if not dry_run:
+                _post_pr_block(
+                    repo,
+                    pr_number,
+                    f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {msg}",
+                    gh_env=gh_env,
+                )
+            return ResolutionResult(
+                kind="pr",
+                number=pr_number,
+                action="blocked",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary=msg,
+                details={"update": asdict(update)},
+            )
+
+        if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
+            comment = _format_audit_comment(
+                kind="pr",
+                number=pr_number,
+                update=update,
+                loss_report=loss_report,
+                breaking_report=breaking_report,
+            )
+            if not dry_run:
+                _post_pr_block(repo, pr_number, comment, gh_env=gh_env)
+            return ResolutionResult(
+                kind="pr",
+                number=pr_number,
+                action="blocked",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
+                details={
+                    "update": asdict(update),
+                    "loss_report": asdict(loss_report),
+                    "breaking_report": asdict(breaking_report),
+                },
+            )
+
+        if snapshot_dir is not None:
+            pr_snap_dir = snapshot_dir / f"pr-{pr_number}"
+            pr_snap_dir.mkdir(parents=True, exist_ok=True)
+            (pr_snap_dir / "before.json").write_text(
+                json.dumps(before_snap.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+            (pr_snap_dir / "after.json").write_text(json.dumps(after_snap.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+        if dry_run:
+            return ResolutionResult(
+                kind="pr",
+                number=pr_number,
+                action="dry-run-ready",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary=f"Dry-run passed all gates for {update.package} {update.from_version} -> {update.to_version}",
+                details={
+                    "base_commit_sha": before_snap.commit_sha,
+                    "update": asdict(update),
+                    "loss_report": asdict(loss_report),
+                    "breaking_report": asdict(breaking_report),
+                },
+            )
+
+        audit_body = _format_audit_comment(
+            kind="pr",
+            number=pr_number,
+            update=update,
+            loss_report=loss_report,
+            breaking_report=breaking_report,
+        )
+        with merge_lock:
+            fetched_base_ok, current_base_sha = _fetch_base_ref(repo_dir, base_ref, gh_env=gh_env)
+            if (
+                fetched_base_ok
+                and before_snap.commit_sha not in ("", "unknown")
+                and current_base_sha != before_snap.commit_sha
+            ):
+                if attempt < _MAX_REVERIFY_ATTEMPTS:
+                    continue
+                stale_msg = (
+                    f"Base branch {base_ref} kept advancing ({before_snap.commit_sha[:12]} -> "
+                    f"{current_base_sha[:12]}) during parallel verification; deferred for next sweep."
+                )
+                _post_pr_block(
+                    repo,
+                    pr_number,
+                    f"{audit_body}\n\n**Merge Deferred:** {stale_msg}",
+                    gh_env=gh_env,
+                    add_label=False,
+                )
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=stale_msg,
+                    details={"update": asdict(update)},
+                )
+
+            refreshed = _gh_json(
+                ["pr", "view", str(pr_number), "--repo", repo, "--json", "author,mergeStateStatus,headRefOid"],
+                gh_env=gh_env,
+            )
+            latest_meta = refreshed if isinstance(refreshed, Mapping) else pr_meta_raw
+            approved, merged, approval_note, merge_err = _approve_and_merge_pr(
+                repo,
+                pr_number,
+                latest_meta,
+                audit_body,
+                gh_env=gh_env,
+                ecosystem=update.ecosystem,
+            )
+            if not merged:
+                err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
+                _post_pr_block(
+                    repo,
+                    pr_number,
+                    err_comment,
+                    gh_env=gh_env,
+                    add_label=(update.ecosystem != "github-actions"),
+                )
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="blocked",
+                    approved=approved,
+                    merged=False,
+                    closed=False,
+                    summary=merge_err or "Merge failed",
+                    details={"approval_note": approval_note, "update": asdict(update)},
+                )
+
+        return ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="merged",
+            approved=approved,
+            merged=True,
+            closed=True,
+            summary=f"Verified and squash-merged {update.package} {update.from_version} -> {update.to_version}",
+            details={
+                "approval_note": approval_note,
+                "update": asdict(update),
+                "loss_report": asdict(loss_report),
+                "breaking_report": asdict(breaking_report),
+            },
+        )
+
+    return ResolutionResult("pr", pr_number, "blocked", False, False, False, "Exhausted re-verification attempts", {})
+
+
+def resolve_dependabot_prs_parallel(
+    repo: str,
+    pr_numbers: Sequence[int],
+    repo_dir: Path,
+    *,
+    max_workers: int = 8,
+    dry_run: bool = False,
+    use_ai: bool = False,
+    merge_lock: threading.Lock | None = None,
+    snapshot_dir: Path | None = None,
+) -> list[ResolutionResult]:
+    """Evaluate and resolve trusted Dependabot PRs in parallel using isolated git worktrees."""
+    checked_repo = validate_repo(repo)
+    checked_prs = [validate_positive_int(n) for n in pr_numbers]
+    if not checked_prs:
+        return []
+
+    resolved_repo_dir = Path(repo_dir).resolve()
+    lock = merge_lock if merge_lock is not None else threading.Lock()
+    gh_env = _capture_gh_env()
+    workers = max(1, min(max_workers, len(checked_prs)))
+
+    results_by_pr: dict[int, ResolutionResult] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(
+                _evaluate_and_resolve_single_pr,
+                checked_repo,
+                pr_num,
+                resolved_repo_dir,
+                dry_run=dry_run,
+                use_ai=use_ai,
+                merge_lock=lock,
+                gh_env=gh_env,
+                snapshot_dir=snapshot_dir,
+            ): pr_num
+            for pr_num in checked_prs
+        }
+        for future in as_completed(future_map):
+            pr_num = future_map[future]
+            try:
+                results_by_pr[pr_num] = future.result()
+            except Exception as exc:
+                results_by_pr[pr_num] = ResolutionResult(
+                    kind="pr",
+                    number=pr_num,
+                    action="error",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=f"Unhandled error resolving PR #{pr_num}: {exc}",
+                    details={"error": str(exc)},
+                )
+
+    return [results_by_pr[num] for num in checked_prs]
+
+
+def _find_matching_dependabot_pr(
+    issue_number: int,
+    update: DependencyUpdate,
+    candidate_prs: Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | None:
+    issue_ref_re = re.compile(rf"(?<!\w)#{issue_number}(?!\d)")
+    pkg_lower = update.package.lower()
+    for pr in candidate_prs:
+        if not isinstance(pr, Mapping):
+            continue
+        state = str(pr.get("state", "")).upper()
+        if state == "CLOSED":
+            continue
+        author = pr.get("author")
+        login = author.get("login") if isinstance(author, Mapping) else None
+        if login not in _TRUSTED_BOT_LOGINS:
+            continue
+        title = str(pr.get("title", ""))
+        body = str(pr.get("body", ""))
+        if issue_ref_re.search(body) is not None or issue_ref_re.search(title) is not None:
+            return pr
+        if pkg_lower and pkg_lower in title.lower():
+            if not update.to_version or update.to_version.lower() in title.lower():
+                return pr
+    return None
+
+
+def _resolve_github_action_commit_sha(pkg: str, target: str, *, gh_env: Mapping[str, str]) -> str:
+    if _FULL_SHA_RE.fullmatch(target):
+        return target
+    parts = pkg.split("/")
+    if len(parts) < 2:
+        raise ValueError(f"Invalid GitHub Action name: {pkg!r}")
+    action_repo = f"{parts[0]}/{parts[1]}"
+    validate_repo(action_repo)
+    ref_data = _gh_json(
+        ["api", f"repos/{action_repo}/git/ref/tags/{validate_git_ref(target)}"],
+        gh_env=gh_env,
+    )
+    obj = ref_data.get("object") if isinstance(ref_data, Mapping) else None
+    obj_type = str(obj.get("type", "")) if isinstance(obj, Mapping) else ""
+    sha = obj.get("sha") if isinstance(obj, Mapping) else None
+    if obj_type == "tag" and isinstance(sha, str) and _FULL_SHA_RE.fullmatch(sha):
+        tag_data = _gh_json(["api", f"repos/{action_repo}/git/tags/{sha}"], gh_env=gh_env)
+        tag_obj = tag_data.get("object") if isinstance(tag_data, Mapping) else None
+        sha = tag_obj.get("sha") if isinstance(tag_obj, Mapping) else None
+    if not isinstance(sha, str) or _FULL_SHA_RE.fullmatch(sha) is None:
+        raise RuntimeError(f"Resolved tag {pkg}@{target} did not yield a 40-char commit SHA")
+    return sha
+
+
+def _apply_deterministic_issue_update(
+    wt_path: Path,
+    update: DependencyUpdate,
+    *,
+    repo: str,
+    gh_env: Mapping[str, str],
+) -> tuple[bool, str]:
+    pkg = update.package.strip()
+    target = update.to_version.strip()
+    if not pkg:
+        return False, "Could not deterministically parse target package from issue"
+    if pkg.startswith("-") or target.startswith("-"):
+        return False, f"Invalid leading dash in package or target version: {pkg!r} / {target!r}"
+
+    if update.ecosystem == "cargo":
+        cargo_bin = shutil.which("cargo")
+        if cargo_bin is None:
+            return False, "cargo binary not found"
+        rust_dir = wt_path / "rust"
+        if not (rust_dir / "Cargo.toml").is_file():
+            return False, "Missing rust/Cargo.toml"
+        cmd = [cargo_bin, "update", "-p", pkg]
+        if target:
+            clean_ver = target.lstrip("vV=<>~^!")
+            if not clean_ver or clean_ver.startswith("-"):
+                return False, f"Invalid target version for cargo update: {target!r}"
+            cmd.extend(["--precise", clean_ver])
+        rc_upd, _, err_upd = run_command(cmd, cwd=rust_dir, timeout=180.0)
+        if rc_upd != 0:
+            return False, f"cargo update -p {pkg} failed: {err_upd}"
+        return True, f"Updated cargo dependency {pkg} -> {target or 'latest'}"
+
+    if update.ecosystem == "pip":
+        pyproject = wt_path / "pyproject.toml"
+        if not pyproject.is_file():
+            return False, "Missing pyproject.toml"
+        if not target:
+            return False, f"Cannot update pip dependency '{pkg}' without a target version"
+
+        text = pyproject.read_text(encoding="utf-8")
+        clean_ver = target.lstrip("vV=<>~^!")
+        pattern = re.compile(
+            rf'("{re.escape(pkg)}(?:\[[^\]]+\])?)>=[0-9A-Za-z._-]+(")',
+            re.IGNORECASE,
+        )
+        updated_text, count = pattern.subn(rf"\g<1>>={clean_ver}\2", text)
+        if count == 0:
+            # Also handle upper-bounded dev requirements like `"ruff>=0.15.17,<0.18"` when target is `<X.Y`
+            if target.startswith(">=") or target.startswith("<"):
+                dev_pattern = re.compile(
+                    rf'("{re.escape(pkg)}(?:\[[^\]]+\])?)[><=0-9A-Za-z.,_-]+(")',
+                    re.IGNORECASE,
+                )
+                updated_text, count = dev_pattern.subn(rf"\g<1>{target}\2", text)
+        if count == 0:
+            return False, f"No modifiable requirement entry for '{pkg}' found in pyproject.toml"
+
+        pyproject.write_text(updated_text, encoding="utf-8")
+        uv_bin = shutil.which("uv")
+        if uv_bin is None:
+            return False, "uv binary not found"
+        uv_env = _clean_uv_env()
+        rc_venv, _, err_venv = run_command([uv_bin, "venv", "--clear"], cwd=wt_path, timeout=60.0, env=uv_env)
+        if rc_venv != 0:
+            return False, f"uv venv failed: {err_venv}"
+        rc_inst, _, err_inst = run_command(
+            [
+                uv_bin,
+                "pip",
+                "install",
+                "--reinstall-package",
+                "datagrunt",
+                "-e",
+                ".[dev,pdf,rationalize,mcp,agent]",
+            ],
+            cwd=wt_path,
+            timeout=_BUILD_TIMEOUT_SECONDS,
+            env=uv_env,
+        )
+        if rc_inst != 0:
+            return False, f"uv pip install failed: {err_inst}"
+        return True, f"Updated pip dependency {pkg} -> {target}"
+
+    if update.ecosystem == "github-actions":
+        if not target:
+            return False, "Cannot update GitHub Action without target version/SHA"
+        try:
+            target_sha = _resolve_github_action_commit_sha(pkg, target, gh_env=gh_env)
+        except Exception as exc:
+            return False, f"Failed to resolve 40-char SHA for {pkg}@{target}: {exc}"
+
+        wf_dir = wt_path / ".github" / "workflows"
+        if not wf_dir.is_dir():
+            return False, "Missing .github/workflows directory"
+        changed_any = False
+        action_re = re.compile(rf"^(\s*(?:-\s*)?uses:\s*{re.escape(pkg)}@)\S+(.*)$")
+        for wf_file in sorted(wf_dir.iterdir()):
+            if not wf_file.is_file() or wf_file.suffix not in {".yml", ".yaml"}:
+                continue
+            lines = wf_file.read_text(encoding="utf-8").splitlines()
+            new_lines: list[str] = []
+            modified = False
+            for line in lines:
+                m = action_re.match(line)
+                if m is not None:
+                    new_lines.append(f"{m.group(1)}{target_sha} # {target}")
+                    modified = True
+                else:
+                    new_lines.append(line)
+            if modified:
+                wf_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                changed_any = True
+        if not changed_any:
+            return False, f"No workflow files referenced GitHub Action {pkg}"
+        return True, f"Pinned {pkg} to {target_sha} ({target})"
+
+    return False, f"Unsupported or unknown ecosystem '{update.ecosystem}' for deterministic update"
+
+
+def _list_worktree_changed_files(wt_path: Path) -> list[str]:
+    rc_diff, diff_out, err_diff = run_command(["git", "diff", "--name-only", "HEAD"], cwd=wt_path)
+    if rc_diff != 0:
+        raise RuntimeError(f"git diff --name-only failed: {err_diff}")
+    rc_untracked, untracked_out, err_untracked = run_command(
+        ["git", "ls-files", "--others", "--exclude-standard"], cwd=wt_path
+    )
+    if rc_untracked != 0:
+        raise RuntimeError(f"git ls-files failed: {err_untracked}")
+    files = {line.strip() for line in diff_out.splitlines() if line.strip()}
+    files.update(line.strip() for line in untracked_out.splitlines() if line.strip())
+    return sorted(files)
+
+
+def _evaluate_and_resolve_single_issue(
+    repo: str,
+    issue_number: int,
+    repo_dir: Path,
+    candidate_prs: Sequence[Mapping[str, object]],
+    *,
+    dry_run: bool,
+    use_ai: bool,
+    merge_lock: threading.Lock,
+    gh_env: Mapping[str, str],
+) -> ResolutionResult:
+    issue_meta = _gh_json(
+        ["api", f"repos/{repo}/issues/{issue_number}"],
+        gh_env=gh_env,
+    )
+    if not isinstance(issue_meta, Mapping):
+        return ResolutionResult("issue", issue_number, "error", False, False, False, "Invalid issue metadata", {})
+
+    issue_state = str(issue_meta.get("state", "OPEN")).upper()
+    if issue_state != "OPEN":
+        return ResolutionResult(
+            kind="issue",
+            number=issue_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=True,
+            summary=f"Issue #{issue_number} is already {issue_state}; skipping.",
+            details={"state": issue_state},
+        )
+
+    trusted, trust_reason = is_trusted_dependabot_issue(issue_meta)
+    if not trusted:
+        return ResolutionResult(
+            kind="issue",
+            number=issue_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=f"Untrusted issue blocked: {trust_reason}",
+            details={"trust_reason": trust_reason},
+        )
+
+    title = str(issue_meta.get("title", ""))
+    body = str(issue_meta.get("body", ""))
+    update = parse_dependency_update(title, body, (), repo_dir=repo_dir)
+
+    matched_pr = _find_matching_dependabot_pr(issue_number, update, candidate_prs)
+    if matched_pr is not None:
+        pr_num = validate_positive_int(matched_pr.get("number"))
+        pr_state = str(matched_pr.get("state", "")).upper()
+        pr_url = str(matched_pr.get("url", f"#{pr_num}"))
+        if pr_state == "MERGED":
+            if not dry_run:
+                run_command(
+                    [
+                        "gh",
+                        "issue",
+                        "close",
+                        str(issue_number),
+                        "--repo",
+                        repo,
+                        "--comment",
+                        f"Resolved by merged Dependabot PR #{pr_num} ({pr_url}).",
+                    ],
+                    env=gh_env,
+                )
+            return ResolutionResult(
+                kind="issue",
+                number=issue_number,
+                action="linked",
+                approved=False,
+                merged=False,
+                closed=not dry_run,
+                summary=f"Linked and closed via already-merged PR #{pr_num}",
+                details={"linked_pr": pr_num, "pr_state": pr_state},
+            )
+        if not dry_run:
+            run_command(
+                [
+                    "gh",
+                    "issue",
+                    "comment",
+                    str(issue_number),
+                    "--repo",
+                    repo,
+                    "--body",
+                    f"Tracked by open Dependabot PR #{pr_num} ({pr_url}).",
+                ],
+                env=gh_env,
+            )
+        return ResolutionResult(
+            kind="issue",
+            number=issue_number,
+            action="linked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=f"Linked to open Dependabot PR #{pr_num}",
+            details={"linked_pr": pr_num, "pr_state": pr_state},
+        )
+
+    branch_name = f"fix/dependabot-issue-{issue_number}"
+    with tempfile.TemporaryDirectory(prefix=f"dg-issue-{issue_number}-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        before_wt = tmp_path / "before"
+        after_wt = tmp_path / "after"
+
+        fetched_ok, base_sha = _fetch_base_ref(repo_dir, "main", gh_env=gh_env)
+        base_ref = base_sha if fetched_ok else "HEAD"
+
+        try:
+            _create_isolated_worktree(repo_dir, before_wt, base_ref)
+            _create_isolated_worktree(repo_dir, after_wt, base_ref, branch_name=branch_name)
+
+            applied, apply_msg = _apply_deterministic_issue_update(after_wt, update, repo=repo, gh_env=gh_env)
+            if not applied:
+                if not dry_run:
+                    run_command(
+                        [
+                            "gh",
+                            "issue",
+                            "comment",
+                            str(issue_number),
+                            "--repo",
+                            repo,
+                            "--body",
+                            f"### Dependabot Auto-Resolver Diagnostic (Issue #{issue_number})\n\n- {apply_msg}",
+                        ],
+                        env=gh_env,
+                    )
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=apply_msg,
+                    details={"update": asdict(update)},
+                )
+
+            changed_files = _list_worktree_changed_files(after_wt)
+            contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
+            if not contained:
+                reason = f"Update touched disallowed paths for {update.ecosystem}: {', '.join(violations)}"
+                if not dry_run:
+                    run_command(
+                        ["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", reason],
+                        env=gh_env,
+                    )
+                return ResolutionResult("issue", issue_number, "blocked", False, False, False, reason, {})
+
+            before_snap = capture_snapshot(before_wt, "before", run_smoke=True)
+            after_snap = capture_snapshot(after_wt, "after", run_smoke=True)
+            loss_report = compare_before_after_snapshots(before_snap, after_snap, require_smoke=True)
+
+            rc_diff, diff_text, err_diff = run_command(["git", "diff"], cwd=after_wt, timeout=60.0)
+            if rc_diff != 0:
+                raise RuntimeError(f"git diff failed in issue worktree: {err_diff}")
+            breaking_report = detect_breaking_changes(update, body, diff_text, after_wt, use_ai=use_ai)
+
+            if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
+                comment = _format_audit_comment(
+                    kind="issue",
+                    number=issue_number,
+                    update=update,
+                    loss_report=loss_report,
+                    breaking_report=breaking_report,
+                )
+                if not dry_run:
+                    run_command(
+                        ["gh", "issue", "comment", str(issue_number), "--repo", repo, "--body", comment],
+                        env=gh_env,
+                    )
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
+                    details={"loss_report": asdict(loss_report), "breaking_report": asdict(breaking_report)},
+                )
+
+            if dry_run:
+                return ResolutionResult(
+                    kind="issue",
+                    number=issue_number,
+                    action="dry-run-ready",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=f"Dry-run verified fix for issue #{issue_number}: {apply_msg}",
+                    details={"update": asdict(update), "changed_files": changed_files},
+                )
+
+            rc_add, _, err_add = run_command(["git", "add", "--", *changed_files], cwd=after_wt)
+            if rc_add != 0:
+                raise RuntimeError(f"git add failed: {err_add}")
+            commit_msg = f"fix(deps): resolve dependabot issue #{issue_number} ({update.package})"
+            rc_cm, _, err_cm = run_command(
+                [
+                    "git",
+                    "-c",
+                    "user.name=github-actions[bot]",
+                    "-c",
+                    "user.email=github-actions[bot]@users.noreply.github.com",
+                    "commit",
+                    "-m",
+                    commit_msg,
+                ],
+                cwd=after_wt,
+            )
+            if rc_cm != 0:
+                raise RuntimeError(f"git commit failed: {err_cm}")
+            rc_push, _, err_push = run_command(
+                ["git", "push", "--force-with-lease", "-u", "origin", branch_name],
+                cwd=after_wt,
+                timeout=60.0,
+                env=gh_env,
+            )
+            if rc_push != 0:
+                raise RuntimeError(f"git push failed: {err_push}")
+        finally:
+            _remove_worktree(repo_dir, before_wt)
+            _remove_worktree(repo_dir, after_wt)
+            with _GIT_FETCH_LOCK:
+                run_command(["git", "branch", "-D", branch_name], cwd=repo_dir, timeout=30.0)
+
+    pr_body = (
+        f"Automated dependency update resolving #{issue_number}.\n\n"
+        f"Closes #{issue_number}\n\n"
+        + _format_audit_comment(
+            kind="issue",
+            number=issue_number,
+            update=update,
+            loss_report=loss_report,
+            breaking_report=breaking_report,
+        )
+    )
+    rc_pr, out_pr, err_pr = run_command(
+        [
+            "gh",
+            "pr",
+            "create",
+            "--repo",
+            repo,
+            "--head",
+            branch_name,
+            "--base",
+            "main",
+            "--title",
+            f"fix(deps): resolve #{issue_number} ({update.package} {update.to_version})".strip(),
+            "--body",
+            pr_body,
+        ],
+        env=gh_env,
+        timeout=60.0,
+    )
+    if rc_pr != 0:
+        raise RuntimeError(f"gh pr create failed: {err_pr or out_pr}")
+
+    pr_match = re.search(r"/pull/(\d+)", out_pr)
+    if pr_match is None:
+        raise RuntimeError(f"Could not parse PR number from gh pr create output: {out_pr}")
+    created_pr_num = int(pr_match.group(1))
+
+    with merge_lock:
+        created_meta = _gh_json(
+            ["pr", "view", str(created_pr_num), "--repo", repo, "--json", "author,mergeStateStatus"],
+            gh_env=gh_env,
+        )
+        approved, merged, approval_note, merge_err = _approve_and_merge_pr(
+            repo,
+            created_pr_num,
+            created_meta if isinstance(created_meta, Mapping) else {},
+            pr_body,
+            gh_env=gh_env,
+            ci_wait_seconds=_ISSUE_PR_CI_WAIT_SECONDS,
+            ecosystem=update.ecosystem,
+        )
+        if not merged:
+            run_command(
+                [
+                    "gh",
+                    "issue",
+                    "comment",
+                    str(issue_number),
+                    "--repo",
+                    repo,
+                    "--body",
+                    f"Opened verified PR #{created_pr_num}; awaiting CI checks / maintainer merge: {merge_err}",
+                ],
+                env=gh_env,
+            )
+            return ResolutionResult(
+                kind="issue",
+                number=issue_number,
+                action="verified",
+                approved=approved,
+                merged=False,
+                closed=False,
+                summary=f"Opened verified PR #{created_pr_num}; merge pending checks/permissions: {merge_err}",
+                details={"created_pr": created_pr_num, "approval_note": approval_note},
+            )
+
+        run_command(
+            [
+                "gh",
+                "issue",
+                "close",
+                str(issue_number),
+                "--repo",
+                repo,
+                "--comment",
+                f"Resolved and merged via PR #{created_pr_num}.",
+            ],
+            env=gh_env,
+        )
+
+    return ResolutionResult(
+        kind="issue",
+        number=issue_number,
+        action="merged",
+        approved=approved,
+        merged=True,
+        closed=True,
+        summary=f"Created, verified, and merged PR #{created_pr_num} closing issue #{issue_number}",
+        details={"created_pr": created_pr_num, "approval_note": approval_note, "update": asdict(update)},
+    )
+
+
+def resolve_dependabot_issues_parallel(
+    repo: str,
+    issue_numbers: Sequence[int],
+    repo_dir: Path,
+    *,
+    max_workers: int = 8,
+    dry_run: bool = False,
+    use_ai: bool = False,
+    merge_lock: threading.Lock | None = None,
+) -> list[ResolutionResult]:
+    """Inspect and resolve trusted Dependabot issues in parallel using isolated worktrees."""
+    checked_repo = validate_repo(repo)
+    checked_issues = [validate_positive_int(n) for n in issue_numbers]
+    if not checked_issues:
+        return []
+
+    resolved_repo_dir = Path(repo_dir).resolve()
+    lock = merge_lock if merge_lock is not None else threading.Lock()
+    gh_env = _capture_gh_env()
+
+    candidate_prs_raw = _gh_json(
+        [
+            "pr",
+            "list",
+            "--repo",
+            checked_repo,
+            "--state",
+            "all",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,body,author,state,url",
+        ],
+        gh_env=gh_env,
+    )
+    candidate_prs = candidate_prs_raw if isinstance(candidate_prs_raw, list) else []
+
+    workers = max(1, min(max_workers, len(checked_issues)))
+    results_by_issue: dict[int, ResolutionResult] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(
+                _evaluate_and_resolve_single_issue,
+                checked_repo,
+                issue_num,
+                resolved_repo_dir,
+                candidate_prs,
+                dry_run=dry_run,
+                use_ai=use_ai,
+                merge_lock=lock,
+                gh_env=gh_env,
+            ): issue_num
+            for issue_num in checked_issues
+        }
+        for future in as_completed(future_map):
+            issue_num = future_map[future]
+            try:
+                results_by_issue[issue_num] = future.result()
+            except Exception as exc:
+                results_by_issue[issue_num] = ResolutionResult(
+                    kind="issue",
+                    number=issue_num,
+                    action="error",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=f"Unhandled error resolving issue #{issue_num}: {exc}",
+                    details={"error": str(exc)},
+                )
+
+    return [results_by_issue[num] for num in checked_issues]
+
+
+def discover_open_dependabot(repo: str, *, gh_env: Mapping[str, str] | None = None) -> dict[str, list[int]]:
+    """Discover open trusted Dependabot PRs and issues in the target repository."""
+    checked_repo = validate_repo(repo)
+    env = gh_env if gh_env is not None else _capture_gh_env()
+
+    prs_raw = _gh_json(
+        [
+            "pr",
+            "list",
+            "--repo",
+            checked_repo,
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,author,isDraft,isCrossRepository,headRepositoryOwner",
+        ],
+        gh_env=env,
+    )
+    pr_numbers: list[int] = []
+    if isinstance(prs_raw, list):
+        for pr in prs_raw:
+            if isinstance(pr, Mapping):
+                ok, _ = is_trusted_dependabot_pr(pr, checked_repo)
+                if ok and "number" in pr:
+                    pr_numbers.append(validate_positive_int(pr["number"]))
+
+    issues_raw = _gh_json(
+        ["api", "--paginate", "--slurp", f"repos/{checked_repo}/issues?state=open&per_page=100"],
+        gh_env=env,
+    )
+    issue_items: list[Mapping[str, object]] = []
+    if isinstance(issues_raw, list):
+        for entry in issues_raw:
+            if isinstance(entry, list):
+                issue_items.extend(item for item in entry if isinstance(item, Mapping))
+            elif isinstance(entry, Mapping):
+                issue_items.append(entry)
+
+    issue_numbers: list[int] = []
+    for issue in issue_items:
+        if "pull_request" in issue:
+            continue
+        ok, _ = is_trusted_dependabot_issue(issue)
+        if ok and "number" in issue:
+            issue_numbers.append(validate_positive_int(issue["number"]))
+
+    return {"prs": sorted(pr_numbers), "issues": sorted(issue_numbers)}
+
+
+def _cmd_snapshot(args: argparse.Namespace) -> int:
+    snap = capture_snapshot(Path(args.repo_dir), args.label, run_smoke=not args.skip_smoke)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(snap.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return 0 if not snap.errors else 1
+
+
+def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
+    repo = validate_repo(args.repo)
+    pr_number = validate_positive_int(args.pr)
+    repo_dir = Path(args.repo_dir).resolve()
+    gh_env = _capture_gh_env()
+
+    before = VerificationSnapshot.from_dict(json.loads(Path(args.before_snapshot).read_text(encoding="utf-8")))
+    after = VerificationSnapshot.from_dict(json.loads(Path(args.after_snapshot).read_text(encoding="utf-8")))
+
+    pr_meta = _gh_json(
+        [
+            "pr",
+            "view",
+            str(pr_number),
+            "--repo",
+            repo,
+            "--json",
+            "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
+            "baseRefName,baseRefOid,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
+        ],
+        gh_env=gh_env,
+    )
+    if not isinstance(pr_meta, Mapping):
+        raise RuntimeError("Invalid PR metadata response")
+
+    trusted, trust_reason = is_trusted_dependabot_pr(pr_meta, repo)
+    if not trusted:
+        result = ResolutionResult("pr", pr_number, "blocked", False, False, False, trust_reason, {})
+    else:
+        title = str(pr_meta.get("title", ""))
+        body = str(pr_meta.get("body", ""))
+        changed_files = _extract_pr_changed_files(pr_meta)
+        update = parse_dependency_update(title, body, changed_files, repo_dir=repo_dir)
+        contained, violations = verify_changed_files_containment(changed_files, update.ecosystem)
+
+        if not contained:
+            reason = f"Changed files violate ecosystem '{update.ecosystem}' containment: {', '.join(violations)}"
+            if args.approve_and_merge and not args.dry_run:
+                _post_pr_block(repo, pr_number, f"### Dependabot Auto-Resolver Blocked\n\n- {reason}", gh_env=gh_env)
+            result = ResolutionResult(
+                "pr", pr_number, "blocked", False, False, False, reason, {"violations": list(violations)}
+            )
+        else:
+            loss_report = compare_before_after_snapshots(before, after, require_smoke=not args.skip_smoke)
+            rc_diff, diff_text, err_diff = run_command(
+                ["gh", "pr", "diff", str(pr_number), "--repo", repo],
+                env=gh_env,
+                timeout=60.0,
+            )
+            if rc_diff != 0:
+                raise RuntimeError(f"gh pr diff failed for PR #{pr_number}: {err_diff}")
+            breaking_report = detect_breaking_changes(update, body, diff_text, repo_dir, use_ai=args.use_ai)
+
+            if loss_report.has_functional_loss or breaking_report.has_breaking_changes:
+                comment = _format_audit_comment(
+                    kind="pr",
+                    number=pr_number,
+                    update=update,
+                    loss_report=loss_report,
+                    breaking_report=breaking_report,
+                )
+                if args.approve_and_merge and not args.dry_run:
+                    _post_pr_block(repo, pr_number, comment, gh_env=gh_env)
+                result = ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
+                    details={"loss_report": asdict(loss_report), "breaking_report": asdict(breaking_report)},
+                )
+            elif args.approve_and_merge and not args.dry_run:
+                audit_body = _format_audit_comment(
+                    kind="pr",
+                    number=pr_number,
+                    update=update,
+                    loss_report=loss_report,
+                    breaking_report=breaking_report,
+                )
+                approved, merged, approval_note, merge_err = _approve_and_merge_pr(
+                    repo,
+                    pr_number,
+                    pr_meta,
+                    audit_body,
+                    gh_env=gh_env,
+                    ecosystem=update.ecosystem,
+                )
+                if not merged:
+                    _post_pr_block(
+                        repo,
+                        pr_number,
+                        f"{audit_body}\n\n**Merge Blocked:** {merge_err}",
+                        gh_env=gh_env,
+                        add_label=(update.ecosystem != "github-actions"),
+                    )
+                    result = ResolutionResult(
+                        "pr", pr_number, "blocked", approved, False, False, merge_err or "Merge failed", {}
+                    )
+                else:
+                    result = ResolutionResult(
+                        kind="pr",
+                        number=pr_number,
+                        action="merged",
+                        approved=approved,
+                        merged=True,
+                        closed=True,
+                        summary=f"Verified and squash-merged PR #{pr_number}",
+                        details={"approval_note": approval_note, "update": asdict(update)},
+                    )
+            else:
+                result = ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="dry-run-ready" if args.dry_run else "verified",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=f"Verified zero functional loss for PR #{pr_number}",
+                    details={"update": asdict(update), "loss_report": asdict(loss_report)},
+                )
+
+    payload = json.dumps(asdict(result), indent=2) + "\n"
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload, encoding="utf-8")
+    print(payload, end="")
+    return 1 if result.action in {"blocked", "error"} else 0
+
+
+def _cmd_resolve_pr(args: argparse.Namespace) -> int:
+    snap_dir = Path(args.snapshot_dir) if args.snapshot_dir else None
+    results = resolve_dependabot_prs_parallel(
+        args.repo,
+        [args.pr],
+        Path(args.repo_dir),
+        max_workers=1,
+        dry_run=args.dry_run,
+        use_ai=args.use_ai,
+        snapshot_dir=snap_dir,
+    )
+    payload = json.dumps([asdict(r) for r in results], indent=2)
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+    return 0 if all(r.action != "error" for r in results) else 1
+
+
+def _cmd_merge_prs(args: argparse.Namespace) -> int:
+    """Sequentially merge PRs pre-verified in parallel, re-verifying against moved base when needed."""
+    repo = validate_repo(args.repo)
+    repo_dir = Path(args.repo_dir).resolve()
+    snapshot_root = Path(args.snapshot_dir) if args.snapshot_dir else None
+    gh_env = _capture_gh_env()
+    merge_lock = threading.Lock()
+    pr_numbers = [validate_positive_int(n) for n in json.loads(args.prs_json)]
+
+    results: list[ResolutionResult] = []
+    for pr_num in pr_numbers:
+        merged_via_fastpath = False
+        if snapshot_root is not None:
+            before_path = snapshot_root / f"pr-{pr_num}" / "before.json"
+            after_path = snapshot_root / f"pr-{pr_num}" / "after.json"
+            if before_path.is_file() and after_path.is_file():
+                before = VerificationSnapshot.from_dict(json.loads(before_path.read_text(encoding="utf-8")))
+                VerificationSnapshot.from_dict(json.loads(after_path.read_text(encoding="utf-8")))
+                pr_meta = _gh_json(
+                    [
+                        "pr",
+                        "view",
+                        str(pr_num),
+                        "--repo",
+                        repo,
+                        "--json",
+                        "number,title,body,author,isDraft,isCrossRepository,headRepositoryOwner,"
+                        "baseRefName,baseRefOid,headRefName,headRefOid,mergeStateStatus,mergeable,files,labels,state,url",
+                    ],
+                    gh_env=gh_env,
+                )
+                if isinstance(pr_meta, Mapping):
+                    base_ref = validate_git_ref(str(pr_meta.get("baseRefName") or "main"))
+                    fetched_ok, current_base_sha = _fetch_base_ref(repo_dir, base_ref, gh_env=gh_env)
+                    if (
+                        fetched_ok
+                        and before.commit_sha not in ("", "unknown")
+                        and current_base_sha == before.commit_sha
+                    ):
+                        eval_args = argparse.Namespace(
+                            repo=repo,
+                            pr=pr_num,
+                            repo_dir=str(repo_dir),
+                            before_snapshot=str(before_path),
+                            after_snapshot=str(after_path),
+                            skip_smoke=False,
+                            use_ai=args.use_ai,
+                            approve_and_merge=True,
+                            dry_run=False,
+                            out_json="",
+                        )
+                        rc_eval = _cmd_evaluate_pr(eval_args)
+                        results.append(
+                            ResolutionResult(
+                                kind="pr",
+                                number=pr_num,
+                                action="merged" if rc_eval == 0 else "blocked",
+                                approved=rc_eval == 0,
+                                merged=rc_eval == 0,
+                                closed=rc_eval == 0,
+                                summary=f"Fast-path merge from verified snapshot (exit={rc_eval})",
+                            )
+                        )
+                        merged_via_fastpath = True
+        if not merged_via_fastpath:
+            res = resolve_dependabot_prs_parallel(
+                repo,
+                [pr_num],
+                repo_dir,
+                max_workers=1,
+                dry_run=False,
+                use_ai=args.use_ai,
+                merge_lock=merge_lock,
+            )
+            results.extend(res)
+
+    print(json.dumps([asdict(r) for r in results], indent=2))
+    return 0 if all(r.action != "error" for r in results) else 1
+
+
+def _cmd_resolve_issue(args: argparse.Namespace) -> int:
+    results = resolve_dependabot_issues_parallel(
+        args.repo,
+        [args.issue],
+        Path(args.repo_dir),
+        max_workers=1,
+        dry_run=args.dry_run,
+        use_ai=args.use_ai,
+    )
+    print(json.dumps([asdict(r) for r in results], indent=2))
+    return 0 if all(r.action != "error" for r in results) else 1
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    discovered = discover_open_dependabot(args.repo)
+    print(json.dumps(discovered, indent=2))
+    return 0
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    repo = validate_repo(args.repo)
+    repo_dir = Path(args.repo_dir).resolve()
+    gh_env = _capture_gh_env()
+    discovered = discover_open_dependabot(repo, gh_env=gh_env)
+    merge_lock = threading.Lock()
+    max_workers = validate_positive_int(args.max_workers)
+
+    pr_results = resolve_dependabot_prs_parallel(
+        repo,
+        discovered["prs"],
+        repo_dir,
+        max_workers=max_workers,
+        dry_run=args.dry_run,
+        use_ai=args.use_ai,
+        merge_lock=merge_lock,
+    )
+    issue_results = resolve_dependabot_issues_parallel(
+        repo,
+        discovered["issues"],
+        repo_dir,
+        max_workers=max_workers,
+        dry_run=args.dry_run,
+        use_ai=args.use_ai,
+        merge_lock=merge_lock,
+    )
+    all_results = pr_results + issue_results
+    print(json.dumps([asdict(r) for r in all_results], indent=2))
+    return 0 if all(r.action != "error" for r in all_results) else 1
+
+
+def _cmd_ai_review(_args: argparse.Namespace) -> int:
+    scrub_sensitive_env()
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    update_dict = payload["update"]
+    update = DependencyUpdate(
+        package=str(update_dict.get("package", "")),
+        from_version=str(update_dict.get("from_version", "")),
+        to_version=str(update_dict.get("to_version", "")),
+        ecosystem=str(update_dict.get("ecosystem", "unknown")),
+        bump_type=str(update_dict.get("bump_type", "unknown")),
+    )
+    verdict, used_model = asyncio.run(
+        _run_ai_breaking_change_review_inproc(
+            update,
+            str(payload.get("pr_body", "")),
+            str(payload.get("diff_text", "")),
+            Path(str(payload["repo_dir"])),
+            models=payload.get("models"),
+        )
+    )
+    print(json.dumps({"verdict": verdict, "model": used_model}))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for dependabot_resolver."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_snap = subparsers.add_parser("snapshot", help="Capture Rust + Python (both backends) + smoke snapshot.")
+    p_snap.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_snap.add_argument("--label", required=True, choices=["before", "after"], help="Snapshot label.")
+    p_snap.add_argument("--out", required=True, help="Output JSON file path.")
+    p_snap.add_argument("--skip-smoke", action="store_true", help="Skip smoke_wheel.py and CLI help check.")
+    p_snap.set_defaults(func=_cmd_snapshot)
+
+    p_eval = subparsers.add_parser("evaluate-pr", help="Evaluate PR snapshots, breaking changes, and optionally merge.")
+    p_eval.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_eval.add_argument("--pr", required=True, type=int, help="Pull request number.")
+    p_eval.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_eval.add_argument("--before-snapshot", required=True, help="Path to before snapshot JSON.")
+    p_eval.add_argument("--after-snapshot", required=True, help="Path to after snapshot JSON.")
+    p_eval.add_argument("--skip-smoke", action="store_true", help="Do not require smoke_ok in snapshots.")
+    p_eval.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
+    p_eval.add_argument("--approve-and-merge", action="store_true", help="Approve and squash-merge if all gates pass.")
+    p_eval.add_argument("--dry-run", action="store_true", help="Evaluate without mutating GitHub PR state.")
+    p_eval.add_argument("--out-json", default="", help="Optional path to write ResolutionResult JSON.")
+    p_eval.set_defaults(func=_cmd_evaluate_pr)
+
+    p_pr = subparsers.add_parser("resolve-pr", help="Resolve a single Dependabot PR in an isolated worktree.")
+    p_pr.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_pr.add_argument("--pr", required=True, type=int, help="Pull request number.")
+    p_pr.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_pr.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
+    p_pr.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub PR state.")
+    p_pr.add_argument("--snapshot-dir", default="", help="Optional directory to persist before/after snapshots.")
+    p_pr.add_argument("--out-json", default="", help="Optional path to write ResolutionResult JSON.")
+    p_pr.set_defaults(func=_cmd_resolve_pr)
+
+    p_merge = subparsers.add_parser("merge-prs", help="Sequentially merge pre-verified Dependabot PRs.")
+    p_merge.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_merge.add_argument("--prs-json", required=True, help="JSON array of PR numbers.")
+    p_merge.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_merge.add_argument("--snapshot-dir", default="", help="Directory containing pre-verified pr-<N> snapshots.")
+    p_merge.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
+    p_merge.set_defaults(func=_cmd_merge_prs)
+
+    p_issue = subparsers.add_parser("resolve-issue", help="Resolve a single Dependabot issue in an isolated worktree.")
+    p_issue.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_issue.add_argument("--issue", required=True, type=int, help="Issue number.")
+    p_issue.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_issue.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
+    p_issue.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub state.")
+    p_issue.set_defaults(func=_cmd_resolve_issue)
+
+    p_disc = subparsers.add_parser("discover", help="List open trusted Dependabot PRs and issues as JSON.")
+    p_disc.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_disc.set_defaults(func=_cmd_discover)
+
+    p_sweep = subparsers.add_parser("sweep", help="Discover and resolve all open Dependabot PRs and issues.")
+    p_sweep.add_argument("--repo", required=True, help="GitHub repository in owner/repo format.")
+    p_sweep.add_argument("--repo-dir", default=".", help="Path to repository root.")
+    p_sweep.add_argument("--max-workers", type=int, default=8, help="Max parallel worktree workers (default: 8).")
+    p_sweep.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
+    p_sweep.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub state.")
+    p_sweep.set_defaults(func=_cmd_sweep)
+
+    p_ai = subparsers.add_parser("_ai-review", help=argparse.SUPPRESS)
+    p_ai.set_defaults(func=_cmd_ai_review)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
