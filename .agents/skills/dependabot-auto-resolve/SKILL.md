@@ -27,8 +27,11 @@ Use `scripts/dependabot_resolver.py` to discover, verify, and resolve Dependabot
 
 ### 1. Discover open trusted Dependabot PRs and issues
 ```bash
-python3 scripts/dependabot_resolver.py discover --repo pmgraham/datagrunt
+python3 scripts/dependabot_resolver.py discover --repo pmgraham/datagrunt --skip-blocked
 ```
+
+- `--skip-blocked` omits PRs already marked as blocked on their current `headRefOid` so repeated runs do not spin on unchanged failures.
+- Conflicting PRs trigger a single `@dependabot rebase` request per `headRefOid` before waiting for Dependabot to refresh the branch.
 
 ### 2. Parallel dry-run sweep across all open PRs and issues
 ```bash
@@ -54,7 +57,17 @@ python3 scripts/dependabot_resolver.py resolve-pr --repo pmgraham/datagrunt --pr
 python3 scripts/dependabot_resolver.py resolve-issue --repo pmgraham/datagrunt --issue 124 --repo-dir . --dry-run
 ```
 
-### 5. Snapshot & Evaluate Gate
+### 5. Parallel CI workflow pipeline (`baseline` + `sweep-prs` -> `merge-prs`)
+When running in GitHub Actions (`.github/workflows/dependabot-auto-resolve.yml`) or across large batches:
+```bash
+python3 scripts/dependabot_resolver.py snapshot --repo-dir . --label before --out /tmp/baseline.json
+python3 scripts/dependabot_resolver.py evaluate-pr --repo pmgraham/datagrunt --pr 123 --repo-dir . --after-only --out-json /tmp/pr-123/result-123.json
+python3 scripts/dependabot_resolver.py merge-prs --repo pmgraham/datagrunt --results-dir /tmp/results --repo-dir . --baseline-snapshot /tmp/baseline.json --wait-for-bump --max-runtime-seconds 2700
+```
+- `baseline` and each `evaluate-pr --after-only` shard run in parallel; `merge-prs` serializes verification against the shared baseline tree cache, re-verifies only if `main` actually moved, and waits for `Bump Version` (`--wait-for-bump`) before evaluating subsequent PRs.
+- For Dependabot issues, `resolve-issue` links open matching PRs (deduplicating comments), closes already-satisfied zero-diff issues cleanly, and on newly opened fix PRs dispatches CI + enables `--auto` squash-merge when pending required checks remain.
+
+### 6. Snapshot & Evaluate Gate
 ```bash
 python3 scripts/dependabot_resolver.py snapshot --repo-dir . --label before --out before.json
 python3 scripts/dependabot_resolver.py snapshot --repo-dir . --label after --out after.json
