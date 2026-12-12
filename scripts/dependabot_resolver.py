@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
+from urllib.parse import urlparse
 
 try:
     importlib.import_module("dotenv").load_dotenv()
@@ -597,6 +598,15 @@ def _extract_title_package_hint(title: str, body: str) -> str:
     return ""
 
 
+def _extract_url_hosts(text: str) -> set[str]:
+    hosts: set[str] = set()
+    for raw_url in re.findall(r"https?://[^\s)\]>\"'`]+", text):
+        parsed = urlparse(raw_url)
+        if parsed.hostname:
+            hosts.add(parsed.hostname.lower())
+    return hosts
+
+
 def _infer_ecosystem_from_files(
     changed_files: Sequence[str],
     title: str,
@@ -623,8 +633,9 @@ def _infer_ecosystem_from_files(
         return next(iter(ecosystems))
     if not ecosystems:
         combined = f"{title}\n{body}".lower()
+        url_hosts = _extract_url_hosts(f"{title}\n{body}")
         pkg_hint = _extract_title_package_hint(title, body).lower()
-        if "in /rust" in combined or "cargo.toml" in combined or "cargo.lock" in combined or "crates.io" in combined:
+        if "in /rust" in combined or "cargo.toml" in combined or "cargo.lock" in combined or "crates.io" in url_hosts:
             return "cargo"
         if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
             return "github-actions"
@@ -633,6 +644,7 @@ def _infer_ecosystem_from_files(
         if (
             "pyproject.toml" in combined
             or "uv.lock" in combined
+            or bool(url_hosts & {"pypi.org", "files.pythonhosted.org"})
             or re.search(r"\b(?:pip|pypi|requirements?)\b", combined) is not None
         ):
             return "pip"

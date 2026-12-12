@@ -1343,8 +1343,23 @@ def test_list_worktree_changed_files_and_evil_ubuntu_mirror_rejection(
         text=True,
         check=True,
     )
-    assert "evilubuntu.com" not in probe.stdout
-    assert "archive.ubuntu.com" in probe.stdout
+    assert [line.strip() for line in probe.stdout.splitlines() if line.strip()] == [
+        "deb https://archive.ubuntu.com/ubuntu/ noble main"
+    ]
+    assert dr._extract_url_hosts("See https://crates.io/crates/fancy-regex and https://evil.example/crates.io") == {
+        "crates.io",
+        "evil.example",
+    }
+    assert (
+        dr.parse_dependency_update("Bump weird-pkg from 1.0.0 to 2.0.0", "https://evil.example/crates.io", ()).ecosystem
+        == "unknown"
+    )
+    assert (
+        dr.parse_dependency_update(
+            "Bump weird-pkg from 1.0.0 to 2.0.0", "https://crates.io/crates/weird-pkg", ()
+        ).ecosystem
+        == "cargo"
+    )
 
 
 def test_discover_open_dependabot_and_cli_evaluate_pr(
