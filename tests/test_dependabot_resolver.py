@@ -1536,6 +1536,8 @@ def test_dependabot_workflow_and_skill_security_invariants() -> None:
             )
             if "actions/checkout@" in str(step.get("uses", "")):
                 assert step.get("with", {}).get("persist-credentials") is False
+                if job_id in {"resolve-issue", "baseline", "sweep-prs", "merge-prs", "sweep-issues"}:
+                    assert step.get("with", {}).get("fetch-depth") == 0
             if "astral-sh/setup-uv@" in str(step.get("uses", "")):
                 assert step.get("with", {}).get("enable-cache") is False
             if "actions/cache@" in str(step.get("uses", "")):
@@ -2373,3 +2375,118 @@ def test_wait_for_bump_settle_dedup_comments_zero_diff_issue_and_automerge(
     assert zero_res.details.get("already_satisfied") is True
     assert any(c[:3] == ["gh", "issue", "close"] for c in zero_diff_gh)
     assert not any(c[:3] == ["gh", "pr", "create"] for c in zero_diff_gh)
+
+
+def test_shallow_fetch_unshallow_and_conflict_rebase_reuse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+
+    # 1. _fetch_base_ref includes --unshallow only when .git/shallow exists on disk
+    shallow_repo = tmp_path / "shallow_repo"
+    (shallow_repo / ".git").mkdir(parents=True)
+    (shallow_repo / ".git" / "shallow").write_text("0" * 40 + "\n", encoding="utf-8")
+    fetch_cmds: list[list[str]] = []
+
+    def fake_fetch(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        fetch_cmds.append(argv)
+        if argv[1:3] == ["rev-parse", "refs/remotes/origin/main"]:
+            return 0, "b" * 40, ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_fetch)
+    ok, sha = dr._fetch_base_ref(shallow_repo, "main", gh_env={})
+    assert ok is True and sha == "b" * 40
+    assert fetch_cmds[0] == ["git", "fetch", "--unshallow", "origin", "+main:refs/remotes/origin/main"]
+
+    fetch_cmds.clear()
+    (shallow_repo / ".git" / "shallow").unlink()
+    ok2, _ = dr._fetch_base_ref(shallow_repo, "main", gh_env={})
+    assert ok2 is True
+    assert fetch_cmds[0] == ["git", "fetch", "origin", "+main:refs/remotes/origin/main"]
+
+    # 2. sweep-prs dry-run conflict flags needs_rebase=True; merge-prs comments @dependabot rebase instead of blocking
+    base_sha = "1" * 40
+    head_sha = "2" * 40
+    pr_meta = {
+        "number": 55,
+        "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+        "body": "Patch update",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "baseRefOid": base_sha,
+        "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+        "headRefOid": head_sha,
+        "mergeStateStatus": "DIRTY",
+        "mergeable": "CONFLICTING",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+    gh_calls: list[list[str]] = []
+
+    def fake_conflict_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:2] == ["fetch"]:
+                return 0, "", ""
+            if argv[1:2] == ["rev-parse"]:
+                return 0, base_sha if "main" in argv[2] else head_sha, ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            gh_calls.append(argv)
+            if argv[1:3] == ["pr", "view"]:
+                return 0, json.dumps(pr_meta), ""
+            return 0, "", ""
+        raise AssertionError(f"Unexpected command: {argv}")
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_trial_merge_pr_head", lambda *a, **kw: (False, "Trial merge failed (conflict)"))
+    monkeypatch.setattr(dr, "run_command", fake_conflict_run)
+
+    snap_dir = tmp_path / "snaps"
+    rc_dry = dr.main(
+        [
+            "resolve-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "55",
+            "--repo-dir",
+            str(tmp_path),
+            "--after-only",
+            "--dry-run",
+            "--out-json",
+            str(snap_dir / "result-55.json"),
+        ]
+    )
+    assert rc_dry == 0
+    capsys.readouterr()
+    saved_55 = json.loads((snap_dir / "result-55.json").read_text(encoding="utf-8"))
+    assert isinstance(saved_55, list) and saved_55[0]["details"].get("needs_rebase") is True
+
+    gh_calls.clear()
+    rc_merge = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[55]",
+            "--snapshot-dir",
+            str(snap_dir),
+        ]
+    )
+    assert rc_merge == 0
+    merge_out = json.loads(capsys.readouterr().out)
+    assert merge_out[0]["details"].get("rebased") is True
+    assert any(c[:4] == ["gh", "pr", "comment", "55"] and "@dependabot rebase" in c[-1] for c in gh_calls)
+    assert not any(c[:3] == ["gh", "pr", "edit"] and "--add-label" in c for c in gh_calls)
