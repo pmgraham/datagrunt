@@ -1529,7 +1529,11 @@ def test_dependabot_workflow_and_skill_security_invariants() -> None:
 
     for job_id, job in jobs.items():
         assert isinstance(job.get("timeout-minutes"), int) and 1 <= job["timeout-minutes"] <= 60
+        assert "secrets." not in str(job.get("if", "")), f"Job {job_id} if condition must not reference secrets"
         for step in job.get("steps") or []:
+            assert "secrets." not in str(step.get("if", "")), (
+                f"Step in {job_id} if condition must not reference secrets"
+            )
             if "actions/checkout@" in str(step.get("uses", "")):
                 assert step.get("with", {}).get("persist-credentials") is False
             if "astral-sh/setup-uv@" in str(step.get("uses", "")):
