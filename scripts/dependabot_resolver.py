@@ -2405,12 +2405,24 @@ def _fetch_base_ref(
     checked_base = validate_git_ref(base_ref)
     remote_ref = f"refs/remotes/origin/{checked_base}"
     with fetch_lock:
+        is_shallow = (repo_dir / ".git" / "shallow").is_file()
+        fetch_cmd = ["git", "fetch"]
+        if is_shallow:
+            fetch_cmd.append("--unshallow")
+        fetch_cmd.extend(["origin", f"+{checked_base}:{remote_ref}"])
         rc, _, _ = run_command(
-            ["git", "fetch", "origin", f"+{checked_base}:{remote_ref}"],
+            fetch_cmd,
             cwd=repo_dir,
             timeout=60.0,
             env=gh_env,
         )
+        if rc != 0 and is_shallow:
+            rc, _, _ = run_command(
+                ["git", "fetch", "origin", f"+{checked_base}:{remote_ref}"],
+                cwd=repo_dir,
+                timeout=60.0,
+                env=gh_env,
+            )
         if rc == 0:
             rc_sha, sha, _ = run_command(["git", "rev-parse", remote_ref], cwd=repo_dir)
             if rc_sha == 0 and sha:
@@ -2790,6 +2802,7 @@ def _evaluate_and_resolve_single_pr(
                     "update": asdict(update),
                     "base_commit_sha": verified_base_sha,
                     "pr_head_sha": verified_head_sha,
+                    "needs_rebase": is_conflict,
                     "audit_comment": block_comment,
                 },
             )
@@ -4329,9 +4342,16 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                 result_json_path = snapshot_root / f"result-{pr_num}.json"
                 if result_json_path.is_file():
                     try:
-                        saved_res = json.loads(result_json_path.read_text(encoding="utf-8"))
+                        saved_raw = json.loads(result_json_path.read_text(encoding="utf-8"))
                     except json.JSONDecodeError:
-                        saved_res = None
+                        saved_raw = None
+                    if isinstance(saved_raw, list):
+                        saved_res = next(
+                            (item for item in saved_raw if isinstance(item, Mapping) and item.get("number") == pr_num),
+                            saved_raw[0] if saved_raw and isinstance(saved_raw[0], Mapping) else None,
+                        )
+                    else:
+                        saved_res = saved_raw
                     if isinstance(saved_res, Mapping) and saved_res.get("action") == "blocked":
                         saved_details = saved_res.get("details", {})
                         if isinstance(saved_details, Mapping):
@@ -4346,36 +4366,76 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                 and current_head_sha == saved_head
                                 and (is_breaking or (fetched_ok and saved_base == current_base_sha))
                             ):
-                                default_comment = (
-                                    f"### Dependabot Auto-Resolver Blocked PR #{pr_num}\n\n"
-                                    f"- {saved_res.get('summary', 'Blocked')}"
-                                )
-                                audit_comment = str(saved_details.get("audit_comment") or default_comment)
-                                _post_pr_block(
-                                    repo,
-                                    pr_num,
-                                    audit_comment,
-                                    gh_env=gh_env,
-                                    marker=_blocked_marker(
-                                        current_head_sha,
-                                        current_base_sha,
-                                        breaking=is_breaking,
-                                    ),
-                                    existing_comments=existing_comments,
-                                )
-                                results.append(
-                                    ResolutionResult(
-                                        kind="pr",
-                                        number=pr_num,
-                                        action="blocked",
-                                        approved=False,
-                                        merged=False,
-                                        closed=False,
-                                        summary=str(saved_res.get("summary", "Blocked in pre-verification")),
-                                        details=dict(saved_details),
+                                needs_rebase = bool(saved_details.get("needs_rebase", False))
+                                if needs_rebase and not is_breaking:
+                                    rebase_mark = _rebase_marker(current_head_sha)
+                                    if not any(rebase_mark in c for c in existing_comments):
+                                        rebase_body = (
+                                            f"Trial merge conflict on current `{base_ref}`; "
+                                            f"requesting `@dependabot rebase`.\n\n@dependabot rebase\n\n{rebase_mark}"
+                                        )
+                                        run_command(
+                                            [
+                                                "gh",
+                                                "pr",
+                                                "comment",
+                                                str(pr_num),
+                                                "--repo",
+                                                repo,
+                                                "--body",
+                                                rebase_body,
+                                            ],
+                                            env=gh_env,
+                                        )
+                                    out_details = dict(saved_details)
+                                    out_details["rebased"] = True
+                                    rebase_summary = (
+                                        f"{saved_res.get('summary', 'Conflict')}; triggered @dependabot rebase"
                                     )
-                                )
-                                handled = True
+                                    results.append(
+                                        ResolutionResult(
+                                            kind="pr",
+                                            number=pr_num,
+                                            action="blocked",
+                                            approved=False,
+                                            merged=False,
+                                            closed=False,
+                                            summary=rebase_summary,
+                                            details=out_details,
+                                        )
+                                    )
+                                    handled = True
+                                else:
+                                    default_comment = (
+                                        f"### Dependabot Auto-Resolver Blocked PR #{pr_num}\n\n"
+                                        f"- {saved_res.get('summary', 'Blocked')}"
+                                    )
+                                    audit_comment = str(saved_details.get("audit_comment") or default_comment)
+                                    _post_pr_block(
+                                        repo,
+                                        pr_num,
+                                        audit_comment,
+                                        gh_env=gh_env,
+                                        marker=_blocked_marker(
+                                            current_head_sha,
+                                            current_base_sha,
+                                            breaking=is_breaking,
+                                        ),
+                                        existing_comments=existing_comments,
+                                    )
+                                    results.append(
+                                        ResolutionResult(
+                                            kind="pr",
+                                            number=pr_num,
+                                            action="blocked",
+                                            approved=False,
+                                            merged=False,
+                                            closed=False,
+                                            summary=str(saved_res.get("summary", "Blocked in pre-verification")),
+                                            details=dict(saved_details),
+                                        )
+                                    )
+                                    handled = True
 
                 if not handled:
                     before_path = snapshot_root / f"pr-{pr_num}" / "before.json"
