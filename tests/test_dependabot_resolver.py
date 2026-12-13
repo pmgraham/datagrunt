@@ -1027,9 +1027,11 @@ def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
             if sub == ["pr", "list"]:
                 return 0, json.dumps(candidate_prs), ""
             if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+                if argv[-1].endswith("/comments"):
+                    return 0, "[]", ""
                 num = int(argv[-1].rsplit("/", 1)[-1])
                 return 0, json.dumps(issue_metas[num]), ""
-            if sub in (["issue", "close"], ["issue", "comment"]):
+            if sub in (["issue", "close"], ["issue", "comment"], ["issue", "edit"]):
                 return 0, "", ""
         raise AssertionError(f"Unexpected command: {argv}")
 
@@ -1526,6 +1528,16 @@ def test_dependabot_workflow_and_skill_security_invariants() -> None:
     assert "git config --global" not in raw_wf_text
     assert jobs["sweep-prs"]["strategy"]["max-parallel"] == 8
     assert jobs["sweep-issues"]["strategy"]["max-parallel"] == 8
+
+    conc_group = str(wf.get("concurrency", {}).get("group", ""))
+    assert "workflow_run.event == 'pull_request'" in conc_group
+    assert "startsWith(github.event.workflow_run.head_branch, 'dependabot/')" in conc_group
+    assert "contains(github.event.issue.labels.*.name, 'dependabot')" in conc_group
+    assert "--fail-on-blocked" in str(jobs["resolve-issue"]["steps"][-1].get("run", ""))
+    assert "--fail-on-blocked" in str(jobs["merge-prs"]["steps"][-1].get("run", ""))
+    sweep_issue_run = str(jobs["sweep-issues"]["steps"][-1].get("run", ""))
+    assert "--fail-on-blocked" in sweep_issue_run
+    assert "--baseline-snapshot" in sweep_issue_run
 
     for job_id, job in jobs.items():
         assert isinstance(job.get("timeout-minutes"), int) and 1 <= job["timeout-minutes"] <= 60
@@ -2490,3 +2502,562 @@ def test_shallow_fetch_unshallow_and_conflict_rebase_reuse(
     assert merge_out[0]["details"].get("rebased") is True
     assert any(c[:4] == ["gh", "pr", "comment", "55"] and "@dependabot rebase" in c[-1] for c in gh_calls)
     assert not any(c[:3] == ["gh", "pr", "edit"] and "--add-label" in c for c in gh_calls)
+
+
+def test_fail_on_blocked_alerts_and_step_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    summary_file = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir(parents=True)
+    head_sha = "1" * 40
+    base_sha = "2" * 40
+    (snap_dir / "result-12.json").write_text(
+        json.dumps(
+            [
+                {
+                    "kind": "pr",
+                    "number": 12,
+                    "action": "blocked",
+                    "approved": False,
+                    "merged": False,
+                    "closed": False,
+                    "summary": "Breaking change detected",
+                    "details": {
+                        "base_commit_sha": base_sha,
+                        "pr_head_sha": head_sha,
+                        "breaking_report": {"has_breaking_changes": True},
+                        "audit_comment": "### Blocked",
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    pr_meta = {
+        "number": 12,
+        "title": "chore(deps): bump duckdb from 1.5.3 to 2.0.0",
+        "body": "BREAKING CHANGE",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/pip/duckdb-2.0.0",
+        "headRefOid": head_sha,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "pyproject.toml"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+
+    def fake_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:2] == ["rev-parse"]:
+                return 0, base_sha, ""
+            return 0, "", ""
+        if argv[0] == "gh":
+            if argv[1:3] == ["pr", "view"]:
+                return 0, json.dumps(pr_meta), ""
+            return 0, "", ""
+        raise AssertionError(f"Unexpected cmd: {argv}")
+
+    monkeypatch.setattr(dr, "run_command", fake_run)
+    rc_fail = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[12]",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--fail-on-blocked",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_fail == 1
+    assert "::error::" in captured.err
+    assert "PR #12" in summary_file.read_text(encoding="utf-8")
+
+    # 1st-attempt @dependabot rebase must NOT fail --fail-on-blocked (automation handled it)
+    summary_file.write_text("", encoding="utf-8")
+    (snap_dir / "result-55.json").write_text(
+        json.dumps(
+            [
+                {
+                    "kind": "pr",
+                    "number": 55,
+                    "action": "blocked",
+                    "approved": False,
+                    "merged": False,
+                    "closed": False,
+                    "summary": "Trial merge conflict",
+                    "details": {
+                        "base_commit_sha": base_sha,
+                        "pr_head_sha": head_sha,
+                        "needs_rebase": True,
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, cwd=None, **_kw: (
+            (0, base_sha, "")
+            if cmd[0] == "git" and cmd[1] == "rev-parse"
+            else (0, json.dumps({**pr_meta, "number": 55}), "")
+            if cmd[:3] == ["gh", "pr", "view"]
+            else (0, "", "")
+        ),
+    )
+    rc_rebased = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[55]",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_rebased == 0
+    capsys.readouterr()
+
+    # 2nd-attempt conflict on same headRefOid (rebase marker already posted) MUST escalate and fail --fail-on-blocked
+    escalated_calls: list[list[str]] = []
+
+    def fake_escalated_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            return (0, base_sha, "") if argv[1] == "rev-parse" else (0, "", "")
+        escalated_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        **pr_meta,
+                        "number": 55,
+                        "comments": [
+                            {"body": f"@dependabot rebase\n<!-- dependabot-resolver:rebase:head={head_sha} -->"}
+                        ],
+                    }
+                ),
+                "",
+            )
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_escalated_run)
+    rc_esc = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[55]",
+            "--snapshot-dir",
+            str(snap_dir),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_esc == 1
+    capsys.readouterr()
+    assert any(c[:3] == ["gh", "pr", "edit"] and "--add-label" in c for c in escalated_calls)
+
+    # resolve-issue --fail-on-blocked fails when blocked and succeeds when linked cleanly
+    monkeypatch.setattr(
+        dr,
+        "resolve_dependabot_issues_parallel",
+        lambda *a, **kw: [dr.ResolutionResult("issue", 20, "blocked", False, False, False, "loss", {})],
+    )
+    assert (
+        dr.main(
+            [
+                "resolve-issue",
+                "--repo",
+                "pmgraham/datagrunt",
+                "--issue",
+                "20",
+                "--repo-dir",
+                str(tmp_path),
+                "--fail-on-blocked",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+
+def test_blocked_issue_labeling_and_skip_blocked_discover(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+
+    issues = [
+        {"number": 44, "user": {"login": "dependabot[bot]"}, "author_association": "NONE", "labels": []},
+        {
+            "number": 45,
+            "user": {"login": "dependabot[bot]"},
+            "author_association": "NONE",
+            "labels": [{"name": "needs-human-review"}],
+        },
+        {
+            "number": 46,
+            "user": {"login": "pmgraham"},
+            "author_association": "OWNER",
+            "labels": [{"name": "dependabot"}, {"name": "blocked"}],
+        },
+    ]
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **kw: (
+            (0, "[]", "")
+            if cmd[:3] == ["gh", "pr", "list"]
+            else (0, json.dumps([issues]), "")
+            if cmd[:2] == ["gh", "api"] and "/issues?" in cmd[-1]
+            else (0, "", "")
+        ),
+    )
+    assert dr.main(["discover", "--repo", "pmgraham/datagrunt", "--skip-blocked"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"prs": [], "issues": [44]}
+
+    # Blocked issue adds label + dedup marker via _post_issue_block
+    gh_calls: list[list[str]] = []
+
+    def fake_block_issue(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] != "gh":
+            return 0, "", ""
+        gh_calls.append(argv)
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/comments"):
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 44,
+                        "title": "Unknown issue without package",
+                        "body": "No actionable bump",
+                        "author": {"login": "dependabot[bot]"},
+                        "labels": [],
+                        "state": "OPEN",
+                    }
+                ),
+                "",
+            )
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "issue", "edit"] and "needs-human-review" in argv:
+            return 1, "", "label not found"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "run_command", fake_block_issue)
+    res = dr.resolve_dependabot_issues_parallel("pmgraham/datagrunt", [44], tmp_path, max_workers=1)[0]
+    assert res.action == "blocked"
+    assert any(c[:4] == ["gh", "issue", "comment", "44"] and "issue-blocked" in c[-1] for c in gh_calls)
+    assert any(c[:4] == ["gh", "issue", "edit", "44"] and "blocked" in c for c in gh_calls)
+
+
+def test_self_opened_issue_pr_matching_dirty_self_heal_and_push_error_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dr = _load_resolver_module()
+    upd = dr.DependencyUpdate("duckdb", "1.5.3", "1.6.0", "pip", "minor")
+
+    # Rejects cross-repo spoof even with matching branch name; accepts self-opened repo PR
+    spoof_pr = {
+        "number": 700,
+        "title": "fix(deps): resolve #90 (duckdb 1.6.0)",
+        "body": "Closes #90",
+        "author": {"login": "attacker"},
+        "headRefName": "fix/dependabot-issue-90",
+        "isCrossRepository": True,
+        "state": "OPEN",
+    }
+    assert dr._find_matching_dependabot_pr(90, upd, [spoof_pr]) is None
+
+    self_pr = {
+        "number": 701,
+        "title": "fix(deps): resolve #90 (duckdb 1.6.0)",
+        "body": "Closes #90",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-90",
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/701",
+    }
+    matched = dr._find_matching_dependabot_pr(90, upd, [self_pr])
+    assert matched is not None and matched["number"] == 701
+
+    # Open CLEAN self-opened PR links without recreating or force-pushing
+    gh_calls: list[list[str]] = []
+
+    def fake_clean_link(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] != "gh":
+            raise AssertionError(f"Should not run git when PR #701 is clean: {argv}")
+        gh_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([self_pr]), ""
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/comments"):
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 90,
+                        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+                        "body": "Update duckdb",
+                        "author": {"login": "dependabot[bot]"},
+                        "labels": [],
+                        "state": "OPEN",
+                    }
+                ),
+                "",
+            )
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_clean_link)
+    res_linked = dr.resolve_dependabot_issues_parallel("pmgraham/datagrunt", [90], tmp_path, max_workers=1)[0]
+    assert res_linked.action == "linked" and res_linked.details["linked_pr"] == 701
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in gh_calls)
+
+    # Open DIRTY self-opened PR refreshes branch & re-dispatches CI without calling gh pr create
+    dirty_pr = {**self_pr, "mergeStateStatus": "DIRTY"}
+    dirty_gh_calls: list[list[str]] = []
+
+    def fake_dirty_heal(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["diff", "--name-only"]:
+                return 0, "pyproject.toml\n", ""
+            if argv[1:3] == ["ls-files", "--others"]:
+                return 0, "", ""
+            if argv[1:2] == ["diff"]:
+                return 0, '+    "duckdb>=1.6.0",\n', ""
+            if argv[1:2] == ["rev-parse"]:
+                return 0, "a" * 40, ""
+            return 0, "", ""
+        dirty_gh_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([dirty_pr]), ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 90,
+                        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+                        "body": "Update duckdb",
+                        "author": {"login": "dependabot[bot]"},
+                        "labels": [],
+                        "state": "OPEN",
+                    }
+                ),
+                "",
+            )
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "CLEAN"}), ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return (0, "auto-merge enabled", "") if "--auto" in argv else (1, "", "Required status checks pending")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *a, **kw: (True, "Updated duckdb"))
+    monkeypatch.setattr(
+        dr, "capture_snapshot", lambda wt, label, **kw: _make_snapshot(dr, label=label, commit_sha="a" * 40)
+    )
+    monkeypatch.setattr(dr, "run_command", fake_dirty_heal)
+
+    res_heal = dr.resolve_dependabot_issues_parallel("pmgraham/datagrunt", [90], tmp_path, max_workers=1)[0]
+    assert res_heal.action == "verified" and res_heal.details.get("created_pr") == 701
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in dirty_gh_calls)
+    assert any(c[:3] == ["gh", "workflow", "run"] for c in dirty_gh_calls)
+
+
+def test_deterministic_issue_update_upper_bounds_and_no_downgrade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dr = _load_resolver_module()
+    wt = tmp_path / "wt"
+    (wt / "rust").mkdir(parents=True)
+    pyproject = wt / "pyproject.toml"
+    pyproject.write_text(
+        '[build-system]\nrequires = ["maturin>=1.14.1,<2.0"]\n'
+        '[project]\nname = "datagrunt"\nrequires-python = ">=3.11"\n'
+        'dependencies = [\n    "duckdb>=1.6.0",\n]\n'
+        '[project.optional-dependencies]\npdf = [\n    "Pillow>=13.0.0",\n]\n'
+        'dev = [\n    "ruff>=0.15.17,<0.18",\n    "reportlab>=5.1.0,<6",\n]\n',
+        encoding="utf-8",
+    )
+    (wt / "rust" / "Cargo.toml").write_text('[workspace]\nmembers = ["datagrunt-core"]\n', encoding="utf-8")
+    (wt / "rust" / "Cargo.lock").write_text('[[package]]\nname = "libc"\nversion = "0.2.191"\n', encoding="utf-8")
+
+    monkeypatch.setattr(dr.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(dr, "run_command", lambda *a, **kw: (0, "", ""))
+
+    # 1. Never downgrade existing >=1.6.0 runtime floor to 1.5.5
+    ok_dg, msg_dg = dr._apply_deterministic_issue_update(
+        wt, dr.DependencyUpdate("duckdb", "1.5.3", "1.5.5", "pip", "patch"), repo="pmgraham/datagrunt", gh_env={}
+    )
+    assert ok_dg is True and "already satisfies" in msg_dg.lower()
+    assert '"duckdb>=1.6.0"' in pyproject.read_text(encoding="utf-8")
+
+    # 2. Bump floor within existing upper-bounded dev spec (0.17.7 < 0.18)
+    ok_ruff_in, _ = dr._apply_deterministic_issue_update(
+        wt, dr.DependencyUpdate("ruff", "0.15.17", "0.17.7", "pip", "minor"), repo="pmgraham/datagrunt", gh_env={}
+    )
+    assert ok_ruff_in is True
+    assert '"ruff>=0.17.7,<0.18"' in pyproject.read_text(encoding="utf-8")
+
+    # 3. Bump upper-bounded dev spec past its old upper bound (0.18.0 >= 0.18 -> >=0.18.0,<0.19)
+    ok_ruff_up, _ = dr._apply_deterministic_issue_update(
+        wt, dr.DependencyUpdate("ruff", "0.17.7", "0.18.0", "pip", "minor"), repo="pmgraham/datagrunt", gh_env={}
+    )
+    assert ok_ruff_up is True
+    assert '"ruff>=0.18.0,<0.19"' in pyproject.read_text(encoding="utf-8")
+
+    # 4. Bump major-bounded dev spec (reportlab >=5.1.0,<6 -> 6.0.0 -> >=6.0.0,<7)
+    ok_rl, _ = dr._apply_deterministic_issue_update(
+        wt, dr.DependencyUpdate("reportlab", "5.1.0", "6.0.0", "pip", "major"), repo="pmgraham/datagrunt", gh_env={}
+    )
+    assert ok_rl is True
+    assert '"reportlab>=6.0.0,<7"' in pyproject.read_text(encoding="utf-8")
+
+    # 5. Never downgrade cargo dependency already at >= target in Cargo.lock
+    ok_cargo, msg_cargo = dr._apply_deterministic_issue_update(
+        wt, dr.DependencyUpdate("libc", "0.2.186", "0.2.190", "cargo", "patch"), repo="pmgraham/datagrunt", gh_env={}
+    )
+    assert ok_cargo is True and "already satisfies" in msg_cargo.lower()
+
+
+def test_bump_settle_new_run_wait_and_resolve_issue_baseline_reuse(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    poll_n = {"n": 0}
+    target_sha = "f" * 40
+
+    def fake_bump_poll(cmd, **_kw: object) -> tuple[int, str, str]:
+        poll_n["n"] += 1
+        if poll_n["n"] == 1:
+            return (
+                0,
+                json.dumps([{"databaseId": 1, "status": "completed", "headBranch": "main", "headSha": "0" * 40}]),
+                "",
+            )
+        if poll_n["n"] == 2:
+            return (
+                0,
+                json.dumps([{"databaseId": 2, "status": "queued", "headBranch": "main", "headSha": target_sha}]),
+                "",
+            )
+        return (
+            0,
+            json.dumps([{"databaseId": 2, "status": "completed", "headBranch": "main", "headSha": target_sha}]),
+            "",
+        )
+
+    monkeypatch.setattr(dr, "run_command", fake_bump_poll)
+    monkeypatch.setattr(dr.time, "sleep", lambda _s: None)
+    dr._wait_for_bump_version_settle(
+        "pmgraham/datagrunt",
+        gh_env={},
+        max_wait_seconds=10.0,
+        wait_for_new_run_seconds=5.0,
+        expected_head_sha=target_sha,
+    )
+    assert poll_n["n"] >= 3
+
+    # resolve-issue --baseline-snapshot passes precomputed baseline to avoid redundant before-snapshot
+    base_sha = "a" * 40
+    baseline_path = tmp_path / "baseline.json"
+    baseline_path.write_text(
+        json.dumps(_make_snapshot(dr, label="before", commit_sha=base_sha).to_dict()), encoding="utf-8"
+    )
+    snap_labels: list[str] = []
+
+    def fake_snap(wt_path: Path, label: str, *, run_smoke: bool = True):
+        snap_labels.append(label)
+        return _make_snapshot(dr, label=label, commit_sha=base_sha)
+
+    def fake_issue_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:2] == ["rev-parse"]:
+                return 0, base_sha, ""
+            if argv[1:3] == ["diff", "--name-only"]:
+                return 0, "pyproject.toml\n", ""
+            if argv[1:3] == ["ls-files", "--others"]:
+                return 0, "", ""
+            if argv[1:2] == ["diff"]:
+                return 0, '+    "duckdb>=1.6.0",\n', ""
+            return 0, "", ""
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 95,
+                        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+                        "body": "Update",
+                        "author": {"login": "dependabot[bot]"},
+                        "labels": [],
+                        "state": "OPEN",
+                    }
+                ),
+                "",
+            )
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *a, **kw: (True, "Updated duckdb"))
+    monkeypatch.setattr(dr, "capture_snapshot", fake_snap)
+    monkeypatch.setattr(dr, "run_command", fake_issue_run)
+
+    rc = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "95",
+            "--repo-dir",
+            str(tmp_path),
+            "--baseline-snapshot",
+            str(baseline_path),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert snap_labels == ["after"]
