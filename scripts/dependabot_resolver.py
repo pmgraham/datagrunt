@@ -196,15 +196,16 @@ _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
+    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
     re.IGNORECASE,
 )
 _TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+([^\s;]+)",
+    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+"
+    r"(`?[vV=<>~^!]*\d[^\s;`]*`?|`?(?:sha256:)?[0-9a-f]{7,64}`?)",
     re.IGNORECASE,
 )
 _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
-    r"Bumps\s+\[([^\]]+)\](?:\([^)]*\))?\s+from\s+`?([^\s`]+)`?\s+to\s+`?([^\s`]+)`?",
+    r"Bumps\s+(?:\[([^\]]+)\](?:\([^)]*\))?|([^\s]+))\s+from\s+`?([^\s`]+)`?\s+to\s+`?([^\s`]+)`?",
     re.IGNORECASE,
 )
 _PY_REQ_RE: Final[re.Pattern[str]] = re.compile(
@@ -597,15 +598,23 @@ def _read_repo_cargo_packages(repo_dir: Path | None) -> set[str]:
 
 
 def _extract_title_package_hint(title: str, body: str) -> str:
-    m1 = _TITLE_BUMP_RE.search(title or "")
+    title_str = title or ""
+    body_str = body or ""
+    m1 = _TITLE_BUMP_RE.search(title_str)
     if m1 is not None:
         return m1.group(1).strip("`\"' ")
-    m2 = _BODY_BUMPS_RE.search(body or "")
+    m2 = _BODY_BUMPS_RE.search(body_str)
     if m2 is not None:
-        return m2.group(1).strip("`\"' ")
-    m3 = _TITLE_BUMP_IN_RE.search(title or "")
+        return (m2.group(1) or m2.group(2) or "").strip("`\"' ")
+    m3 = _TITLE_BUMP_IN_RE.search(title_str)
     if m3 is not None:
         return m3.group(1).strip("`\"' ")
+    m4 = _TITLE_BUMP_RE.search(body_str)
+    if m4 is not None:
+        return m4.group(1).strip("`\"' ")
+    m5 = _TITLE_BUMP_IN_RE.search(body_str)
+    if m5 is not None:
+        return m5.group(1).strip("`\"' ")
     return ""
 
 
@@ -746,14 +755,25 @@ def parse_dependency_update(
     else:
         body_match = _BODY_BUMPS_RE.search(body_str)
         if body_match is not None:
-            package = body_match.group(1).strip("`\"' ")
-            from_version = body_match.group(2).strip("`\"' ")
-            to_version = body_match.group(3).strip("`\"' ")
+            package = (body_match.group(1) or body_match.group(2) or "").strip("`\"' ")
+            from_version = body_match.group(3).strip("`\"' ")
+            to_version = body_match.group(4).strip("`\"' ")
         else:
             to_match = _TITLE_BUMP_IN_RE.search(title_str)
             if to_match is not None:
                 package = to_match.group(1).strip("`\"' ")
                 to_version = to_match.group(2).strip("`\"' ")
+            else:
+                body_bump = _TITLE_BUMP_RE.search(body_str)
+                if body_bump is not None:
+                    package = body_bump.group(1).strip("`\"' ")
+                    from_version = body_bump.group(2).strip("`\"' ")
+                    to_version = body_bump.group(3).strip("`\"' ")
+                else:
+                    body_to = _TITLE_BUMP_IN_RE.search(body_str)
+                    if body_to is not None:
+                        package = body_to.group(1).strip("`\"' ")
+                        to_version = body_to.group(2).strip("`\"' ")
 
     bump_type = _classify_bump(from_version, to_version)
     return DependencyUpdate(
@@ -2205,7 +2225,7 @@ def _is_blocking_attention_result(result: ResolutionResult) -> bool:
     if result.action == "error":
         return True
     if result.action == "blocked":
-        return not bool(result.details.get("rebased"))
+        return not (bool(result.details.get("rebased")) or bool(result.details.get("deferred")))
     if result.action in {"linked", "verified"} and bool(result.details.get("needs_attention")):
         return True
     return False
@@ -2438,7 +2458,18 @@ def _approve_and_merge_pr(
                     ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", rebase_body],
                     env=gh_env,
                 )
-            return approved, False, approval_note, "Branch is BEHIND with strict checks; triggered @dependabot rebase."
+                return (
+                    approved,
+                    False,
+                    approval_note,
+                    "Branch is BEHIND with strict checks; triggered @dependabot rebase.",
+                )
+            return (
+                approved,
+                False,
+                approval_note,
+                "Branch is BEHIND with strict checks; @dependabot rebase already requested for this commit.",
+            )
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
 
     return approved, True, approval_note, None
@@ -3162,16 +3193,20 @@ def _evaluate_and_resolve_single_pr(
                 )
             if not merged:
                 rebase_requested = bool(merge_err and "triggered @dependabot rebase" in merge_err)
-                err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
-                _post_pr_block(
-                    repo,
-                    pr_number,
-                    err_comment,
-                    gh_env=gh_env,
-                    add_label=(not rebase_requested and update.ecosystem != "github-actions"),
-                    marker=_blocked_marker(verified_head_sha, before_snap.commit_sha) if not rebase_requested else None,
-                    existing_comments=_comment_bodies(latest_meta) or existing_comments,
-                )
+                if not rebase_requested:
+                    err_comment = f"{audit_body}\n\n**Merge Blocked:** {merge_err}"
+                    _post_pr_block(
+                        repo,
+                        pr_number,
+                        err_comment,
+                        gh_env=gh_env,
+                        add_label=(update.ecosystem != "github-actions"),
+                        marker=_blocked_marker(verified_head_sha, before_snap.commit_sha),
+                        existing_comments=_comment_bodies(latest_meta) or existing_comments,
+                    )
+                details: dict[str, object] = {"approval_note": approval_note, "update": asdict(update)}
+                if rebase_requested:
+                    details["rebased"] = True
                 return ResolutionResult(
                     kind="pr",
                     number=pr_number,
@@ -3180,7 +3215,7 @@ def _evaluate_and_resolve_single_pr(
                     merged=False,
                     closed=False,
                     summary=merge_err or "Merge failed",
-                    details={"approval_note": approval_note, "update": asdict(update)},
+                    details=details,
                 )
 
         return ResolutionResult(
@@ -3433,19 +3468,29 @@ def _rewrite_pyproject_pip_requirement(
         matches += 1
         prefix, spec, suffix = match.group(1), match.group(2).strip(), match.group(3)
 
+        floor_m = re.search(r">=\s*([0-9A-Za-z._-]+)", spec)
+        upper_m = re.search(r"<\s*([0-9A-Za-z._-]+)", spec)
+        floor_ver = _parse_semver_tuple(floor_m.group(1)) if floor_m else None
+        upper_raw = upper_m.group(1) if upper_m else ""
+        upper_ver = _parse_semver_tuple(upper_raw) if upper_raw else None
+
         if target.startswith((">=", "<")):
             if is_runtime and "<" in target:
                 return match.group(0)
             if spec == target:
                 already_satisfied = True
                 return match.group(0)
+            target_floor_m = re.search(r">=\s*([0-9A-Za-z._-]+)", target)
+            target_upper_m = re.search(r"<\s*([0-9A-Za-z._-]+)", target)
+            target_floor_ver = _parse_semver_tuple(target_floor_m.group(1)) if target_floor_m else None
+            target_upper_ver = _parse_semver_tuple(target_upper_m.group(1)) if target_upper_m else None
+            if floor_ver is not None and target_floor_ver is not None and floor_ver >= target_floor_ver:
+                if target_upper_ver is None or upper_ver is None or target_upper_ver <= upper_ver:
+                    already_satisfied = True
+                    return match.group(0)
+                if floor_m is not None and target_upper_m is not None:
+                    return f"{prefix}>={floor_m.group(1)},<{target_upper_m.group(1)}{suffix}"
             return f"{prefix}{target}{suffix}"
-
-        floor_m = re.search(r">=\s*([0-9A-Za-z._-]+)", spec)
-        upper_m = re.search(r"<\s*([0-9A-Za-z._-]+)", spec)
-        floor_ver = _parse_semver_tuple(floor_m.group(1)) if floor_m else None
-        upper_raw = upper_m.group(1) if upper_m else ""
-        upper_ver = _parse_semver_tuple(upper_raw) if upper_raw else None
 
         if upper_raw:
             if target_ver is not None and upper_ver is not None and target_ver < upper_ver:
@@ -3729,6 +3774,136 @@ def _evaluate_and_resolve_single_issue(
             existing_pr_num = pr_num
             existing_pr_head_oid = str(matched_pr.get("headRefOid", ""))
         else:
+            if is_self_branch and not _has_blocked_label(matched_pr):
+                ci_status, ci_detail = _check_pr_ci_status(repo, pr_num, gh_env=gh_env)
+                if ci_status == "fail":
+                    if not dry_run:
+                        rc_lbl, _, _ = run_command(
+                            ["gh", "pr", "edit", str(pr_num), "--repo", repo, "--add-label", "needs-human-review"],
+                            env=gh_env,
+                        )
+                        if rc_lbl != 0:
+                            run_command(
+                                ["gh", "pr", "edit", str(pr_num), "--repo", repo, "--add-label", "blocked"],
+                                env=gh_env,
+                            )
+                        _post_issue_block(
+                            repo,
+                            issue_number,
+                            f"### Dependabot Auto-Resolver Blocked Issue #{issue_number}\n\n"
+                            f"- Open fix PR #{pr_num} ({pr_url}) failed CI: {ci_detail}",
+                            gh_env=gh_env,
+                            marker=_issue_blocked_marker(
+                                str(matched_pr.get("headRefOid", "")),
+                                reason_tag=f"pr-{pr_num}-ci-fail",
+                            ),
+                        )
+                    return ResolutionResult(
+                        kind="issue",
+                        number=issue_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=f"Open fix PR #{pr_num} failed CI: {ci_detail}",
+                        details={
+                            "linked_pr": pr_num,
+                            "pr_state": pr_state,
+                            "needs_attention": True,
+                            "ci_detail": ci_detail,
+                        },
+                    )
+                if ci_status == "pass" and not dry_run:
+                    with merge_lock:
+                        approved, merged, approval_note, merge_err = _approve_and_merge_pr(
+                            repo,
+                            pr_num,
+                            matched_pr,
+                            f"CI passed for PR #{pr_num}; merging automated fix for #{issue_number}.",
+                            gh_env=gh_env,
+                            ci_wait_seconds=0.0,
+                            ecosystem=update.ecosystem,
+                            allow_auto_merge=True,
+                        )
+                        if merged:
+                            run_command(
+                                [
+                                    "gh",
+                                    "issue",
+                                    "close",
+                                    str(issue_number),
+                                    "--repo",
+                                    repo,
+                                    "--comment",
+                                    f"Resolved and merged via PR #{pr_num}.",
+                                ],
+                                env=gh_env,
+                            )
+                            return ResolutionResult(
+                                kind="issue",
+                                number=issue_number,
+                                action="merged",
+                                approved=approved,
+                                merged=True,
+                                closed=True,
+                                summary=f"Merged verified PR #{pr_num} closing issue #{issue_number}",
+                                details={
+                                    "linked_pr": pr_num,
+                                    "approval_note": approval_note,
+                                    "update": asdict(update),
+                                },
+                            )
+                        if merge_err == _AUTO_MERGE_ARMED_SENTINEL:
+                            return ResolutionResult(
+                                kind="issue",
+                                number=issue_number,
+                                action="verified",
+                                approved=approved,
+                                merged=False,
+                                closed=False,
+                                summary=f"CI passed for PR #{pr_num}; auto-merge armed.",
+                                details={
+                                    "linked_pr": pr_num,
+                                    "approval_note": approval_note,
+                                    "auto_merge": True,
+                                },
+                            )
+                        _post_issue_block(
+                            repo,
+                            issue_number,
+                            f"Verified PR #{pr_num} passed CI, but merge was blocked: {merge_err}",
+                            gh_env=gh_env,
+                            marker=_issue_blocked_marker(
+                                str(matched_pr.get("headRefOid", "")),
+                                reason_tag=f"pr-{pr_num}-merge-blocked",
+                            ),
+                        )
+                        return ResolutionResult(
+                            kind="issue",
+                            number=issue_number,
+                            action="blocked",
+                            approved=approved,
+                            merged=False,
+                            closed=False,
+                            summary=f"PR #{pr_num} passed CI but merge failed: {merge_err}",
+                            details={
+                                "linked_pr": pr_num,
+                                "approval_note": approval_note,
+                                "needs_attention": True,
+                            },
+                        )
+                if (
+                    ci_status == "pending"
+                    and not dry_run
+                    and "autoMergeRequest" in matched_pr
+                    and matched_pr.get("autoMergeRequest") is None
+                ):
+                    run_command(
+                        ["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--delete-branch"],
+                        env=gh_env,
+                        timeout=60.0,
+                    )
+
             needs_attention = is_self_branch and _has_blocked_label(matched_pr)
             track_msg = f"Tracked by open Dependabot PR #{pr_num} ({pr_url})."
             if not dry_run and (
@@ -4155,7 +4330,7 @@ def resolve_dependabot_issues_parallel(
             "--limit",
             "100",
             "--json",
-            "number,title,body,author,state,url,headRefName,headRefOid,isCrossRepository,mergeStateStatus,labels",
+            "number,title,body,author,state,url,headRefName,headRefOid,isCrossRepository,mergeStateStatus,labels,autoMergeRequest",
         ],
         gh_env=gh_env,
     )
@@ -4509,19 +4684,28 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     )
                 elif not merged:
                     rebase_requested = bool(merge_err and "triggered @dependabot rebase" in merge_err)
-                    _post_pr_block(
-                        repo,
-                        pr_number,
-                        f"{audit_body}\n\n**Merge Blocked:** {merge_err}",
-                        gh_env=gh_env,
-                        add_label=(not rebase_requested and update.ecosystem != "github-actions"),
-                        marker=_blocked_marker(head_sha, before.commit_sha)
-                        if head_sha and not rebase_requested
-                        else None,
-                        existing_comments=existing_comments,
-                    )
+                    if not rebase_requested:
+                        _post_pr_block(
+                            repo,
+                            pr_number,
+                            f"{audit_body}\n\n**Merge Blocked:** {merge_err}",
+                            gh_env=gh_env,
+                            add_label=(update.ecosystem != "github-actions"),
+                            marker=_blocked_marker(head_sha, before.commit_sha) if head_sha else None,
+                            existing_comments=existing_comments,
+                        )
+                    eval_details: dict[str, object] = {"approval_note": approval_note, "update": asdict(update)}
+                    if rebase_requested:
+                        eval_details["rebased"] = True
                     result = ResolutionResult(
-                        "pr", pr_number, "blocked", approved, False, False, merge_err or "Merge failed", {}
+                        "pr",
+                        pr_number,
+                        "blocked",
+                        approved,
+                        False,
+                        False,
+                        merge_err or "Merge failed",
+                        eval_details,
                     )
                 else:
                     result = ResolutionResult(

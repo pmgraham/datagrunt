@@ -207,7 +207,7 @@ jobs:
   baseline:
     name: Capture main before-snapshot
     needs: [discover]
-    if: needs.discover.outputs.has_prs == 'true'
+    if: needs.discover.outputs.has_prs == 'true' || needs.discover.outputs.has_issues == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-24.04
