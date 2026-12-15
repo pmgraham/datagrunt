@@ -5220,7 +5220,31 @@ def _discover_needs_baseline(
 
 
 def _cmd_snapshot(args: argparse.Namespace) -> int:
-    snap = capture_snapshot(Path(args.repo_dir), args.label, run_smoke=not args.skip_smoke)
+    repo_dir = Path(args.repo_dir)
+    base_sha = str(getattr(args, "base_sha", "") or "").strip()
+    if base_sha:
+        checked_sha = validate_git_ref(base_sha)
+        if _FULL_SHA_RE.fullmatch(checked_sha) is None:
+            raise ValueError(f"--base-sha must be a 40-char commit SHA: {base_sha!r}")
+        rc_head, head_out, _ = run_command(["git", "rev-parse", "HEAD"], cwd=repo_dir)
+        if rc_head == 0 and head_out.strip() == checked_sha:
+            snap = capture_snapshot(repo_dir, args.label, run_smoke=not args.skip_smoke)
+        else:
+            rc_anc, _, _ = run_command(
+                ["git", "merge-base", "--is-ancestor", checked_sha, "HEAD"],
+                cwd=repo_dir,
+            )
+            if rc_anc != 0:
+                raise ValueError(f"--base-sha {checked_sha} is not an ancestor of HEAD")
+            with tempfile.TemporaryDirectory(prefix="dg-baseline-") as tmp_dir:
+                wt_path = Path(tmp_dir) / "snap"
+                _create_isolated_worktree(repo_dir, wt_path, checked_sha)
+                try:
+                    snap = capture_snapshot(wt_path, args.label, run_smoke=not args.skip_smoke)
+                finally:
+                    _remove_worktree(repo_dir, wt_path)
+    else:
+        snap = capture_snapshot(repo_dir, args.label, run_smoke=not args.skip_smoke)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(snap.to_dict(), indent=2) + "\n", encoding="utf-8")
@@ -5983,6 +6007,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap = subparsers.add_parser("snapshot", help="Capture Rust + Python (both backends) + smoke snapshot.")
     p_snap.add_argument("--repo-dir", default=".", help="Path to repository root.")
     p_snap.add_argument("--label", required=True, choices=["before", "after"], help="Snapshot label.")
+    p_snap.add_argument("--base-sha", default="", help="Optional main-ancestor commit SHA to snapshot.")
     p_snap.add_argument("--out", required=True, help="Output JSON file path.")
     p_snap.add_argument("--skip-smoke", action="store_true", help="Skip smoke_wheel.py and CLI help check.")
     p_snap.set_defaults(func=_cmd_snapshot)

@@ -3410,12 +3410,54 @@ def test_workflow_issue_branch_triggers_baseline_pinning_and_statuses_scope() ->
 
     baseline_checkout = [s for s in jobs["baseline"]["steps"] if "actions/checkout@" in str(s.get("uses", ""))]
     assert len(baseline_checkout) == 1
-    assert baseline_checkout[0].get("with", {}).get("ref") == "${{ needs.discover.outputs.base_sha }}"
+    assert baseline_checkout[0].get("with", {}).get("ref") == "main"
+    snap_step = next(s for s in jobs["baseline"]["steps"] if s.get("name") == "Capture before snapshot on main")
+    assert snap_step.get("env", {}).get("BASE_SHA") == "${{ needs.discover.outputs.base_sha }}"
+    assert "--base-sha" in str(snap_step.get("run", ""))
     assert "needs_baseline != 'false'" in str(jobs["baseline"].get("if", ""))
     assert "needs_baseline" in (jobs["discover"].get("outputs") or {})
     assert "--with-baseline-hint" in str(jobs["discover"]["steps"][-1].get("run", ""))
     assert "DEPENDABOT_APP_TOKEN_ACTIVE" in str(jobs["resolve-issue"]["steps"][-1].get("env", {}))
     assert "DEPENDABOT_APP_TOKEN_ACTIVE" in str(jobs["sweep-issues"]["steps"][-1].get("env", {}))
+
+
+def test_snapshot_base_sha_requires_ancestor_of_head(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dr = _load_resolver_module()
+    head_sha = "1" * 40
+    older_sha = "2" * 40
+    evil_sha = "3" * 40
+    captured_dirs: list[Path] = []
+
+    def fake_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv == ["git", "rev-parse", "HEAD"]:
+            return 0, head_sha, ""
+        if argv == ["git", "merge-base", "--is-ancestor", older_sha, "HEAD"]:
+            return 0, "", ""
+        if argv == ["git", "merge-base", "--is-ancestor", evil_sha, "HEAD"]:
+            return 1, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_run)
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        dr,
+        "capture_snapshot",
+        lambda wt, label, **kw: captured_dirs.append(wt) or _make_snapshot(dr, label=label, commit_sha=older_sha),
+    )
+
+    out_ok = tmp_path / "ok.json"
+    rc = dr.main(
+        ["snapshot", "--repo-dir", str(tmp_path), "--label", "before", "--base-sha", older_sha, "--out", str(out_ok)]
+    )
+    assert rc == 0 and out_ok.is_file()
+    assert len(captured_dirs) == 1 and captured_dirs[0] != tmp_path
+
+    with pytest.raises(ValueError, match="not an ancestor"):
+        dr.main(
+            ["snapshot", "--repo-dir", str(tmp_path), "--label", "before", "--base-sha", evil_sha, "--out", str(out_ok)]
+        )
 
 
 def test_issue_pr_workflow_dispatch_ci_verification_and_status_sync(

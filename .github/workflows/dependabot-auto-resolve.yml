@@ -231,7 +231,7 @@ jobs:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
-          ref: ${{ needs.discover.outputs.base_sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
@@ -251,6 +251,8 @@ jobs:
           enable-cache: false
 
       - name: Capture before snapshot on main
+        env:
+          BASE_SHA: ${{ needs.discover.outputs.base_sha }}
         run: |
           set -euo pipefail
           uv pip install --quiet pyyaml==6.0.4
@@ -258,6 +260,7 @@ jobs:
           python3 scripts/dependabot_resolver.py snapshot \
             --repo-dir . \
             --label before \
+            --base-sha "$BASE_SHA" \
             --out /tmp/baseline/before.json
 
       - name: Upload baseline before-snapshot
