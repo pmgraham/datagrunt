@@ -4031,3 +4031,385 @@ def test_deterministic_cargo_lock_multiversion_pep503_version_word_and_action_ta
         gh_env={},
     )
     assert ok_act is True and ci_wf.read_text(encoding="utf-8") == original_wf
+
+
+def test_automerge_clean_status_fallback_and_already_merged_race(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.setattr(dr.time, "sleep", lambda _s: None)
+    head_sha = "d" * 40
+    base_sha = "e" * 40
+
+    # 1. Pending non-required check triggers --auto, which returns "Pull request is in clean status";
+    #    fallback plain squash-merge succeeds.
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (False, "Timed out waiting for CI checks: CodeQL"))
+    calls_clean: list[list[str]] = []
+
+    def fake_clean_status_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        calls_clean.append(argv)
+        if argv[:3] == ["gh", "pr", "merge"]:
+            if "--auto" in argv:
+                return 1, "", "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)"
+            return 0, "merged", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_clean_status_run)
+    app1, merged1, _note1, err1 = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        801,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+        allow_auto_merge=True,
+    )
+    assert app1 is True and merged1 is True and err1 is None
+    assert any(c[:3] == ["gh", "pr", "merge"] and "--auto" not in c for c in calls_clean)
+
+    # 2. Plain gh pr merge fails because --auto merged PR in parallel; state=="MERGED" recovers cleanly.
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (True, "All passing"))
+
+    def fake_race_merged_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return 1, "", "GraphQL: Pull request cannot be merged: Pull request is already merged"
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "MERGED"}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_race_merged_run)
+    app2, merged2, _note2, err2 = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        802,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+    )
+    assert app2 is True and merged2 is True and err2 is None
+
+    # 3. _evaluate_and_resolve_single_pr sees state=="MERGED" inside merge_lock and skips merge.
+    pr_meta_803 = {
+        "number": 803,
+        "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+        "body": "Patch",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "baseRefOid": base_sha,
+        "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+        "headRefOid": head_sha,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+    view_n = {"n": 0}
+    gh_803_calls: list[list[str]] = []
+
+    def fake_803_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "refs/remotes/origin/main"] or argv[1:3] == ["rev-parse", "origin/main"]:
+                return 0, base_sha, ""
+            if len(argv) >= 3 and argv[1] == "rev-parse" and argv[2].startswith("refs/remotes/origin/dg-pr-"):
+                return 0, head_sha, ""
+            if argv[1:2] == ["diff"]:
+                return 0, "+patch\n", ""
+            return 0, "", ""
+        gh_803_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            view_n["n"] += 1
+            state = "OPEN" if view_n["n"] == 1 else "MERGED"
+            return 0, json.dumps({**pr_meta_803, "state": state}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_trial_merge_pr_head", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(
+        dr, "capture_snapshot", lambda wt, label, **kw: _make_snapshot(dr, label=label, commit_sha=base_sha)
+    )
+    monkeypatch.setattr(dr, "run_command", fake_803_run)
+    res_803 = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [803], tmp_path, max_workers=1)[0]
+    assert res_803.action == "merged" and res_803.merged is True
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in gh_803_calls)
+
+    # 4. resolve-issue: status sync triggers background --auto merge -> gh pr merge
+    # reports already merged -> closes issue.
+    issue_103 = {
+        "number": 103,
+        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+        "body": "Update duckdb",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    pr_103 = {
+        "number": 804,
+        "title": "fix(deps): resolve #103 (duckdb 1.6.0)",
+        "body": "Closes #103",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-103",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "pyproject.toml"}],
+        "autoMergeRequest": {"enabledAt": "2026-12-16T00:00:00Z"},
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/804",
+    }
+    required_jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"} for name in dr._REQUIRED_RULESET_CHECKS
+    ]
+    required_jobs.append({"name": "CI gate", "status": "completed", "conclusion": "success"})
+    calls_103: list[list[str]] = []
+    pr_view_103 = {"n": 0}
+
+    def fake_103_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        calls_103.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([pr_103]), ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 9103,
+                            "headSha": head_sha,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "workflow_dispatch",
+                            "url": "https://github.com/pmgraham/datagrunt/actions/runs/9103",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if argv[:2] == ["gh", "api"] and "/actions/runs/9103/jobs" in argv[-1]:
+            return 0, json.dumps({"jobs": required_jobs}), ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return 0, json.dumps(issue_103), ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            pr_view_103["n"] += 1
+            # First view inside merge_lock sees OPEN; post-merge-error check sees MERGED
+            return 0, json.dumps({**pr_103, "state": "OPEN" if pr_view_103["n"] == 1 else "MERGED"}), ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return 1, "", "GraphQL: Pull request is already merged"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_103_run)
+    rc_103 = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "103",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_103 == 0
+    out_103 = json.loads(capsys.readouterr().out)
+    assert out_103[0]["merged"] is True and out_103[0]["closed"] is True
+    assert any(c[:4] == ["gh", "issue", "close", "103"] for c in calls_103)
+
+
+def test_orphaned_issue_pr_ci_dispatch_recovery_and_workflow_wait_for_bump(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    head_sha = "f" * 40
+    issue_meta = {
+        "number": 104,
+        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+        "body": "Update duckdb",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    orphan_pr = {
+        "number": 805,
+        "title": "fix(deps): resolve #104 (duckdb 1.6.0)",
+        "body": "Closes #104",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-104",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "BLOCKED",
+        "files": [{"path": "pyproject.toml"}],
+        "autoMergeRequest": None,
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/805",
+    }
+
+    # 1. Orphaned self-PR with zero ci.yml runs for headSha dispatches ci.yml once with marker
+    dispatch_calls: list[list[str]] = []
+    comments_state = {"items": []}
+
+    def fake_orphan_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        dispatch_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([orphan_pr]), ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/comments"):
+            return 0, json.dumps([comments_state["items"]]), ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return 0, json.dumps(issue_meta), ""
+        if argv[:3] == ["gh", "issue", "comment"]:
+            comments_state["items"].append({"body": argv[argv.index("--body") + 1]})
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_orphan_run)
+    rc_1 = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "104",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_1 == 0
+    capsys.readouterr()
+    wf_runs = [c for c in dispatch_calls if c[:3] == ["gh", "workflow", "run"]]
+    assert len(wf_runs) == 1 and "fix/dependabot-issue-104" in wf_runs[0]
+    assert any(c[:4] == ["gh", "pr", "merge", "805"] and "--auto" in c for c in dispatch_calls)
+
+    # 2. Repeated run with ci-dispatch marker already present does NOT re-dispatch ci.yml
+    dispatch_calls.clear()
+    rc_2 = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "104",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_2 == 0
+    capsys.readouterr()
+    assert not any(c[:3] == ["gh", "workflow", "run"] for c in dispatch_calls)
+
+    # 3. Workflow config & resolve-issue --wait-for-bump flag
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    merge_run = str(wf["jobs"]["merge-prs"]["steps"][-1].get("run", ""))
+    assert "--max-runtime-seconds 1800" in merge_run
+    sweep_issue_run = str(wf["jobs"]["sweep-issues"]["steps"][-1].get("run", ""))
+    assert "--wait-for-bump" in sweep_issue_run
+
+    bump_waited = {"called": False}
+    monkeypatch.setattr(dr, "_wait_for_bump_version_settle", lambda *a, **kw: bump_waited.__setitem__("called", True))
+    monkeypatch.setattr(dr, "resolve_dependabot_issues_parallel", lambda *a, **kw: [])
+    assert (
+        dr.main(
+            [
+                "resolve-issue",
+                "--repo",
+                "pmgraham/datagrunt",
+                "--issue",
+                "104",
+                "--repo-dir",
+                str(tmp_path),
+                "--wait-for-bump",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert bump_waited["called"] is True
+
+
+def test_breaking_drops_support_precision_punctuation_cleaning_and_action_subpaths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("USE_VERTEX", raising=False)
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["maturin>=1.14.1,<2.0", "custom-build-helper>=1.0.0"]\n'
+        '[project]\nname = "datagrunt"\nrequires-python = ">=3.11"\n'
+        'dependencies = [\n    "duckdb>=1.5.3",\n]\n'
+        '[project.optional-dependencies]\ndev = [\n    "ruff>=0.15.17,<0.18",\n]\n',
+        encoding="utf-8",
+    )
+
+    # 1. Generic "drop(s) unused ..." must NOT false-positive as drops_support,
+    #    while real "drops support for ..." and "drops Python 3.11" still block.
+    minor_pip = dr.DependencyUpdate("polars", "1.41.2", "1.42.0", "pip", "minor")
+    benign_notes = "perf: drops unused temporary buffer\nfix: drop lock contention in reader"
+    benign_rep = dr.detect_breaking_changes(minor_pip, benign_notes, "", tmp_path, use_ai=False)
+    assert benign_rep.has_breaking_changes is False
+
+    real_drop_rep = dr.detect_breaking_changes(
+        minor_pip, "Drops support for legacy Arrow IPC v1.", "", tmp_path, use_ai=False
+    )
+    assert real_drop_rep.has_breaking_changes is True
+    assert "drops_support" in real_drop_rep.signals
+
+    py_drop_rep = dr.detect_breaking_changes(minor_pip, "Drops Python 3.11.", "", tmp_path, use_ai=False)
+    assert py_drop_rep.has_breaking_changes is True
+    assert "drops_supported_python_version" in py_drop_rep.signals
+
+    # 2. Trailing prose punctuation & "the <pkg>" wording & [build-system].requires detection
+    u_dot = dr.parse_dependency_update("Bump ruff from 0.17.0 to 0.17.7.", "", (), repo_dir=tmp_path)
+    assert u_dot.to_version == "0.17.7" and u_dot.ecosystem == "pip"
+
+    u_the = dr.parse_dependency_update(
+        "Update the ruff requirement from >=0.15.17,<0.18 to >=0.15.17,<0.19.", "", (), repo_dir=tmp_path
+    )
+    assert u_the.package == "ruff" and u_the.to_version == ">=0.15.17,<0.19"
+
+    u_build = dr.parse_dependency_update("Bump custom-build-helper from 1.0.0 to 1.1.0", "", (), repo_dir=tmp_path)
+    assert u_build.ecosystem == "pip"
+
+    # 3. GitHub Action deterministic issue update supports sub-actions and .github/actions/*/action.yml
+    old_sha = "1" * 40
+    new_sha = "9" * 40
+    wf_dir = tmp_path / ".github" / "workflows"
+    act_dir = tmp_path / ".github" / "actions" / "setup"
+    wf_dir.mkdir(parents=True)
+    act_dir.mkdir(parents=True)
+    ci_wf = wf_dir / "ci.yml"
+    ci_wf.write_text(f"steps:\n  - uses: github/codeql-action/init@{old_sha} # v3\n", encoding="utf-8")
+    comp_act = act_dir / "action.yml"
+    comp_act.write_text(f"runs:\n  steps:\n    - uses: github/codeql-action/analyze@{old_sha} # v3\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **_kw: (0, json.dumps({"object": {"type": "commit", "sha": new_sha}}), ""),
+    )
+    ok_sub, _ = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("github/codeql-action", "v3", "v4", "github-actions", "major"),
+        repo="pmgraham/datagrunt",
+        gh_env={},
+    )
+    assert ok_sub is True
+    assert f"github/codeql-action/init@{new_sha} # v4" in ci_wf.read_text(encoding="utf-8")
+    assert f"github/codeql-action/analyze@{new_sha} # v4" in comp_act.read_text(encoding="utf-8")

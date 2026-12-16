@@ -196,7 +196,7 @@ _BREAKING_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
         ),
     ),
     ("backward_incompatible", re.compile(r"\bbackwards?[- ]incompatible\b", re.IGNORECASE)),
-    ("drops_support", re.compile(r"\bdrops?\s+(?:support\s+for\s+)?[a-z0-9._-]+", re.IGNORECASE)),
+    ("drops_support", re.compile(r"\b(?:drops?|dropped)\s+support\s+(?:for\s+)?[a-z0-9._-]+", re.IGNORECASE)),
     ("no_longer_supported", re.compile(r"\bno\s+longer\s+supported\b", re.IGNORECASE)),
 )
 _CARGO_TEST_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
@@ -206,11 +206,11 @@ _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
+    r"(?:bump|update|upgrade)\s+(?:the\s+)?([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
     re.IGNORECASE,
 )
 _TITLE_BUMP_IN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:bump|update|upgrade)\s+([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+(?:version\s+)?"
+    r"(?:bump|update|upgrade)\s+(?:the\s+)?([^\s]+?)(?:\s+requirement)?\s+(?:to|->)\s+(?:version\s+)?"
     r"(`?[vV=<>~^!]*\d[^\s;`]*`?|`?(?:sha256:)?[0-9a-f]{7,64}`?)",
     re.IGNORECASE,
 )
@@ -579,6 +579,9 @@ def _read_repo_pip_packages(repo_dir: Path | None) -> set[str]:
     if not isinstance(project, dict):
         return packages
     specs: list[str] = []
+    build_sys = data.get("build-system", {}) if isinstance(data, dict) else {}
+    if isinstance(build_sys, dict) and isinstance(build_sys.get("requires"), list):
+        specs.extend(str(s) for s in build_sys["requires"])
     if isinstance(project.get("dependencies"), list):
         specs.extend(str(s) for s in project["dependencies"])
     opt = project.get("optional-dependencies", {})
@@ -778,33 +781,36 @@ def parse_dependency_update(
     from_version = ""
     to_version = ""
 
+    def _clean_ver(raw: str) -> str:
+        return raw.strip("`\"' ").rstrip(".,:;)")
+
     match = _TITLE_BUMP_RE.search(title_str)
     if match is not None:
         package = match.group(1).strip("`\"' ")
-        from_version = match.group(2).strip("`\"' ")
-        to_version = match.group(3).strip("`\"' ")
+        from_version = _clean_ver(match.group(2))
+        to_version = _clean_ver(match.group(3))
     else:
         body_match = _BODY_BUMPS_RE.search(body_str)
         if body_match is not None:
             package = (body_match.group(1) or body_match.group(2) or "").strip("`\"' ")
-            from_version = body_match.group(3).strip("`\"' ")
-            to_version = body_match.group(4).strip("`\"' ")
+            from_version = _clean_ver(body_match.group(3))
+            to_version = _clean_ver(body_match.group(4))
         else:
             to_match = _TITLE_BUMP_IN_RE.search(title_str)
             if to_match is not None:
                 package = to_match.group(1).strip("`\"' ")
-                to_version = to_match.group(2).strip("`\"' ")
+                to_version = _clean_ver(to_match.group(2))
             else:
                 body_bump = _TITLE_BUMP_RE.search(body_str)
                 if body_bump is not None:
                     package = body_bump.group(1).strip("`\"' ")
-                    from_version = body_bump.group(2).strip("`\"' ")
-                    to_version = body_bump.group(3).strip("`\"' ")
+                    from_version = _clean_ver(body_bump.group(2))
+                    to_version = _clean_ver(body_bump.group(3))
                 else:
                     body_to = _TITLE_BUMP_IN_RE.search(body_str)
                     if body_to is not None:
                         package = body_to.group(1).strip("`\"' ")
-                        to_version = body_to.group(2).strip("`\"' ")
+                        to_version = _clean_ver(body_to.group(2))
 
     bump_type = _classify_bump(from_version, to_version)
     return DependencyUpdate(
@@ -2476,6 +2482,12 @@ def _inspect_and_sync_issue_pr_ci(
 
     matching_runs = [r for r in runs if isinstance(r, Mapping) and str(r.get("headSha", "") or "") == head_sha]
     if not matching_runs:
+        if (
+            not dry_run
+            and detail == "No CI checks reported yet"
+            and os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true"
+        ):
+            return "pending", f"No ci.yml run found for commit {head_sha}"
         return "pending", detail
 
     latest_run = matching_runs[0]
@@ -2599,6 +2611,22 @@ def _is_pending_checks_merge_error(combined_err: str) -> bool:
     )
 
 
+def _is_clean_status_automerge_error(combined_err: str) -> bool:
+    low = combined_err.lower()
+    return "clean status" in low or "already mergeable" in low
+
+
+def _is_pr_already_merged(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> bool:
+    try:
+        meta = _gh_json(
+            ["pr", "view", str(pr_number), "--repo", repo, "--json", "state"],
+            gh_env=gh_env,
+        )
+    except Exception:
+        return False
+    return isinstance(meta, Mapping) and str(meta.get("state", "")).upper() == "MERGED"
+
+
 def _approve_and_merge_pr(
     repo: str,
     pr_number: int,
@@ -2678,7 +2706,11 @@ def _approve_and_merge_pr(
         )
         if rc_auto == 0:
             return approved, False, approval_note, _AUTO_MERGE_ARMED_SENTINEL
-        return approved, False, approval_note, f"{ci_detail}; auto-merge failed: {err_auto or out_auto}"
+        if _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
+            return approved, True, approval_note, None
+        combined_auto_err = f"{err_auto}\n{out_auto}"
+        if not _is_clean_status_automerge_error(combined_auto_err):
+            return approved, False, approval_note, f"{ci_detail}; auto-merge failed: {err_auto or out_auto}"
 
     rc_merge, out_merge, err_merge = run_command(
         ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
@@ -2699,15 +2731,27 @@ def _approve_and_merge_pr(
             if rc_merge == 0:
                 break
     if rc_merge != 0:
+        if _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
+            return approved, True, approval_note, None
         combined_merge_err = f"{err_merge}\n{out_merge}".lower()
         if allow_auto_merge and _is_pending_checks_merge_error(combined_merge_err):
-            rc_auto, _, _ = run_command(
+            rc_auto, out_auto2, err_auto2 = run_command(
                 ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--auto", "--squash", "--delete-branch"],
                 env=gh_env,
                 timeout=60.0,
             )
             if rc_auto == 0:
                 return approved, False, approval_note, _AUTO_MERGE_ARMED_SENTINEL
+            if _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
+                return approved, True, approval_note, None
+            if _is_clean_status_automerge_error(f"{err_auto2}\n{out_auto2}"):
+                rc_retry, _, _ = run_command(
+                    ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
+                    env=gh_env,
+                    timeout=60.0,
+                )
+                if rc_retry == 0 or _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
+                    return approved, True, approval_note, None
         if ecosystem == "github-actions" and (
             "workflows" in combined_merge_err
             or "refusing to allow" in combined_merge_err
@@ -3420,10 +3464,40 @@ def _evaluate_and_resolve_single_pr(
                 )
 
             refreshed = _gh_json(
-                ["pr", "view", str(pr_number), "--repo", repo, "--json", "author,mergeStateStatus,headRefOid,comments"],
+                [
+                    "pr",
+                    "view",
+                    str(pr_number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "author,mergeStateStatus,headRefOid,comments,state",
+                ],
                 gh_env=gh_env,
             )
             latest_meta = refreshed if isinstance(refreshed, Mapping) else pr_meta_raw
+            if str(latest_meta.get("state", "OPEN")).upper() == "MERGED":
+                if tree_cache is not None and after_snap.tree_sha and not after_snap.errors:
+                    if tree_cache_lock is not None:
+                        with tree_cache_lock:
+                            tree_cache[after_snap.tree_sha] = after_snap
+                    else:
+                        tree_cache[after_snap.tree_sha] = after_snap
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="merged",
+                    approved=True,
+                    merged=True,
+                    closed=True,
+                    summary=f"PR #{pr_number} already merged while queued.",
+                    details={
+                        "update": asdict(update),
+                        "loss_report": asdict(loss_report),
+                        "breaking_report": asdict(breaking_report),
+                        "after_tree_sha": after_snap.tree_sha,
+                    },
+                )
             refreshed_head_sha = str(latest_meta.get("headRefOid", ""))
             if (
                 _FULL_SHA_RE.fullmatch(verified_head_sha)
@@ -4023,14 +4097,28 @@ def _apply_deterministic_issue_update(
             return False, f"Failed to resolve 40-char SHA for {pkg}@{target}: {exc}"
 
         wf_dir = wt_path / ".github" / "workflows"
-        if not wf_dir.is_dir():
-            return False, "Missing .github/workflows directory"
+        actions_dir = wt_path / ".github" / "actions"
+        target_files: list[Path] = []
+        if wf_dir.is_dir():
+            target_files.extend(
+                wf_file
+                for wf_file in sorted(wf_dir.iterdir())
+                if wf_file.is_file() and wf_file.suffix in {".yml", ".yaml"}
+            )
+        if actions_dir.is_dir():
+            for child in sorted(actions_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                for action_name in ("action.yml", "action.yaml"):
+                    cand = child / action_name
+                    if cand.is_file():
+                        target_files.append(cand)
+        if not target_files:
+            return False, "Missing .github/workflows or .github/actions YAML files"
         matched_any = False
         changed_any = False
-        action_re = re.compile(rf"^(\s*(?:-\s*)?uses:\s*{re.escape(pkg)}@)(\S+)(.*)$")
-        for wf_file in sorted(wf_dir.iterdir()):
-            if not wf_file.is_file() or wf_file.suffix not in {".yml", ".yaml"}:
-                continue
+        action_re = re.compile(rf"^(\s*(?:-\s*)?uses:\s*{re.escape(pkg)}(?:/[^\s@]+)?@)([^\s#]+)(.*)$")
+        for wf_file in target_files:
             lines = wf_file.read_text(encoding="utf-8").splitlines()
             new_lines: list[str] = []
             modified = False
@@ -4038,7 +4126,7 @@ def _apply_deterministic_issue_update(
                 m = action_re.match(line)
                 if m is not None:
                     matched_any = True
-                    current_ref = m.group(2)
+                    current_ref = m.group(2).strip("\"'")
                     if current_ref.lower() == target_sha.lower():
                         new_lines.append(line)
                     else:
@@ -4516,18 +4604,39 @@ def _evaluate_and_resolve_single_issue(
                                         "needs_attention": True,
                                     },
                                 )
-                if (
-                    not conflict_self_heal
-                    and ci_status == "pending"
-                    and not dry_run
-                    and "autoMergeRequest" in matched_pr
-                    and matched_pr.get("autoMergeRequest") is None
-                ):
-                    run_command(
-                        ["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--delete-branch"],
-                        env=gh_env,
-                        timeout=60.0,
-                    )
+                if not conflict_self_heal and ci_status == "pending" and not dry_run:
+                    if (
+                        ci_detail.startswith("No ci.yml run found for commit ")
+                        and os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true"
+                    ):
+                        orphan_head = str(matched_pr.get("headRefOid", "") or "")
+                        dispatch_marker = _issue_blocked_marker(orphan_head or "unknown", reason_tag="ci-dispatch")
+                        if not _issue_already_has_comment(repo, issue_number, dispatch_marker, gh_env=gh_env):
+                            rc_wf, _, _ = run_command(
+                                ["gh", "workflow", "run", "ci.yml", "--repo", repo, "--ref", branch_name],
+                                env=gh_env,
+                                timeout=30.0,
+                            )
+                            if rc_wf == 0:
+                                run_command(
+                                    [
+                                        "gh",
+                                        "issue",
+                                        "comment",
+                                        str(issue_number),
+                                        "--repo",
+                                        repo,
+                                        "--body",
+                                        f"Dispatched CI workflow for open PR #{pr_num}.\n\n{dispatch_marker}",
+                                    ],
+                                    env=gh_env,
+                                )
+                    if "autoMergeRequest" in matched_pr and matched_pr.get("autoMergeRequest") is None:
+                        run_command(
+                            ["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--delete-branch"],
+                            env=gh_env,
+                            timeout=60.0,
+                        )
 
             if not conflict_self_heal:
                 needs_attention = is_self_branch and _has_blocked_label(matched_pr)
@@ -5899,6 +6008,8 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
 
 
 def _cmd_resolve_issue(args: argparse.Namespace) -> int:
+    if getattr(args, "wait_for_bump", False):
+        _wait_for_bump_version_settle(validate_repo(args.repo), gh_env=_capture_gh_env())
     baseline_path = str(getattr(args, "baseline_snapshot", "") or "")
     before_snap: VerificationSnapshot | None = None
     if baseline_path and Path(baseline_path).is_file():
@@ -6065,6 +6176,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_issue.add_argument("--issue", required=True, type=int, help="Issue number.")
     p_issue.add_argument("--repo-dir", default=".", help="Path to repository root.")
     p_issue.add_argument("--baseline-snapshot", default="", help="Optional path to shared before snapshot JSON.")
+    p_issue.add_argument("--wait-for-bump", action="store_true", help="Wait briefly for in-flight Bump Version runs.")
     p_issue.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
     p_issue.add_argument("--dry-run", action="store_true", help="Run verification without mutating GitHub state.")
     p_issue.add_argument(

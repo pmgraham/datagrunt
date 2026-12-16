@@ -430,7 +430,7 @@ jobs:
             --prs-json "$PRS_JSON"
             --snapshot-dir /tmp/pr-snapshots
             --wait-for-bump
-            --max-runtime-seconds 2700
+            --max-runtime-seconds 1800
             --fail-on-blocked
           )
           if [ -f /tmp/baseline/before.json ]; then
@@ -528,6 +528,7 @@ jobs:
           args=(
             --repo "$GITHUB_REPOSITORY"
             --issue "$ISSUE_NUMBER"
+            --wait-for-bump
           )
           if [ -f /tmp/baseline/before.json ]; then
             args+=(--baseline-snapshot /tmp/baseline/before.json)
