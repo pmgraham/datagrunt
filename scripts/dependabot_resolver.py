@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib
 import json
 import os
@@ -703,12 +704,7 @@ def _infer_ecosystem_from_files(
             return "github-actions"
         if "/" in pkg_hint and any(pkg_hint.startswith(p.rstrip("@").lower()) for p in _ALLOWED_ACTION_PREFIXES):
             return "github-actions"
-        if (
-            "pyproject.toml" in combined
-            or "uv.lock" in combined
-            or bool(url_hosts & _PIP_URL_HOSTS)
-            or re.search(r"\b(?:pip|pypi|requirements?)\b", combined) is not None
-        ):
+        if "pyproject.toml" in combined or "uv.lock" in combined or bool(url_hosts & _PIP_URL_HOSTS):
             return "pip"
         if pkg_hint:
             pip_pkgs = _read_repo_pip_packages(repo_dir)
@@ -716,6 +712,11 @@ def _infer_ecosystem_from_files(
                 return "pip"
             if pkg_hint in _read_repo_cargo_packages(repo_dir):
                 return "cargo"
+        prose = re.sub(r"https?://\S+", " ", combined)
+        if re.search(r"\b(?:pip|pypi|requirements?)\b", prose) is not None:
+            return "pip"
+        if re.search(r"\b(?:cargo|crates?)\b", prose) is not None:
+            return "cargo"
     return "unknown"
 
 
@@ -2261,8 +2262,10 @@ def _is_blocking_attention_result(result: ResolutionResult) -> bool:
     """Return True when a resolution result requires maintainer attention."""
     if result.action == "error":
         return True
+    if result.action in {"skipped", "merged"}:
+        return False
     if result.action == "blocked":
-        return not (bool(result.details.get("rebased")) or bool(result.details.get("deferred")))
+        return not (result.closed or bool(result.details.get("rebased")) or bool(result.details.get("deferred")))
     if result.action in {"linked", "verified"} and bool(result.details.get("needs_attention")):
         return True
     return False
@@ -2481,6 +2484,18 @@ def _inspect_and_sync_issue_pr_ci(
         return "pending", detail
 
     matching_runs = [r for r in runs if isinstance(r, Mapping) and str(r.get("headSha", "") or "") == head_sha]
+    if os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true":
+        matching_runs = [
+            r
+            for r in matching_runs
+            if not (
+                str(r.get("event", "") or "").lower() == "pull_request"
+                and (
+                    str(r.get("status", "") or "").lower() == "waiting"
+                    or str(r.get("conclusion", "") or "").lower() == "action_required"
+                )
+            )
+        ]
     if not matching_runs:
         if (
             not dry_run
@@ -2627,6 +2642,26 @@ def _is_pr_already_merged(repo: str, pr_number: int, *, gh_env: Mapping[str, str
     return isinstance(meta, Mapping) and str(meta.get("state", "")).upper() == "MERGED"
 
 
+def _request_dependabot_rebase_once(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    existing_comments: Sequence[str],
+    reason: str,
+    *,
+    gh_env: Mapping[str, str],
+) -> str:
+    marker = _rebase_marker(head_sha) if head_sha else ""
+    if not marker or not any(marker in body for body in existing_comments):
+        rebase_body = f"@dependabot rebase\n\n{marker}" if marker else "@dependabot rebase"
+        run_command(
+            ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", rebase_body],
+            env=gh_env,
+        )
+        return f"{reason}; triggered @dependabot rebase."
+    return f"{reason}; @dependabot rebase already requested for this commit."
+
+
 def _approve_and_merge_pr(
     repo: str,
     pr_number: int,
@@ -2643,8 +2678,26 @@ def _approve_and_merge_pr(
 
     Returns (approved, merged, approval_note, error_reason).
     """
+    author = pr_meta.get("author")
+    author_login = str(author.get("login", "")) if isinstance(author, Mapping) else ""
+    head_sha = str(pr_meta.get("headRefOid", ""))
+    existing_comments = _comment_bodies(pr_meta)
     merge_state = str(pr_meta.get("mergeStateStatus", "")).upper()
     if merge_state == "DIRTY":
+        if author_login in _TRUSTED_BOT_LOGINS:
+            return (
+                False,
+                False,
+                None,
+                _request_dependabot_rebase_once(
+                    repo,
+                    pr_number,
+                    head_sha,
+                    existing_comments,
+                    "PR has merge conflicts (mergeStateStatus=DIRTY)",
+                    gh_env=gh_env,
+                ),
+            )
         return False, False, None, "PR has merge conflicts (mergeStateStatus=DIRTY)"
 
     is_issue_branch = pr_meta.get("isCrossRepository") is not True and bool(
@@ -2666,10 +2719,6 @@ def _approve_and_merge_pr(
     if not ci_ok and not (allow_auto_merge and checks_pending):
         return False, False, None, ci_detail
 
-    author = pr_meta.get("author")
-    author_login = str(author.get("login", "")) if isinstance(author, Mapping) else ""
-    head_sha = str(pr_meta.get("headRefOid", ""))
-    existing_comments = _comment_bodies(pr_meta)
     approved = False
     approval_note: str | None = None
 
@@ -2764,6 +2813,22 @@ def _approve_and_merge_pr(
                 "GitHub Actions token lacks 'workflows' permission to merge .github/workflows/ updates; "
                 "all verification gates passed — maintainer squash-merge needed.",
             )
+        if author_login in _TRUSTED_BOT_LOGINS and (
+            "dirty" in combined_merge_err or "conflict" in combined_merge_err or "not mergeable" in combined_merge_err
+        ):
+            return (
+                approved,
+                False,
+                approval_note,
+                _request_dependabot_rebase_once(
+                    repo,
+                    pr_number,
+                    head_sha,
+                    existing_comments,
+                    "PR has merge conflicts",
+                    gh_env=gh_env,
+                ),
+            )
         if (
             merge_state == "BEHIND"
             and author_login in _TRUSTED_BOT_LOGINS
@@ -2773,24 +2838,18 @@ def _approve_and_merge_pr(
                 or "head branch" in combined_merge_err
             )
         ):
-            marker = _rebase_marker(head_sha) if head_sha else ""
-            if not marker or not any(marker in body for body in existing_comments):
-                rebase_body = f"@dependabot rebase\n\n{marker}" if marker else "@dependabot rebase"
-                run_command(
-                    ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", rebase_body],
-                    env=gh_env,
-                )
-                return (
-                    approved,
-                    False,
-                    approval_note,
-                    "Branch is BEHIND with strict checks; triggered @dependabot rebase.",
-                )
             return (
                 approved,
                 False,
                 approval_note,
-                "Branch is BEHIND with strict checks; @dependabot rebase already requested for this commit.",
+                _request_dependabot_rebase_once(
+                    repo,
+                    pr_number,
+                    head_sha,
+                    existing_comments,
+                    "Branch is BEHIND with strict checks",
+                    gh_env=gh_env,
+                ),
             )
         return approved, False, approval_note, f"PR squash merge failed: {err_merge or out_merge}"
 
@@ -3102,7 +3161,7 @@ def _evaluate_and_resolve_single_pr(
         return ResolutionResult(
             kind="pr",
             number=pr_number,
-            action="blocked",
+            action="merged" if pr_state == "MERGED" else "skipped",
             approved=False,
             merged=pr_state == "MERGED",
             closed=True,
@@ -3717,7 +3776,10 @@ def _find_matching_dependabot_pr(
             return pr
         title_lower = title.lower()
         if pkg_re is not None and pkg_re.search(title_lower) is not None:
-            if ver_re is None or ver_re.search(title_lower) is not None:
+            if ver_re is not None:
+                if ver_re.search(title_lower) is not None:
+                    return pr
+            elif str(pr.get("state", "")).upper() == "OPEN":
                 return pr
     return None
 
@@ -4192,6 +4254,124 @@ def _has_blocked_label(obj: Mapping[str, object]) -> bool:
     return False
 
 
+def _find_branch_pr(
+    repo: str,
+    branch_name: str,
+    *,
+    gh_env: Mapping[str, str] | None = None,
+) -> Mapping[str, object] | None:
+    repo = validate_repo(repo)
+    try:
+        raw = _gh_json(
+            [
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "all",
+                "--head",
+                branch_name,
+                "--limit",
+                "10",
+                "--json",
+                "number,state,url,headRefOid,isCrossRepository,autoMergeRequest",
+            ],
+            gh_env=gh_env,
+        )
+    except Exception:
+        return None
+    if not isinstance(raw, list):
+        return None
+    expected_owner = repo.split("/", 1)[0].lower()
+    merged_match: Mapping[str, object] | None = None
+    for pr in raw:
+        if not isinstance(pr, Mapping):
+            continue
+        if bool(pr.get("isCrossRepository", False)):
+            continue
+        owner_obj = pr.get("headRepositoryOwner")
+        if isinstance(owner_obj, Mapping):
+            owner_login = str(owner_obj.get("login", "") or "")
+            if owner_login and owner_login.lower() != expected_owner:
+                continue
+        state = str(pr.get("state", "")).upper()
+        if state == "OPEN":
+            return pr
+        if state == "MERGED" and merged_match is None:
+            merged_match = pr
+    return merged_match
+
+
+def _recover_concurrent_branch_pr(
+    repo: str,
+    issue_number: int,
+    branch_name: str,
+    *,
+    gh_env: Mapping[str, str] | None = None,
+) -> ResolutionResult | None:
+    pr = _find_branch_pr(repo, branch_name, gh_env=gh_env)
+    if pr is None:
+        return None
+    pr_num = pr.get("number")
+    if isinstance(pr_num, bool) or not isinstance(pr_num, int) or pr_num <= 0:
+        return None
+    state = str(pr.get("state", "")).upper()
+    if state == "MERGED":
+        run_command(
+            [
+                "gh",
+                "issue",
+                "close",
+                str(issue_number),
+                "--repo",
+                repo,
+                "--comment",
+                f"Resolved and merged via concurrent PR #{pr_num}.",
+            ],
+            env=gh_env,
+            timeout=60.0,
+        )
+        return ResolutionResult(
+            kind="issue",
+            number=issue_number,
+            action="merged",
+            approved=False,
+            merged=True,
+            closed=True,
+            summary=f"Merged concurrent PR #{pr_num} closing issue #{issue_number}",
+            details={"linked_pr": pr_num},
+        )
+    if state == "OPEN":
+        if pr.get("autoMergeRequest") is None:
+            run_command(
+                [
+                    "gh",
+                    "pr",
+                    "merge",
+                    str(pr_num),
+                    "--repo",
+                    repo,
+                    "--auto",
+                    "--squash",
+                    "--delete-branch",
+                ],
+                env=gh_env,
+                timeout=60.0,
+            )
+        return ResolutionResult(
+            kind="issue",
+            number=issue_number,
+            action="linked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=f"Linked concurrent open PR #{pr_num} for issue #{issue_number}",
+            details={"linked_pr": pr_num, "pr_state": "OPEN"},
+        )
+    return None
+
+
 def _evaluate_and_resolve_single_issue(
     repo: str,
     issue_number: int,
@@ -4220,7 +4400,7 @@ def _evaluate_and_resolve_single_issue(
         return ResolutionResult(
             kind="issue",
             number=issue_number,
-            action="blocked",
+            action="skipped",
             approved=False,
             merged=False,
             closed=True,
@@ -4423,6 +4603,21 @@ def _evaluate_and_resolve_single_issue(
                                 details={
                                     "linked_pr": pr_num,
                                     "update": asdict(update),
+                                },
+                            )
+                        elif latest_state == "CLOSED":
+                            return ResolutionResult(
+                                kind="issue",
+                                number=issue_number,
+                                action="blocked",
+                                approved=False,
+                                merged=False,
+                                closed=False,
+                                summary=f"Open fix PR #{pr_num} was closed without merging.",
+                                details={
+                                    "linked_pr": pr_num,
+                                    "pr_state": "CLOSED",
+                                    "needs_attention": True,
                                 },
                             )
 
@@ -4838,13 +5033,37 @@ def _evaluate_and_resolve_single_issue(
             )
             if rc_cm != 0:
                 raise RuntimeError(f"git commit failed: {err_cm}")
-            lease_arg = (
-                f"--force-with-lease=refs/heads/{branch_name}:{existing_pr_head_oid}"
-                if _FULL_SHA_RE.fullmatch(existing_pr_head_oid) is not None
-                else "--force-with-lease"
-            )
+            if existing_pr_num is None:
+                recovered = _recover_concurrent_branch_pr(repo, issue_number, branch_name, gh_env=gh_env)
+                if recovered is not None:
+                    return recovered
+                ls_rc, ls_out, _ = run_command(
+                    ["git", "ls-remote", "--heads", "origin", branch_name],
+                    cwd=after_wt,
+                    timeout=60.0,
+                    env=gh_env,
+                )
+                remote_sha = ls_out.strip().split()[0].lower() if ls_rc == 0 and ls_out.strip() else ""
+                if _FULL_SHA_RE.fullmatch(remote_sha) is not None:
+                    push_cmd = [
+                        "git",
+                        "push",
+                        f"--force-with-lease=refs/heads/{branch_name}:{remote_sha}",
+                        "-u",
+                        "origin",
+                        branch_name,
+                    ]
+                else:
+                    push_cmd = ["git", "push", "-u", "origin", branch_name]
+            else:
+                lease_arg = (
+                    f"--force-with-lease=refs/heads/{branch_name}:{existing_pr_head_oid}"
+                    if _FULL_SHA_RE.fullmatch(existing_pr_head_oid) is not None
+                    else "--force-with-lease"
+                )
+                push_cmd = ["git", "push", lease_arg, "-u", "origin", branch_name]
             rc_push, _, err_push = run_command(
-                ["git", "push", lease_arg, "-u", "origin", branch_name],
+                push_cmd,
                 cwd=after_wt,
                 timeout=60.0,
                 env=gh_env,
@@ -4873,6 +5092,10 @@ def _evaluate_and_resolve_single_issue(
                         summary=push_msg,
                         details={"update": asdict(update)},
                     )
+                if existing_pr_num is None:
+                    recovered = _recover_concurrent_branch_pr(repo, issue_number, branch_name, gh_env=gh_env)
+                    if recovered is not None:
+                        return recovered
                 raise RuntimeError(f"git push failed: {err_push}")
         finally:
             _remove_worktree(repo_dir, before_wt)
@@ -4914,6 +5137,9 @@ def _evaluate_and_resolve_single_issue(
             timeout=60.0,
         )
         if rc_pr != 0:
+            recovered = _recover_concurrent_branch_pr(repo, issue_number, branch_name, gh_env=gh_env)
+            if recovered is not None:
+                return recovered
             raise RuntimeError(f"gh pr create failed: {err_pr or out_pr}")
 
         pr_match = re.search(r"/pull/(\d+)", out_pr)
@@ -5455,8 +5681,20 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
     if not isinstance(pr_meta, Mapping):
         raise RuntimeError("Invalid PR metadata response")
 
-    trusted, trust_reason = is_trusted_dependabot_pr(pr_meta, repo)
-    if not trusted:
+    pr_state = str(pr_meta.get("state", "OPEN")).upper()
+    trusted, trust_reason = (False, "") if pr_state != "OPEN" else is_trusted_dependabot_pr(pr_meta, repo)
+    if pr_state != "OPEN":
+        result = ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="merged" if pr_state == "MERGED" else "skipped",
+            approved=False,
+            merged=pr_state == "MERGED",
+            closed=True,
+            summary=f"PR #{pr_number} is already {pr_state}; skipping.",
+            details={"state": pr_state},
+        )
+    elif not trusted:
         result = ResolutionResult("pr", pr_number, "blocked", False, False, False, trust_reason, {})
     else:
         title = str(pr_meta.get("title", ""))
@@ -5725,7 +5963,7 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                         ResolutionResult(
                             kind="pr",
                             number=pr_num,
-                            action="blocked",
+                            action="merged" if pr_state == "MERGED" else "skipped",
                             approved=False,
                             merged=pr_state == "MERGED",
                             closed=True,
@@ -6097,15 +6335,16 @@ def _cmd_ai_review(_args: argparse.Namespace) -> int:
         ecosystem=str(update_dict.get("ecosystem", "unknown")),
         bump_type=str(update_dict.get("bump_type", "unknown")),
     )
-    verdict, used_model = asyncio.run(
-        _run_ai_breaking_change_review_inproc(
-            update,
-            str(payload.get("pr_body", "")),
-            str(payload.get("diff_text", "")),
-            Path(str(payload["repo_dir"])),
-            models=payload.get("models"),
+    with contextlib.redirect_stdout(sys.stderr):
+        verdict, used_model = asyncio.run(
+            _run_ai_breaking_change_review_inproc(
+                update,
+                str(payload.get("pr_body", "")),
+                str(payload.get("diff_text", "")),
+                Path(str(payload["repo_dir"])),
+                models=payload.get("models"),
+            )
         )
-    )
     print(json.dumps({"verdict": verdict, "model": used_model}))
     return 0
 

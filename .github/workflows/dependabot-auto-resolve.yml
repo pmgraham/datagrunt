@@ -142,6 +142,7 @@ jobs:
           args=(
             --repo "$GITHUB_REPOSITORY"
             --issue "$ISSUE_NUMBER"
+            --wait-for-bump
             --fail-on-blocked
           )
           if [ -n "${GEMINI_API_KEY:-}" ]; then
