@@ -4413,3 +4413,363 @@ def test_breaking_drops_support_precision_punctuation_cleaning_and_action_subpat
     assert ok_sub is True
     assert f"github/codeql-action/init@{new_sha} # v4" in ci_wf.read_text(encoding="utf-8")
     assert f"github/codeql-action/analyze@{new_sha} # v4" in comp_act.read_text(encoding="utf-8")
+
+
+def test_already_merged_or_closed_items_never_fail_attention_gate_and_dirty_merges_request_rebase(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+
+    # 1. Non-open PRs (MERGED/CLOSED) and CLOSED issues must never trigger --fail-on-blocked
+    pr_merged = {
+        "number": 201,
+        "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+        "body": "Patch",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+        "headRefOid": head_sha,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "comments": [],
+        "state": "MERGED",
+    }
+    pr_closed = {**pr_merged, "number": 202, "state": "CLOSED"}
+    issue_closed = {
+        "number": 203,
+        "title": "Bump libc from 0.2.186 to 0.2.191",
+        "body": "Update",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "CLOSED",
+    }
+
+    def fake_closed_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "view"]:
+            n = int(argv[3])
+            return 0, json.dumps(pr_merged if n == 201 else pr_closed), ""
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/203" in argv[-1]:
+            return 0, json.dumps(issue_closed), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_closed_run)
+    rc_merge = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--repo-dir",
+            str(tmp_path),
+            "--prs-json",
+            "[201, 202]",
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_merge == 0
+    merge_out = json.loads(capsys.readouterr().out)
+    assert merge_out[0]["action"] == "merged" and merge_out[0]["merged"] is True
+    assert merge_out[1]["action"] == "skipped" and merge_out[1]["closed"] is True
+
+    rc_pr_closed = dr.main(
+        [
+            "resolve-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "202",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_pr_closed == 0
+    capsys.readouterr()
+
+    rc_issue_closed = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "203",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_issue_closed == 0
+    capsys.readouterr()
+
+    # 2. DIRTY Dependabot PR inside _approve_and_merge_pr triggers @dependabot rebase once per head_sha
+    rebase_calls: list[list[str]] = []
+
+    def fake_dirty_merge(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        rebase_calls.append(list(cmd))
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_dirty_merge)
+    _, merged_dirty, _, err_dirty = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        204,
+        {
+            "author": {"login": "dependabot[bot]"},
+            "mergeStateStatus": "DIRTY",
+            "headRefOid": head_sha,
+            "comments": [],
+        },
+        "audit",
+        gh_env={},
+    )
+    assert merged_dirty is False
+    assert err_dirty is not None and "triggered @dependabot rebase" in err_dirty
+    assert any(c[:4] == ["gh", "pr", "comment", "204"] and "@dependabot rebase" in c[-1] for c in rebase_calls)
+
+    # 2nd DIRTY attempt on same headRefOid escalates cleanly
+    rebase_calls.clear()
+    _, merged_dirty2, _, err_dirty2 = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        204,
+        {
+            "author": {"login": "dependabot[bot]"},
+            "mergeStateStatus": "DIRTY",
+            "headRefOid": head_sha,
+            "comments": [{"body": f"@dependabot rebase\n\n<!-- dependabot-resolver:rebase:head={head_sha} -->"}],
+        },
+        "audit",
+        gh_env={},
+    )
+    assert merged_dirty2 is False
+    assert err_dirty2 is not None and "already requested" in err_dirty2
+    assert not rebase_calls
+
+    # 3. evaluate-pr on already MERGED PR exits 0 cleanly without diffing
+    before_path = tmp_path / "before.json"
+    after_path = tmp_path / "after.json"
+    before_path.write_text(
+        json.dumps(_make_snapshot(dr, label="before", commit_sha=base_sha).to_dict()), encoding="utf-8"
+    )
+    after_path.write_text(
+        json.dumps(_make_snapshot(dr, label="after", commit_sha=base_sha).to_dict()), encoding="utf-8"
+    )
+    monkeypatch.setattr(dr, "run_command", fake_closed_run)
+    rc_eval_merged = dr.main(
+        [
+            "evaluate-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "201",
+            "--before-snapshot",
+            str(before_path),
+            "--after-snapshot",
+            str(after_path),
+            "--approve-and-merge",
+        ]
+    )
+    assert rc_eval_merged == 0
+    capsys.readouterr()
+
+
+def test_concurrent_issue_race_recovery_and_approval_gated_pr_run_filtering(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    head_sha = "c" * 40
+
+    # 1. Approval-gated GITHUB_TOKEN pull_request run (action_required/waiting) must NOT mask passing workflow_dispatch
+    issue_pr = {
+        "number": 820,
+        "title": "fix(deps): resolve #210 (duckdb 1.6.0)",
+        "body": "Closes #210",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-210",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "pyproject.toml"}],
+        "autoMergeRequest": None,
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/820",
+    }
+    required_jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"} for name in dr._REQUIRED_RULESET_CHECKS
+    ]
+    required_jobs.append({"name": "CI gate", "status": "completed", "conclusion": "success"})
+
+    def fake_masked_ci(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 9502,
+                            "headSha": head_sha,
+                            "status": "completed",
+                            "conclusion": "action_required",
+                            "event": "pull_request",
+                            "url": "https://github.com/pmgraham/datagrunt/actions/runs/9502",
+                        },
+                        {
+                            "databaseId": 9501,
+                            "headSha": head_sha,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "workflow_dispatch",
+                            "url": "https://github.com/pmgraham/datagrunt/actions/runs/9501",
+                        },
+                    ]
+                ),
+                "",
+            )
+        if argv[:2] == ["gh", "api"] and "/actions/runs/9501/jobs" in argv[-1]:
+            return 0, json.dumps({"jobs": required_jobs}), ""
+        if argv[:2] == ["gh", "api"] and f"/statuses/{head_sha}" in argv[-1]:
+            return 0, "{}", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_masked_ci)
+    status_ok, _ = dr._inspect_and_sync_issue_pr_ci("pmgraham/datagrunt", 820, issue_pr, gh_env={}, dry_run=False)
+    assert status_ok == "pass"
+
+    # 2. Concurrent resolve-issue vs sweep-issues: if another runner created/merged fix/dependabot-issue-211
+    #    while snapshots ran, do NOT fail with stale-info git push error
+    issue_211 = {
+        "number": 211,
+        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+        "body": "Update duckdb",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    concurrent_pr = {
+        "number": 821,
+        "title": "fix(deps): resolve #211 (duckdb 1.6.0)",
+        "body": "Closes #211",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-211",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "autoMergeRequest": None,
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/821",
+    }
+    pr_list_calls = {"n": 0}
+    race_gh_calls: list[list[str]] = []
+
+    def fake_concurrent_issue(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["diff", "--name-only"]:
+                return 0, "pyproject.toml\n", ""
+            if argv[1:3] == ["ls-files", "--others"]:
+                return 0, "", ""
+            if argv[1:2] == ["diff"]:
+                return 0, '+    "duckdb>=1.6.0",\n', ""
+            if argv[1:2] == ["push"]:
+                raise AssertionError("Must not force-push when concurrent PR already exists")
+            return 0, "", ""
+        race_gh_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            pr_list_calls["n"] += 1
+            # Initial discovery sees no PR; pre-push check sees PR opened by parallel runner!
+            return 0, "[]" if pr_list_calls["n"] == 1 else json.dumps([concurrent_pr]), ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return 0, json.dumps(issue_211), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *a, **kw: (True, "Updated duckdb"))
+    monkeypatch.setattr(dr, "capture_snapshot", lambda wt, label, **kw: _make_snapshot(dr, label=label))
+    monkeypatch.setattr(dr, "run_command", fake_concurrent_issue)
+
+    race_res = dr.resolve_dependabot_issues_parallel("pmgraham/datagrunt", [211], tmp_path, max_workers=1)[0]
+    assert race_res.action == "linked"
+    assert race_res.details.get("linked_pr") == 821
+    assert any(c[:4] == ["gh", "pr", "merge", "821"] and "--auto" in c for c in race_gh_calls)
+
+
+def test_cargo_ecosystem_prose_disambiguation_versionless_pr_match_and_workflow_wait_for_bump(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+
+    # 1. Cargo crate whose issue body mentions prose "requirements" must resolve to "cargo", not "pip"
+    cargo_issue = dr.parse_dependency_update(
+        "Bump regex from 1.13.1 to 1.13.2",
+        "Updates regex to satisfy security requirements.",
+        (),
+        repo_dir=ROOT,
+    )
+    assert cargo_issue.ecosystem == "cargo" and cargo_issue.package == "regex"
+
+    # 2. Versionless issue must NOT match historical MERGED PRs by package name alone
+    versionless = dr.DependencyUpdate("regex", "", "", "cargo", "unknown")
+    old_merged = {
+        "number": 553,
+        "title": "chore(deps): bump regex from 1.13.1 to 1.13.2 in /rust",
+        "body": "Bumps regex.",
+        "author": {"login": "app/dependabot"},
+        "state": "MERGED",
+    }
+    assert dr._find_matching_dependabot_pr(999, versionless, [old_merged]) is None
+
+    # 3. _cmd_ai_review isolates stdout so stray print calls inside SDK never corrupt JSON output
+    async def noisy_review(*_a, **_kw):
+        print("SDK telemetry noise on stdout")
+        return {"has_breaking_changes": False, "confidence": "high"}, "gemini-4-hydrogen"
+
+    monkeypatch.setattr(dr, "_run_ai_breaking_change_review_inproc", noisy_review)
+    monkeypatch.setattr(
+        dr.sys,
+        "stdin",
+        type(
+            "FakeStdin",
+            (),
+            {
+                "read": staticmethod(
+                    lambda: json.dumps(
+                        {
+                            "update": {
+                                "package": "duckdb",
+                                "from_version": "1.5.3",
+                                "to_version": "2.0.0",
+                                "ecosystem": "pip",
+                                "bump_type": "major",
+                            },
+                            "pr_body": "",
+                            "diff_text": "",
+                            "repo_dir": str(ROOT),
+                        }
+                    )
+                )
+            },
+        )(),
+    )
+    rc_ai = dr.main(["_ai-review"])
+    assert rc_ai == 0
+    captured_ai = capsys.readouterr()
+    parsed_ai = json.loads(captured_ai.out)
+    assert parsed_ai["verdict"]["has_breaking_changes"] is False
+    assert "SDK telemetry noise" in captured_ai.err
+
+    # 4. Workflow resolve-issue job synchronizes with Bump Version via --wait-for-bump
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    resolve_issue_run = str(wf["jobs"]["resolve-issue"]["steps"][-1].get("run", ""))
+    assert "--wait-for-bump" in resolve_issue_run
