@@ -4773,3 +4773,354 @@ def test_cargo_ecosystem_prose_disambiguation_versionless_pr_match_and_workflow_
     wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
     resolve_issue_run = str(wf["jobs"]["resolve-issue"]["steps"][-1].get("run", ""))
     assert "--wait-for-bump" in resolve_issue_run
+
+
+def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_races(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    monkeypatch.setattr(dr.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dr, "_ISSUE_PR_CI_WAIT_SECONDS", 0.01)
+    base_sha = "a" * 40
+    head_sha = "b" * 40
+
+    issue_pr = {
+        "number": 830,
+        "title": "fix(deps): resolve #220 (duckdb 1.6.0)",
+        "body": "Closes #220",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-220",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "pyproject.toml"}],
+        "autoMergeRequest": None,
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/830",
+    }
+    required_jobs = [
+        {"name": name, "status": "completed", "conclusion": "success"} for name in dr._REQUIRED_RULESET_CHECKS
+    ]
+    required_jobs.append({"name": "CI gate", "status": "completed", "conclusion": "success"})
+
+    # 1. CodeQL passing alone must NOT short-circuit _inspect_and_sync_issue_pr_ci:
+    #    (a) failing workflow_dispatch ci.yml must still fail loudly;
+    def fake_codeql_plus_ci_fail(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, json.dumps([{"name": "CodeQL", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 9601,
+                            "headSha": head_sha,
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "event": "workflow_dispatch",
+                            "url": "https://github.com/pmgraham/datagrunt/actions/runs/9601",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if argv[:2] == ["gh", "api"] and "/actions/runs/9601/jobs" in argv[-1]:
+            return 0, json.dumps({"jobs": [{"name": "cargo + pytest (both backends)", "conclusion": "failure"}]}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_codeql_plus_ci_fail)
+    st_fail, det_fail = dr._inspect_and_sync_issue_pr_ci("pmgraham/datagrunt", 830, issue_pr, gh_env={}, dry_run=False)
+    assert st_fail == "fail"
+    assert "cargo + pytest" in det_fail
+
+    #    (b) passing workflow_dispatch ci.yml + CodeQL passing must still publish the 6 ruleset commit statuses;
+    sync_calls: list[list[str]] = []
+
+    def fake_codeql_plus_ci_pass(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        sync_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, json.dumps([{"name": "CodeQL", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "databaseId": 9602,
+                            "headSha": head_sha,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "event": "workflow_dispatch",
+                            "url": "https://github.com/pmgraham/datagrunt/actions/runs/9602",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if argv[:2] == ["gh", "api"] and "/actions/runs/9602/jobs" in argv[-1]:
+            return 0, json.dumps({"jobs": required_jobs}), ""
+        if argv[:2] == ["gh", "api"] and f"/statuses/{head_sha}" in argv[-1]:
+            return 0, "{}", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_codeql_plus_ci_pass)
+    st_pass, _ = dr._inspect_and_sync_issue_pr_ci("pmgraham/datagrunt", 830, issue_pr, gh_env={}, dry_run=False)
+    assert st_pass == "pass"
+    posted = [c for c in sync_calls if c[:2] == ["gh", "api"] and f"/statuses/{head_sha}" in c[-1]]
+    assert len(posted) == len(dr._REQUIRED_RULESET_CHECKS)
+
+    #    (c) orphaned fix/dependabot-issue-* PR with CodeQL passing and 0 ci.yml runs must still signal missing ci.yml;
+    def fake_codeql_orphan(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, json.dumps([{"name": "CodeQL", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return 0, "[]", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_codeql_orphan)
+    st_orph, det_orph = dr._inspect_and_sync_issue_pr_ci("pmgraham/datagrunt", 830, issue_pr, gh_env={}, dry_run=False)
+    assert st_orph == "pending"
+    assert det_orph.startswith("No ci.yml run found for commit ")
+
+    # 2. Transient DIRTY/UNKNOWN mergeStateStatus immediately after pushing refreshed issue PR must settle cleanly
+    issue_221 = {
+        "number": 221,
+        "title": "Bump duckdb from 1.5.3 to 1.6.0",
+        "body": "Update duckdb",
+        "author": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    dirty_pr_221 = {
+        "number": 831,
+        "title": "fix(deps): resolve #221 (duckdb 1.6.0)",
+        "body": "Closes #221",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-221",
+        "headRefOid": head_sha,
+        "isCrossRepository": False,
+        "mergeStateStatus": "DIRTY",
+        "files": [{"path": "pyproject.toml"}],
+        "autoMergeRequest": None,
+        "labels": [],
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/831",
+    }
+    post_push_views = {"n": 0}
+    calls_221: list[list[str]] = []
+
+    def fake_settle_issue(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["diff", "--name-only"]:
+                return 0, "pyproject.toml\n", ""
+            if argv[1:3] == ["ls-files", "--others"]:
+                return 0, "", ""
+            if argv[1:2] == ["diff"]:
+                return 0, '+    "duckdb>=1.6.0",\n', ""
+            if argv[1:2] == ["rev-parse"]:
+                return 0, base_sha, ""
+            return 0, "", ""
+        calls_221.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, json.dumps([dirty_pr_221]), ""
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/comments"):
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return 0, json.dumps(issue_221), ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            post_push_views["n"] += 1
+            # First view right after force-push still reports stale DIRTY; 2nd settles to BLOCKED
+            state_val = "DIRTY" if post_push_views["n"] == 1 else "BLOCKED"
+            return 0, json.dumps({**dirty_pr_221, "mergeStateStatus": state_val}), ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return (0, "auto-merge enabled", "") if "--auto" in argv else (1, "", "Required status checks")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_create_isolated_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_remove_worktree", lambda *a, **kw: None)
+    monkeypatch.setattr(dr, "_apply_deterministic_issue_update", lambda *a, **kw: (True, "Updated duckdb"))
+    monkeypatch.setattr(
+        dr, "capture_snapshot", lambda wt, label, **kw: _make_snapshot(dr, label=label, commit_sha=base_sha)
+    )
+    monkeypatch.setattr(dr, "run_command", fake_settle_issue)
+    rc_221 = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "221",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_221 == 0
+    out_221 = json.loads(capsys.readouterr().out)
+    assert out_221[0]["action"] == "verified"
+    assert out_221[0]["details"].get("auto_merge") is True
+    assert not any(c[:4] == ["gh", "issue", "edit"] and "--add-label" in c for c in calls_221)
+
+    #    (b) Newly created PR with CodeQL passing still dispatches ci.yml
+    calls_222: list[list[str]] = []
+    issue_222 = {**issue_221, "number": 222}
+
+    def fake_new_pr_codeql(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["diff", "--name-only"]:
+                return 0, "pyproject.toml\n", ""
+            if argv[1:3] == ["ls-files", "--others"]:
+                return 0, "", ""
+            if argv[1:2] == ["diff"]:
+                return 0, '+    "duckdb>=1.6.0",\n', ""
+            if argv[1:2] == ["rev-parse"]:
+                return 0, base_sha, ""
+            return 0, "", ""
+        calls_222.append(argv)
+        if argv[:3] == ["gh", "pr", "list"]:
+            return 0, "[]", ""
+        if argv[:2] == ["gh", "api"] and "/issues/" in argv[-1]:
+            return 0, json.dumps(issue_222), ""
+        if argv[:3] == ["gh", "pr", "create"]:
+            return 0, "https://github.com/pmgraham/datagrunt/pull/835", ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({**dirty_pr_221, "number": 835, "mergeStateStatus": "BLOCKED"}), ""
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, json.dumps([{"name": "CodeQL", "state": "SUCCESS", "bucket": "pass"}]), ""
+        if argv[:3] == ["gh", "run", "list"]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            return (0, "auto-merge enabled", "") if "--auto" in argv else (1, "", "Required status checks")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_new_pr_codeql)
+    rc_222 = dr.main(
+        [
+            "resolve-issue",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--issue",
+            "222",
+            "--repo-dir",
+            str(tmp_path),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_222 == 0
+    capsys.readouterr()
+    assert any(c[:3] == ["gh", "workflow", "run"] for c in calls_222)
+
+    # 3. PR closed without merging inside merge_lock returns skipped (closed=True) without blocking
+    pr_832 = {
+        "number": 832,
+        "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+        "body": "Patch",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+        "headRefOid": head_sha,
+        "mergeStateStatus": "CLEAN",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+    views_832 = {"n": 0}
+    calls_832: list[list[str]] = []
+
+    def fake_832_closed(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[0] == "git":
+            if argv[1:3] == ["rev-parse", "refs/remotes/origin/main"] or argv[1:3] == ["rev-parse", "origin/main"]:
+                return 0, base_sha, ""
+            if len(argv) >= 3 and argv[1] == "rev-parse" and argv[2].startswith("refs/remotes/origin/dg-pr-"):
+                return 0, head_sha, ""
+            if argv[1:2] == ["diff"]:
+                return 0, "+patch\n", ""
+            return 0, "", ""
+        calls_832.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            views_832["n"] += 1
+            return 0, json.dumps({**pr_832, "state": "OPEN" if views_832["n"] == 1 else "CLOSED"}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_trial_merge_pr_head", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(dr, "run_command", fake_832_closed)
+    res_832 = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [832], tmp_path, max_workers=1)[0]
+    assert res_832.action == "skipped" and res_832.closed is True and res_832.merged is False
+    assert not any(c[:3] in (["gh", "pr", "review"], ["gh", "pr", "merge"]) for c in calls_832)
+
+    # 4. --auto already-enabled, transient mergeability retry & github-actions workflows permission error handling
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (False, "Timed out waiting for CI checks: CI gate"))
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **_kw: (
+            (1, "", "Auto merge is already enabled on this pull request")
+            if cmd[:3] == ["gh", "pr", "merge"]
+            else (0, json.dumps({"state": "OPEN"}), "")
+        ),
+    )
+    _, merged_ae, _, err_ae = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        833,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BLOCKED", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+        allow_auto_merge=True,
+    )
+    assert merged_ae is False and err_ae == dr._AUTO_MERGE_ARMED_SENTINEL
+
+    calc_attempts = {"n": 0}
+
+    def fake_calc_retry(cmd, **_kw: object) -> tuple[int, str, str]:
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            calc_attempts["n"] += 1
+            if calc_attempts["n"] == 1:
+                return 1, "", "Pull request mergeability is still being calculated"
+            return 0, "auto-merge enabled", ""
+        return 0, json.dumps({"state": "OPEN"}), ""
+
+    monkeypatch.setattr(dr, "run_command", fake_calc_retry)
+    _, merged_calc, _, err_calc = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        835,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BLOCKED", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+        allow_auto_merge=True,
+    )
+    assert merged_calc is False and err_calc == dr._AUTO_MERGE_ARMED_SENTINEL and calc_attempts["n"] == 2
+
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda cmd, **_kw: (
+            (1, "", "refusing to allow integration to update workflow `.github/workflows/ci.yml` without workflows")
+            if cmd[:3] == ["gh", "pr", "merge"]
+            else (0, json.dumps({"state": "OPEN"}), "")
+        ),
+    )
+    _, merged_wf, _, err_wf = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        834,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BLOCKED", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+        ecosystem="github-actions",
+        allow_auto_merge=True,
+    )
+    assert merged_wf is False and err_wf is not None and "workflows' permission" in err_wf

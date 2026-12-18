@@ -2302,8 +2302,10 @@ def _emit_attention_report(results: Sequence[ResolutionResult], *, fail_on_block
     return 1
 
 
-def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
-    """Return ('pass'|'pending'|'fail', detail) for PR checks, handling gh exit codes 0, 1, and 8."""
+def _query_pr_checks(
+    repo: str, pr_number: int, *, gh_env: Mapping[str, str]
+) -> tuple[str, str, tuple[dict[str, object], ...]]:
+    """Return ('pass'|'pending'|'fail', detail, checks) for PR checks, handling gh exit codes 0, 1, and 8."""
     rc, out, err = run_command(
         ["gh", "pr", "checks", str(pr_number), "--repo", repo, "--json", "name,state,bucket"],
         env=gh_env,
@@ -2313,31 +2315,52 @@ def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str])
         try:
             checks = json.loads(stripped_out)
         except json.JSONDecodeError as exc:
-            return "fail", f"Invalid JSON from gh pr checks: {exc}"
+            return "fail", f"Invalid JSON from gh pr checks: {exc}", ()
         if not isinstance(checks, list):
-            return "fail", "Unexpected gh pr checks output"
-        if not checks:
-            return "pending", "No CI checks reported yet"
+            return "fail", "Unexpected gh pr checks output", ()
+        check_dicts = tuple(c for c in checks if isinstance(c, dict))
+        if not check_dicts:
+            return "pending", "No CI checks reported yet", ()
 
-        failing = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") in {"fail", "cancel"}]
+        failing = [c.get("name", "?") for c in check_dicts if c.get("bucket") in {"fail", "cancel"}]
         if failing:
-            return "fail", f"Failing CI checks: {', '.join(str(x) for x in failing)}"
+            return "fail", f"Failing CI checks: {', '.join(str(x) for x in failing)}", check_dicts
 
-        pending = [c.get("name", "?") for c in checks if isinstance(c, dict) and c.get("bucket") == "pending"]
+        pending = [c.get("name", "?") for c in check_dicts if c.get("bucket") == "pending"]
         if pending or rc == 8:
             names = ", ".join(str(x) for x in pending) if pending else "in-progress checks"
-            return "pending", f"Pending CI checks: {names}"
+            return "pending", f"Pending CI checks: {names}", check_dicts
 
-        passing = [c for c in checks if isinstance(c, dict) and c.get("bucket") == "pass"]
+        passing = [c for c in check_dicts if c.get("bucket") == "pass"]
         if not passing:
-            return "pending", "No passing CI checks yet (only skipped/neutral checks reported)"
+            return "pending", "No passing CI checks yet (only skipped/neutral checks reported)", check_dicts
 
-        return "pass", f"All {len(checks)} CI checks passing"
+        return "pass", f"All {len(check_dicts)} CI checks passing", check_dicts
 
     combined = f"{err}\n{out}".lower()
     if rc == 8 or "no checks reported" in combined:
-        return "pending", err or out or "Checks pending or not reported yet"
-    return "fail", err or out or f"Failed to query gh pr checks (exit {rc})"
+        return "pending", err or out or "Checks pending or not reported yet", ()
+    return "fail", err or out or f"Failed to query gh pr checks (exit {rc})", ()
+
+
+def _check_pr_ci_status(repo: str, pr_number: int, *, gh_env: Mapping[str, str]) -> tuple[str, str]:
+    """Return ('pass'|'pending'|'fail', detail) for PR checks, handling gh exit codes 0, 1, and 8."""
+    status, detail, _ = _query_pr_checks(repo, pr_number, gh_env=gh_env)
+    return status, detail
+
+
+def _checks_cover_ci_gate(checks: Sequence[Mapping[str, object]], *, require_pass: bool = False) -> bool:
+    """Return True when reported checks represent ci.yml (not solely CodeQL or unrelated checks)."""
+    if not checks:
+        return False
+    required_set = set(_REQUIRED_RULESET_CHECKS)
+    if require_pass:
+        passing_names = {
+            str(c.get("name", "") or "") for c in checks if str(c.get("bucket", "") or "").lower() == "pass"
+        }
+        return "CI gate" in passing_names or required_set <= passing_names
+    reported_names = {str(c.get("name", "") or "") for c in checks}
+    return "CI gate" in reported_names or bool(reported_names & required_set)
 
 
 def _extract_workflow_run_jobs(jobs_payload: object) -> list[dict[str, object]]:
@@ -2402,8 +2425,10 @@ def _inspect_and_sync_issue_pr_ci(
     dry_run: bool = False,
 ) -> tuple[str, str]:
     """Check PR CI status and bridge verified workflow_dispatch ci.yml results for self-opened issue PRs."""
-    status, detail = _check_pr_ci_status(repo, pr_number, gh_env=gh_env)
-    if status in {"pass", "fail"}:
+    status, detail, checks = _query_pr_checks(repo, pr_number, gh_env=gh_env)
+    if status == "fail":
+        return status, detail
+    if status == "pass" and _checks_cover_ci_gate(checks, require_pass=True):
         return status, detail
 
     meta: dict[str, object] = dict(pr_meta)
@@ -2499,7 +2524,7 @@ def _inspect_and_sync_issue_pr_ci(
     if not matching_runs:
         if (
             not dry_run
-            and detail == "No CI checks reported yet"
+            and not _checks_cover_ci_gate(checks, require_pass=False)
             and os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true"
         ):
             return "pending", f"No ci.yml run found for commit {head_sha}"
@@ -2753,11 +2778,31 @@ def _approve_and_merge_pr(
             env=gh_env,
             timeout=60.0,
         )
-        if rc_auto == 0:
+        combined_auto_err = f"{err_auto}\n{out_auto}"
+        low_auto_err = combined_auto_err.lower()
+        if rc_auto != 0 and ("still being calculated" in low_auto_err or "try again" in low_auto_err):
+            time.sleep(_STATUS_SETTLE_RETRY_SECONDS)
+            rc_auto, out_auto, err_auto = run_command(
+                ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--auto", "--squash", "--delete-branch"],
+                env=gh_env,
+                timeout=60.0,
+            )
+            combined_auto_err = f"{err_auto}\n{out_auto}"
+            low_auto_err = combined_auto_err.lower()
+        if rc_auto == 0 or "already enabled" in low_auto_err:
             return approved, False, approval_note, _AUTO_MERGE_ARMED_SENTINEL
         if _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
             return approved, True, approval_note, None
-        combined_auto_err = f"{err_auto}\n{out_auto}"
+        if ecosystem == "github-actions" and (
+            "workflows" in low_auto_err or "refusing to allow" in low_auto_err or "403" in low_auto_err
+        ):
+            return (
+                approved,
+                False,
+                approval_note,
+                "GitHub Actions token lacks 'workflows' permission to merge .github/workflows/ updates; "
+                "all verification gates passed — maintainer squash-merge needed.",
+            )
         if not _is_clean_status_automerge_error(combined_auto_err):
             return approved, False, approval_note, f"{ci_detail}; auto-merge failed: {err_auto or out_auto}"
 
@@ -2789,11 +2834,12 @@ def _approve_and_merge_pr(
                 env=gh_env,
                 timeout=60.0,
             )
-            if rc_auto == 0:
+            combined_auto2 = f"{err_auto2}\n{out_auto2}"
+            if rc_auto == 0 or "already enabled" in combined_auto2.lower():
                 return approved, False, approval_note, _AUTO_MERGE_ARMED_SENTINEL
             if _is_pr_already_merged(repo, pr_number, gh_env=gh_env):
                 return approved, True, approval_note, None
-            if _is_clean_status_automerge_error(f"{err_auto2}\n{out_auto2}"):
+            if _is_clean_status_automerge_error(combined_auto2):
                 rc_retry, _, _ = run_command(
                     ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--delete-branch"],
                     env=gh_env,
@@ -3535,7 +3581,8 @@ def _evaluate_and_resolve_single_pr(
                 gh_env=gh_env,
             )
             latest_meta = refreshed if isinstance(refreshed, Mapping) else pr_meta_raw
-            if str(latest_meta.get("state", "OPEN")).upper() == "MERGED":
+            latest_state = str(latest_meta.get("state", "OPEN")).upper()
+            if latest_state == "MERGED":
                 if tree_cache is not None and after_snap.tree_sha and not after_snap.errors:
                     if tree_cache_lock is not None:
                         with tree_cache_lock:
@@ -3556,6 +3603,17 @@ def _evaluate_and_resolve_single_pr(
                         "breaking_report": asdict(breaking_report),
                         "after_tree_sha": after_snap.tree_sha,
                     },
+                )
+            if latest_state != "OPEN":
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="skipped",
+                    approved=False,
+                    merged=False,
+                    closed=True,
+                    summary=f"PR #{pr_number} became {latest_state} while queued; skipping.",
+                    details={"state": latest_state},
                 )
             refreshed_head_sha = str(latest_meta.get("headRefOid", ""))
             if (
@@ -5148,8 +5206,8 @@ def _evaluate_and_resolve_single_issue(
         created_pr_num = int(pr_match.group(1))
 
     # Ensure CI runs even when created with GITHUB_TOKEN (which suppresses pull_request events).
-    ci_status, _ = _check_pr_ci_status(repo, created_pr_num, gh_env=gh_env)
-    dispatch_ci = existing_pr_num is not None or ci_status == "pending"
+    ci_status, _, pr_checks = _query_pr_checks(repo, created_pr_num, gh_env=gh_env)
+    dispatch_ci = existing_pr_num is not None or ci_status == "pending" or not _checks_cover_ci_gate(pr_checks)
     if dispatch_ci and os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() == "true":
         try:
             view_meta = _gh_json(
@@ -5229,18 +5287,26 @@ def _evaluate_and_resolve_single_issue(
             )
 
     with merge_lock:
-        created_meta = _gh_json(
-            [
-                "pr",
-                "view",
-                str(created_pr_num),
-                "--repo",
-                repo,
-                "--json",
-                "author,mergeStateStatus,headRefOid,headRefName,isCrossRepository,files,comments",
-            ],
-            gh_env=gh_env,
-        )
+        created_meta: object = {}
+        for view_attempt in range(_STATUS_SETTLE_MAX_RETRIES + 1):
+            created_meta = _gh_json(
+                [
+                    "pr",
+                    "view",
+                    str(created_pr_num),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "author,mergeStateStatus,headRefOid,headRefName,isCrossRepository,files,comments",
+                ],
+                gh_env=gh_env,
+            )
+            if not isinstance(created_meta, Mapping):
+                break
+            refreshed_merge_state = str(created_meta.get("mergeStateStatus", "") or "").upper()
+            if refreshed_merge_state not in {"DIRTY", "UNKNOWN"} or view_attempt >= _STATUS_SETTLE_MAX_RETRIES:
+                break
+            time.sleep(_STATUS_SETTLE_RETRY_SECONDS)
         approved, merged, approval_note, merge_err = _approve_and_merge_pr(
             repo,
             created_pr_num,
