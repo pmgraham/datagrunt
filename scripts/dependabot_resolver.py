@@ -224,9 +224,13 @@ _PY_REQ_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _PY_DROP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:drops?\s+(?:support\s+for\s+)?python|python\s+(\d+\.\d+)\s+(?:is\s+)?no\s+longer\s+supported)"
+    r"(?:(?:drops?|dropped)\s+(?:support\s+for\s+)?python|python\s+(\d+\.\d+)\s+(?:is\s+)?no\s+longer\s+supported)"
     r"(?:\s+(\d+\.\d+))?",
     re.IGNORECASE,
+)
+_DETAILS_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
+    r"<details\b[^>]*>(?:(?!<details\b).)*?</details>",
+    re.IGNORECASE | re.DOTALL,
 )
 _USES_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)(.*)$")
 
@@ -2679,10 +2683,13 @@ def _request_dependabot_rebase_once(
     marker = _rebase_marker(head_sha) if head_sha else ""
     if not marker or not any(marker in body for body in existing_comments):
         rebase_body = f"@dependabot rebase\n\n{marker}" if marker else "@dependabot rebase"
-        run_command(
+        rc_comment, out_comment, err_comment = run_command(
             ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", rebase_body],
             env=gh_env,
         )
+        if rc_comment != 0:
+            detail = err_comment or out_comment or f"exit {rc_comment}"
+            return f"{reason}; failed to post @dependabot rebase comment: {detail}"
         return f"{reason}; triggered @dependabot rebase."
     return f"{reason}; @dependabot rebase already requested for this commit."
 
@@ -2811,10 +2818,12 @@ def _approve_and_merge_pr(
         env=gh_env,
         timeout=60.0,
     )
-    if rc_merge != 0 and (ci_verified or is_issue_branch):
+    if rc_merge != 0:
         for _ in range(_STATUS_SETTLE_MAX_RETRIES):
             combined_retry_err = f"{err_merge}\n{out_merge}".lower()
-            if not _is_pending_checks_merge_error(combined_retry_err):
+            is_transient_calc = "still being calculated" in combined_retry_err or "try again" in combined_retry_err
+            is_pending_retry = (ci_verified or is_issue_branch) and _is_pending_checks_merge_error(combined_retry_err)
+            if not (is_transient_calc or is_pending_retry):
                 break
             time.sleep(_STATUS_SETTLE_RETRY_SECONDS)
             rc_merge, out_merge, err_merge = run_command(
@@ -3307,7 +3316,7 @@ def _evaluate_and_resolve_single_pr(
                         f"Trial merge conflict on current `{base_ref}`; requesting `@dependabot rebase`.\n\n"
                         f"@dependabot rebase\n\n{rebase_mark}"
                     )
-                    run_command(
+                    rc_rebase, out_rebase, err_rebase = run_command(
                         [
                             "gh",
                             "pr",
@@ -3320,16 +3329,19 @@ def _evaluate_and_resolve_single_pr(
                         ],
                         env=gh_env,
                     )
-                    return ResolutionResult(
-                        kind="pr",
-                        number=pr_number,
-                        action="blocked",
-                        approved=False,
-                        merged=False,
-                        closed=False,
-                        summary=f"{msg}; triggered @dependabot rebase",
-                        details={"rebased": True, "update": asdict(update), "pr_head_sha": verified_head_sha},
-                    )
+                    if rc_rebase == 0:
+                        return ResolutionResult(
+                            kind="pr",
+                            number=pr_number,
+                            action="blocked",
+                            approved=False,
+                            merged=False,
+                            closed=False,
+                            summary=f"{msg}; triggered @dependabot rebase",
+                            details={"rebased": True, "update": asdict(update), "pr_head_sha": verified_head_sha},
+                        )
+                    detail = err_rebase or out_rebase or f"exit {rc_rebase}"
+                    msg = f"{msg}; failed to post @dependabot rebase comment: {detail}"
             block_comment = f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {msg}"
             block_marker = _blocked_marker(verified_head_sha, verified_base_sha) if verified_head_sha else None
             if not dry_run:
@@ -3802,6 +3814,16 @@ def _is_trusted_candidate_pr_for_issue(pr: Mapping[str, object], issue_number: i
     return login in _SELF_BOT_LOGINS
 
 
+def _strip_details_blocks(text: str) -> str:
+    cleaned = text
+    for _ in range(10):
+        updated = _DETAILS_BLOCK_RE.sub(" ", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
 def _find_matching_dependabot_pr(
     issue_number: int,
     update: DependencyUpdate,
@@ -3830,10 +3852,17 @@ def _find_matching_dependabot_pr(
     for pr in trusted_candidates:
         title = str(pr.get("title", ""))
         body = str(pr.get("body", ""))
-        if issue_ref_re.search(body) is not None or issue_ref_re.search(title) is not None:
+        author = pr.get("author")
+        author_login = author.get("login") if isinstance(author, Mapping) else None
+        searchable_body = _strip_details_blocks(body) if author_login in _TRUSTED_BOT_LOGINS else body
+        if issue_ref_re.search(searchable_body) is not None or issue_ref_re.search(title) is not None:
             return pr
         title_lower = title.lower()
         if pkg_re is not None and pkg_re.search(title_lower) is not None:
+            if update.ecosystem != "unknown":
+                pr_eco = _infer_ecosystem_from_files(_extract_pr_changed_files(pr), title, searchable_body)
+                if pr_eco != "unknown" and pr_eco != update.ecosystem:
+                    continue
             if ver_re is not None:
                 if ver_re.search(title_lower) is not None:
                     return pr
@@ -4569,6 +4598,7 @@ def _evaluate_and_resolve_single_issue(
             existing_pr_head_oid = dirty_oid
         else:
             conflict_self_heal = False
+            effective_pr: Mapping[str, object] = matched_pr
             if is_self_branch and not _has_blocked_label(matched_pr):
                 ci_status, ci_detail = _inspect_and_sync_issue_pr_ci(
                     repo,
@@ -4635,6 +4665,7 @@ def _evaluate_and_resolve_single_issue(
                         latest_pr: Mapping[str, object] = (
                             {**matched_pr, **refreshed_raw} if isinstance(refreshed_raw, Mapping) else matched_pr
                         )
+                        effective_pr = latest_pr
                         latest_state = str(latest_pr.get("state", "OPEN")).upper()
                         if latest_state == "MERGED":
                             run_command(
@@ -4692,6 +4723,24 @@ def _evaluate_and_resolve_single_issue(
                                 dry_run=dry_run,
                             )
                             if ci_status == "fail":
+                                rc_lbl, _, _ = run_command(
+                                    [
+                                        "gh",
+                                        "pr",
+                                        "edit",
+                                        str(pr_num),
+                                        "--repo",
+                                        repo,
+                                        "--add-label",
+                                        "needs-human-review",
+                                    ],
+                                    env=gh_env,
+                                )
+                                if rc_lbl != 0:
+                                    run_command(
+                                        ["gh", "pr", "edit", str(pr_num), "--repo", repo, "--add-label", "blocked"],
+                                        env=gh_env,
+                                    )
                                 _post_issue_block(
                                     repo,
                                     issue_number,
@@ -4862,7 +4911,7 @@ def _evaluate_and_resolve_single_issue(
                         ci_detail.startswith("No ci.yml run found for commit ")
                         and os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true"
                     ):
-                        orphan_head = str(matched_pr.get("headRefOid", "") or "")
+                        orphan_head = str(effective_pr.get("headRefOid", "") or "")
                         dispatch_marker = _issue_blocked_marker(orphan_head or "unknown", reason_tag="ci-dispatch")
                         if not _issue_already_has_comment(repo, issue_number, dispatch_marker, gh_env=gh_env):
                             rc_wf, _, _ = run_command(
@@ -4884,7 +4933,7 @@ def _evaluate_and_resolve_single_issue(
                                     ],
                                     env=gh_env,
                                 )
-                    if "autoMergeRequest" in matched_pr and matched_pr.get("autoMergeRequest") is None:
+                    if "autoMergeRequest" in effective_pr and effective_pr.get("autoMergeRequest") is None:
                         run_command(
                             ["gh", "pr", "merge", str(pr_num), "--repo", repo, "--auto", "--squash", "--delete-branch"],
                             env=gh_env,
@@ -4892,7 +4941,7 @@ def _evaluate_and_resolve_single_issue(
                         )
 
             if not conflict_self_heal:
-                needs_attention = is_self_branch and _has_blocked_label(matched_pr)
+                needs_attention = is_self_branch and _has_blocked_label(effective_pr)
                 track_msg = f"Tracked by open Dependabot PR #{pr_num} ({pr_url})."
                 if not dry_run and (
                     not dedup_comments
@@ -6074,6 +6123,7 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                             ):
                                 needs_rebase = bool(saved_details.get("needs_rebase", False))
                                 rebase_mark = _rebase_marker(current_head_sha)
+                                rebase_err_note = ""
                                 if (
                                     needs_rebase
                                     and not is_breaking
@@ -6083,7 +6133,7 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                         f"Trial merge conflict on current `{base_ref}`; "
                                         f"requesting `@dependabot rebase`.\n\n@dependabot rebase\n\n{rebase_mark}"
                                     )
-                                    run_command(
+                                    rc_rebase, out_rebase, err_rebase = run_command(
                                         [
                                             "gh",
                                             "pr",
@@ -6096,30 +6146,38 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                         ],
                                         env=gh_env,
                                     )
-                                    out_details = dict(saved_details)
-                                    out_details["rebased"] = True
-                                    rebase_summary = (
-                                        f"{saved_res.get('summary', 'Conflict')}; triggered @dependabot rebase"
-                                    )
-                                    results.append(
-                                        ResolutionResult(
-                                            kind="pr",
-                                            number=pr_num,
-                                            action="blocked",
-                                            approved=False,
-                                            merged=False,
-                                            closed=False,
-                                            summary=rebase_summary,
-                                            details=out_details,
+                                    if rc_rebase == 0:
+                                        out_details = dict(saved_details)
+                                        out_details["rebased"] = True
+                                        rebase_summary = (
+                                            f"{saved_res.get('summary', 'Conflict')}; triggered @dependabot rebase"
                                         )
-                                    )
-                                    handled = True
-                                else:
+                                        results.append(
+                                            ResolutionResult(
+                                                kind="pr",
+                                                number=pr_num,
+                                                action="blocked",
+                                                approved=False,
+                                                merged=False,
+                                                closed=False,
+                                                summary=rebase_summary,
+                                                details=out_details,
+                                            )
+                                        )
+                                        handled = True
+                                    else:
+                                        detail = err_rebase or out_rebase or f"exit {rc_rebase}"
+                                        rebase_err_note = f"; failed to post @dependabot rebase comment: {detail}"
+                                if not handled:
+                                    summary_msg = str(saved_res.get("summary", "Blocked in pre-verification"))
+                                    if rebase_err_note:
+                                        summary_msg = f"{summary_msg}{rebase_err_note}"
                                     default_comment = (
-                                        f"### Dependabot Auto-Resolver Blocked PR #{pr_num}\n\n"
-                                        f"- {saved_res.get('summary', 'Blocked')}"
+                                        f"### Dependabot Auto-Resolver Blocked PR #{pr_num}\n\n- {summary_msg}"
                                     )
                                     audit_comment = str(saved_details.get("audit_comment") or default_comment)
+                                    if rebase_err_note and saved_details.get("audit_comment"):
+                                        audit_comment = f"{audit_comment}\n\n- Rebase request failed{rebase_err_note}"
                                     _post_pr_block(
                                         repo,
                                         pr_num,
@@ -6140,7 +6198,7 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                             approved=False,
                                             merged=False,
                                             closed=False,
-                                            summary=str(saved_res.get("summary", "Blocked in pre-verification")),
+                                            summary=summary_msg,
                                             details=dict(saved_details),
                                         )
                                     )

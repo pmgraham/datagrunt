@@ -5124,3 +5124,276 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
         allow_auto_merge=True,
     )
     assert merged_wf is False and err_wf is not None and "workflows' permission" in err_wf
+
+
+def test_edge_cases_issue_pr_refresh_mergeability_rebase_matching_and_py_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dr = _load_resolver_module()
+    base_sha = "a" * 40
+    old_head = "b" * 40
+    new_head = "c" * 40
+
+    # 1a. Stale head refreshed inside merge_lock -> new head fails CI -> PR MUST be labeled
+    issue_301 = {
+        "number": 301,
+        "title": "Bump duckdb to 1.6.0",
+        "body": "pip update",
+        "user": {"login": "dependabot[bot]"},
+        "labels": [],
+        "state": "OPEN",
+    }
+    pr_301_old = {
+        "number": 901,
+        "title": "fix(deps): resolve #301 (duckdb 1.6.0)",
+        "body": "Closes #301",
+        "author": {"login": "github-actions[bot]"},
+        "state": "OPEN",
+        "url": "https://github.com/pmgraham/datagrunt/pull/901",
+        "headRefName": "fix/dependabot-issue-301",
+        "headRefOid": old_head,
+        "isCrossRepository": False,
+        "mergeStateStatus": "CLEAN",
+        "labels": [],
+        "autoMergeRequest": None,
+        "files": [{"path": "pyproject.toml"}],
+    }
+    pr_301_new_fail = {**pr_301_old, "headRefOid": new_head, "comments": []}
+    ci_calls_301 = {"n": 0}
+    gh_calls_301: list[list[str]] = []
+
+    def fake_inspect_301(_repo: str, _pr: int, pr_meta: dict[str, object], **_kw: object) -> tuple[str, str]:
+        ci_calls_301["n"] += 1
+        if ci_calls_301["n"] == 1:
+            return "pass", "old head passed"
+        assert pr_meta.get("headRefOid") == new_head
+        return "fail", "new head failed"
+
+    def fake_run_301(cmd, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        gh_calls_301.append(argv)
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/issues/301"):
+            return 0, json.dumps(issue_301), ""
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, "[]", ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_301_new_fail), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_inspect_and_sync_issue_pr_ci", fake_inspect_301)
+    monkeypatch.setattr(dr, "run_command", fake_run_301)
+    res_301 = dr._evaluate_and_resolve_single_issue(
+        "pmgraham/datagrunt",
+        301,
+        tmp_path,
+        [pr_301_old],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_301.action == "blocked"
+    assert any(c[:4] == ["gh", "pr", "edit", "901"] and "--add-label" in c for c in gh_calls_301)
+
+    # 1b. Stale head refreshed inside merge_lock -> new head pending without ci.yml run -> uses new_head marker
+    old_dispatch_marker = dr._issue_blocked_marker(old_head, reason_tag="ci-dispatch")
+    new_dispatch_marker = dr._issue_blocked_marker(new_head, reason_tag="ci-dispatch")
+    ci_calls_302 = {"n": 0}
+    gh_calls_302: list[list[str]] = []
+    pr_302_new = {
+        **pr_301_old,
+        "number": 902,
+        "headRefName": "fix/dependabot-issue-302",
+        "headRefOid": new_head,
+        "autoMergeRequest": {"enabledAt": "2026-12-19T00:00:00Z"},
+        "comments": [],
+    }
+    issue_302 = {**issue_301, "number": 302}
+    pr_302_old = {
+        **pr_301_old,
+        "number": 902,
+        "headRefName": "fix/dependabot-issue-302",
+        "headRefOid": old_head,
+        "autoMergeRequest": None,
+    }
+
+    def fake_inspect_302(_repo: str, _pr: int, pr_meta: dict[str, object], **_kw: object) -> tuple[str, str]:
+        ci_calls_302["n"] += 1
+        if ci_calls_302["n"] == 1:
+            return "pass", "old head passed"
+        return "pending", f"No ci.yml run found for commit {pr_meta.get('headRefOid')}"
+
+    def fake_run_302(cmd, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        gh_calls_302.append(argv)
+        if argv[:2] == ["gh", "api"] and argv[-1].endswith("/issues/302"):
+            return 0, json.dumps(issue_302), ""
+        if argv[:2] == ["gh", "api"] and "/comments" in argv[-1]:
+            return 0, json.dumps([{"body": f"Dispatched.\n\n{old_dispatch_marker}"}]), ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_302_new), ""
+        return 0, "", ""
+
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    monkeypatch.setattr(dr, "_inspect_and_sync_issue_pr_ci", fake_inspect_302)
+    monkeypatch.setattr(dr, "run_command", fake_run_302)
+    res_302 = dr._evaluate_and_resolve_single_issue(
+        "pmgraham/datagrunt",
+        302,
+        tmp_path,
+        [pr_302_old],
+        dry_run=False,
+        use_ai=False,
+        merge_lock=threading.Lock(),
+        gh_env={},
+    )
+    assert res_302.action == "linked"
+    assert any(c[:4] == ["gh", "workflow", "run", "ci.yml"] for c in gh_calls_302)
+    assert any(c[:3] == ["gh", "issue", "comment"] and new_dispatch_marker in c[-1] for c in gh_calls_302)
+    assert not any(c[:3] == ["gh", "pr", "merge"] for c in gh_calls_302)
+
+    # 2. Immediate squash-merge retries transient mergeability calculation even when ci_verified=False
+    monkeypatch.setattr(dr.time, "sleep", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (True, "All checks passing"))
+    imm_attempts = {"n": 0}
+
+    def fake_imm_retry(cmd, **_kw: object) -> tuple[int, str, str]:
+        if cmd[:3] == ["gh", "pr", "merge"]:
+            imm_attempts["n"] += 1
+            if imm_attempts["n"] == 1:
+                return 1, "", "Pull request mergeability is still being calculated, please try again"
+            return 0, "merged", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_imm_retry)
+    _, merged_imm, _, err_imm = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        903,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "UNKNOWN", "headRefOid": new_head, "comments": []},
+        "audit",
+        gh_env={},
+    )
+    assert merged_imm is True and err_imm is None and imm_attempts["n"] == 2
+
+    # 3. Failed `gh pr comment` for `@dependabot rebase` must NOT claim rebased=True or silence errors
+    monkeypatch.setattr(dr, "run_command", lambda *_a, **_kw: (1, "", "HTTP 502 Bad Gateway"))
+    rebase_msg = dr._request_dependabot_rebase_once(
+        "pmgraham/datagrunt", 904, new_head, (), "PR has merge conflicts", gh_env={}
+    )
+    assert "triggered @dependabot rebase" not in rebase_msg
+    assert "failed to post @dependabot rebase comment" in rebase_msg
+
+    pr_905 = {
+        "number": 905,
+        "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+        "body": "Patch",
+        "author": {"login": "dependabot[bot]"},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+        "headRefOid": new_head,
+        "mergeStateStatus": "DIRTY",
+        "files": [{"path": "rust/Cargo.lock"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+
+    def fake_905(cmd, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps(pr_905), ""
+        if argv[:3] == ["gh", "pr", "comment"]:
+            return 1, "", "HTTP 502"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_905)
+    monkeypatch.setattr(
+        dr,
+        "_verify_pr_against_base",
+        lambda **_kw: (None, None, None, None, "Trial merge failed (conflict)"),
+    )
+    res_905 = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [905], tmp_path, max_workers=1)[0]
+    assert res_905.action == "blocked" and not res_905.details.get("rebased")
+    assert dr._is_blocking_attention_result(res_905) is True
+
+    snap_dir = tmp_path / "snaps"
+    snap_dir.mkdir()
+    (snap_dir / "result-905.json").write_text(
+        json.dumps(
+            {
+                "kind": "pr",
+                "number": 905,
+                "action": "blocked",
+                "approved": False,
+                "merged": False,
+                "closed": False,
+                "summary": "Trial merge failed (conflict)",
+                "details": {
+                    "pr_head_sha": new_head,
+                    "base_commit_sha": base_sha,
+                    "needs_rebase": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dr, "_fetch_base_ref", lambda *_a, **_kw: (True, base_sha))
+    rc_merge_905 = dr.main(
+        [
+            "merge-prs",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--prs-json",
+            "[905]",
+            "--repo-dir",
+            str(tmp_path),
+            "--snapshot-dir",
+            str(snap_dir),
+            "--fail-on-blocked",
+        ]
+    )
+    assert rc_merge_905 == 1
+
+    # 4. Upstream <details> release notes and cross-ecosystem PRs must NOT falsely match issues
+    nested_body = (
+        "Bumps regex from 1.13.1 to 1.13.2.\n"
+        "<details><summary>Release notes</summary>\n"
+        "<details><summary>1.13.2</summary>Fixes #42 upstream</details>\n"
+        "Also addresses (#42)\n"
+        "</details>\n"
+    )
+    unrelated_pr = {
+        "number": 906,
+        "title": "chore(deps): bump regex from 1.13.1 to 1.13.2 in /rust",
+        "body": nested_body,
+        "author": {"login": "dependabot[bot]"},
+        "state": "MERGED",
+        "files": [{"path": "rust/Cargo.lock"}],
+    }
+    issue_42_upd = dr.DependencyUpdate("pillow", "13.0.0", "13.1.0", "pip", "minor")
+    assert dr._find_matching_dependabot_pr(42, issue_42_upd, [unrelated_pr]) is None
+
+    pip_maturin_pr = {
+        "number": 907,
+        "title": "chore(deps): bump maturin from 1.14.1 to 1.15.0",
+        "body": "pip update",
+        "author": {"login": "dependabot[bot]"},
+        "state": "MERGED",
+        "files": [{"path": "pyproject.toml"}],
+    }
+    cargo_maturin_upd = dr.DependencyUpdate("maturin", "1.14.1", "1.15.0", "cargo", "minor")
+    assert dr._find_matching_dependabot_pr(43, cargo_maturin_upd, [pip_maturin_pr]) is None
+
+    # 5. Past-tense "Dropped support for Python 3.11" / "Dropped Python 3.11 support" are hard failures
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\n', encoding="utf-8")
+    upd_py = dr.DependencyUpdate("duckdb", "1.5.3", "1.6.0", "pip", "minor")
+    for text in ("Dropped support for Python 3.11.", "Dropped Python 3.11 support."):
+        rep = dr.detect_breaking_changes(upd_py, text, "", tmp_path, use_ai=False)
+        assert rep.has_breaking_changes is True
+        assert "drops_supported_python_version" in rep.signals
+
+    ok_drop = dr.detect_breaking_changes(upd_py, "Dropped support for Python 3.10.", "", tmp_path, use_ai=False)
+    assert "drops_supported_python_version" not in ok_drop.signals
