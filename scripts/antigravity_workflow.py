@@ -1292,7 +1292,7 @@ async def run_agent(
     capabilities = build_agent_capabilities(types)
 
     config_kwargs: dict[str, object] = {
-        "model": "gemini-4-hydrogen",
+        "model": "gemini-helium",
         "system_instructions": system_instructions,
         "app_data_dir": app_data_dir,
         "save_dir": save_dir,
