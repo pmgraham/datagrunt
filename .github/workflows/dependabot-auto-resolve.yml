@@ -360,6 +360,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

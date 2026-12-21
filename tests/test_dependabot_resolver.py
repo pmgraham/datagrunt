@@ -1535,7 +1535,12 @@ def test_dependabot_workflow_and_skill_security_invariants() -> None:
     assert "has_prs == 'true'" in baseline_if and "has_issues == 'true'" in baseline_if
     assert jobs["sweep-prs"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert jobs["sweep-prs"]["needs"] == ["discover"]
-    assert jobs["merge-prs"]["permissions"] == {"contents": "write", "pull-requests": "write", "issues": "write"}
+    assert jobs["merge-prs"]["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+        "issues": "write",
+        "actions": "read",
+    }
     assert jobs["merge-prs"]["needs"] == ["discover", "baseline", "sweep-prs"]
     assert "actions" in jobs["resolve-issue"]["permissions"]
     assert "actions" in jobs["sweep-issues"]["permissions"]
@@ -5805,7 +5810,8 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
     assert rec is not None and rec.merged is True and rec.closed is False
     assert any("headRepositoryOwner" in " ".join(c) for c in fb_cmds if c[:3] == ["gh", "pr", "list"])
 
-    # 12. Issue PR receiving "Base branch was modified" triggers refresh, defers dirty-refresh comment until push,
+    # 12. "Base branch was modified" defers cleanly without force-pushing (I7);
+    #     actual merge conflict triggers refresh, defers dirty-refresh comment until push,
     #     and recovers cleanly on stale-lease push failure even when existing_pr_num is set
     issue_pr = {
         "number": 950,
@@ -5832,11 +5838,13 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
         "state": "OPEN",
     }
     issue_comments: list[str] = []
+    push_attempts = {"n": 0}
 
     def fake_base_mod_race(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
         if argv[0] == "git":
             if argv[1:2] == ["push"]:
+                push_attempts["n"] += 1
                 return 1, "", "error: failed to push some refs (stale info)"
             if argv[1:2] == ["diff"] and "--name-only" in argv:
                 return 0, "pyproject.toml\n", ""
@@ -5864,6 +5872,21 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
     monkeypatch.setattr(dr, "_list_worktree_changed_files", lambda *a, **kw: ["pyproject.toml"])
     monkeypatch.setattr(dr, "_fetch_base_ref", lambda *a, **kw: (True, base_sha))
     monkeypatch.setattr(dr, "run_command", fake_base_mod_race)
+    res_mod = dr.resolve_dependabot_issues_parallel(
+        "pmgraham/datagrunt",
+        [950],
+        tmp_path,
+        max_workers=1,
+        before_snapshot=_make_snapshot(dr, label="before", commit_sha=base_sha),
+    )[0]
+    assert res_mod.details.get("deferred") is True and res_mod.details.get("needs_attention") is False
+    assert push_attempts["n"] == 0 and not any("dirty-refresh" in c for c in issue_comments)
+
+    monkeypatch.setattr(
+        dr,
+        "_approve_and_merge_pr",
+        lambda *a, **kw: (False, False, None, "PR has merge conflicts (mergeStateStatus=DIRTY)"),
+    )
     res_race = dr.resolve_dependabot_issues_parallel(
         "pmgraham/datagrunt",
         [950],
@@ -5872,7 +5895,7 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
         before_snapshot=_make_snapshot(dr, label="before", commit_sha=base_sha),
     )[0]
     assert res_race.action == "linked" and res_race.details.get("linked_pr") == 950
-    assert not any("dirty-refresh" in c for c in issue_comments)
+    assert push_attempts["n"] == 1 and not any("dirty-refresh" in c for c in issue_comments)
 
 
 def test_issue_579_stale_labels_secrets_workflow_bypasses_and_races(
@@ -6142,3 +6165,283 @@ def test_issue_579_stale_labels_secrets_workflow_bypasses_and_races(
         s for s in wf["jobs"]["sweep-prs"]["steps"] if s.get("name") == "Upload PR verification snapshots"
     )
     assert "!cancelled()" in str(upload_step.get("if", ""))
+
+
+def test_issue_579_review_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    old_base = "1" * 40
+    new_base = "2" * 40
+    head_sha = "4" * 40
+
+    # C1: GraphQL bare github-actions login and custom App bot on exact issue branch
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {
+                "author": {"login": "github-actions"},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
+                "headRefName": "fix/dependabot-issue-12",
+            },
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is True
+    )
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {
+                "author": {"login": "app/my-dg-bot", "is_bot": True},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRefName": "fix/dependabot-issue-12",
+            },
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is True
+    )
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {
+                "author": {"login": "app/my-dg-bot", "is_bot": True},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRefName": "fix/other-branch",
+            },
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is False
+    )
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {
+                "author": {"login": "random-human"},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRefName": "fix/dependabot-issue-12",
+            },
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is False
+    )
+
+    # C2 & I9: pip requirement rewriting without contradictory bounds + <= + runtime stripping
+    dev_toml = '[project.optional-dependencies]\ndev = ["ruff>=1.0,<2.0"]\n'
+    out_eq, _, _ = dr._rewrite_pyproject_pip_requirement(dev_toml, "ruff", ">=2.0")
+    assert '"ruff>=2.0"' in out_eq and "<2.0" not in out_eq
+    out_gt, _, _ = dr._rewrite_pyproject_pip_requirement(dev_toml, "ruff", ">=2.1")
+    assert '"ruff>=2.1"' in out_gt and "<2.0" not in out_gt
+    out_le, _, sat_le = dr._rewrite_pyproject_pip_requirement(dev_toml, "ruff", ">=1.5,<=1.8")
+    assert '"ruff>=1.5,<=1.8"' in out_le and sat_le is False
+
+    rt_toml = '[project]\ndependencies = ["duckdb>=1.6.0,<2.0"]\n'
+    out_rt, _, sat_rt = dr._rewrite_pyproject_pip_requirement(rt_toml, "duckdb", ">=1.6.0")
+    assert '"duckdb>=1.6.0"' in out_rt and "<2.0" not in out_rt and sat_rt is False
+
+    # C3: Pillow env markers, trailing exclusions, prereleases, and quoted TOML diff scan
+    assert dr._is_prerelease_version("13.0.0rc1.post1") is True
+    assert dr._is_prerelease_version("1.2.3-0") is True
+    assert dr._is_prerelease_version("13.0.0.post1") is False
+
+    for bad_marker in (
+        'python_version < "3.12"',
+        'python_version == "3.11"',
+        'python_version <= "3.11"',
+        'python_version >= "3.11" and python_version < "3.12"',
+        'python_full_version != "3.11.1"',
+        'python_full_version != "3.11.7"',
+        'python_full_version == "3.11.0"',
+        'python_version >= "3.11" == "false"',
+    ):
+        assert dr._env_marker_excludes_py311(bad_marker) is True, bad_marker
+
+    for good_marker in (
+        "python_version < '3.15'",
+        'python_version == "3.11" or python_version >= "3.12"',
+        '(python_version >= "3.11" and python_version < "3.15")',
+    ):
+        assert dr._env_marker_excludes_py311(good_marker) is False, good_marker
+
+    p_fails: list[str] = []
+    p_sigs: list[str] = []
+    dr._check_pillow_spec("Pillow>=13.0.0,!=13.0.0", p_fails, p_sigs)
+    assert p_fails
+    (tmp_path / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\n', encoding="utf-8")
+    diff_fails, _ = dr._check_datagrunt_manifest_invariants(
+        tmp_path, "    \"pillow>=13.0.0; python_version >= '3.14'\",\n", "pip"
+    )
+    assert diff_fails
+
+    # C4: _wait_for_bump_version_settle returns immediately on permanent 403/404
+    settle_calls = {"n": 0}
+
+    def fake_403(*_a: object, **_kw: object) -> tuple[int, str, str]:
+        settle_calls["n"] += 1
+        return 1, "", "HTTP 403: Resource not accessible by integration"
+
+    monkeypatch.setattr(dr, "run_command", fake_403)
+    dr._wait_for_bump_version_settle("pmgraham/datagrunt", gh_env={}, max_wait_seconds=30.0)
+    assert settle_calls["n"] == 1
+
+    # I1: Manual blocked label is honored when only :transient markers exist
+    transient_labeled_pr = {
+        "headRefOid": head_sha,
+        "labels": [{"name": "blocked"}],
+        "comments": [
+            {
+                "author": {"login": "github-actions[bot]"},
+                "body": f"<!-- dependabot-resolver:blocked:head={head_sha}:transient -->",
+            }
+        ],
+    }
+    assert dr._is_pr_already_blocked(transient_labeled_pr, base_sha=new_base) is True
+    mixed_stale_pr = {
+        "headRefOid": head_sha,
+        "labels": [{"name": "blocked"}],
+        "comments": [
+            {
+                "author": {"login": "github-actions[bot]"},
+                "body": f"<!-- dependabot-resolver:blocked:head={head_sha}:base={old_base} -->",
+            },
+            {
+                "author": {"login": "github-actions[bot]"},
+                "body": f"<!-- dependabot-resolver:blocked:head={head_sha}:transient -->",
+            },
+        ],
+    }
+    assert dr._is_pr_already_blocked(mixed_stale_pr, base_sha=new_base) is False
+
+    # I2: octal >255 guarded, trailing space preserved on unquoted path, mixed & symmetric headers
+    with pytest.raises(ValueError):
+        dr._unescape_git_path('".github/workflows/\\777.yml"')
+    assert dr._unescape_git_path(".github/workflows/space.yml ") == ".github/workflows/space.yml "
+    mixed_diff = (
+        'diff --git "a/.github/workflows/\\777.yml" "b/.github/workflows/\\777.yml"\n'
+        'diff --git a/old.yml "b/.github/workflows/mixed q.yml"\n'
+        'diff --git "a/old q.yml" b/.github/workflows/mixed_u.yml\n'
+        "diff --git a/.github/actions/x b/action.yml b/.github/actions/x b/action.yml\n"
+    )
+    assert dr._extract_changed_workflow_paths(mixed_diff) == [
+        ".github/workflows/mixed q.yml",
+        ".github/workflows/mixed_u.yml",
+        ".github/actions/x b/action.yml",
+    ]
+
+    # I3: author=None does not shadow user; REST github-actions requires type=Bot
+    assert dr._is_trusted_comment_author({"author": None, "user": {"login": "github-actions[bot]"}}) is True
+    assert dr._is_trusted_comment_author({"user": {"login": "github-actions"}, "author_association": "NONE"}) is False
+    assert (
+        dr._is_trusted_comment_author(
+            {"user": {"login": "github-actions", "type": "Bot"}, "author_association": "NONE"}
+        )
+        is True
+    )
+
+    # I4: strict bool and fenced+bare contradiction checks
+    assert dr._extract_json_verdict('{"has_breaking_changes": "false"}') is None
+    assert dr._extract_json_verdict('{"has_breaking_changes": 0}') is None
+    assert (
+        dr._extract_json_verdict('```json\n{"has_breaking_changes": false}\n```\nNote: {"has_breaking_changes": true}')
+        is None
+    )
+    assert dr._extract_json_verdict(
+        '```json\n{"has_breaking_changes": true}\n```\nNote: {"has_breaking_changes": true}'
+    ) == {"has_breaking_changes": True}
+
+    # I5: _detect_breaking_in_pr_worktree fails closed on missing local base even if fetched_ok=True
+    git_dir = tmp_path / "repo"
+    (git_dir / ".git").mkdir(parents=True)
+    upd = dr.DependencyUpdate("ruff", "0.15.0", "0.16.0", "pip", "minor")
+    monkeypatch.setattr(dr, "_fetch_base_ref", lambda *a, **kw: (True, new_base))
+    monkeypatch.setattr(dr, "run_command", lambda *a, **kw: (1, "", "missing commit"))
+    rep_missing = dr._detect_breaking_in_pr_worktree(
+        repo_dir=git_dir,
+        pr_number=10,
+        base_ref="main",
+        update=upd,
+        body="",
+        diff_text="",
+        use_ai=False,
+        gh_env={},
+        expected_base_sha=old_base,
+        expected_head_sha=head_sha,
+    )
+    assert rep_missing.has_breaking_changes is True and "ai_review_inconclusive" in rep_missing.signals
+
+    # I5: merge_conflict in _cmd_evaluate_pr must not set :breaking or add label
+    before_p = tmp_path / "b.json"
+    after_p = tmp_path / "a.json"
+    out_p = tmp_path / "ev.json"
+    before_p.write_text(json.dumps(_make_snapshot(dr, label="before", commit_sha=old_base).to_dict()))
+    after_p.write_text(json.dumps(_make_snapshot(dr, label="after", commit_sha=old_base).to_dict()))
+    eval_calls: list[list[str]] = []
+
+    def fake_gh_eval(cmd: list[str], **_kw: object) -> object:
+        if cmd[:2] == ["pr", "view"]:
+            return {
+                "number": 77,
+                "title": "Bump ruff from 0.15.0 to 0.16.0",
+                "body": "",
+                "author": {"login": "dependabot[bot]"},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
+                "baseRefName": "main",
+                "baseRefOid": old_base,
+                "headRefName": "dependabot/pip/ruff-0.16.0",
+                "headRefOid": head_sha,
+                "mergeStateStatus": "DIRTY",
+                "mergeable": "CONFLICTING",
+                "files": [{"path": "pyproject.toml"}],
+                "labels": [],
+                "comments": [],
+                "state": "OPEN",
+                "url": "https://github.com/pmgraham/datagrunt/pull/77",
+            }
+        return {}
+
+    def fake_rc_eval(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        eval_calls.append(cmd)
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_gh_json", fake_gh_eval)
+    monkeypatch.setattr(dr, "run_command", fake_rc_eval)
+    monkeypatch.setattr(
+        dr,
+        "_detect_breaking_in_pr_worktree",
+        lambda **kw: dr.BreakingChangeReport(True, "high", ("merge conflict",), ("merge_conflict",), False, None),
+    )
+    dr._cmd_evaluate_pr(
+        dr.argparse.Namespace(
+            repo="pmgraham/datagrunt",
+            pr=77,
+            repo_dir=str(git_dir),
+            before_snapshot=str(before_p),
+            after_snapshot=str(after_p),
+            skip_smoke=False,
+            use_ai=False,
+            approve_and_merge=True,
+            dry_run=False,
+            out_json=str(out_p),
+            breaking_report_json="",
+            expected_head_sha=head_sha,
+            expected_base_sha=old_base,
+            quiet=True,
+        )
+    )
+    comment_cmds = [c for c in eval_calls if c[:3] == ["gh", "pr", "comment"]]
+    edit_cmds = [c for c in eval_calls if c[:3] == ["gh", "pr", "edit"]]
+    assert comment_cmds and ":breaking" not in " ".join(comment_cmds[0])
+    assert edit_cmds == []
+
+    # I8: spaces after requires-python operator and mixed comparator/version list
+    assert dr.detect_breaking_changes(upd, 'requires-python = ">= 3.12"', "", tmp_path).has_breaking_changes is True
+    assert set(dr._iter_dropped_python_versions("Drops support for Python 3.10 and < 3.12")) >= {"3.10", "3.11"}
+
+    # M5: unsuccessful and non-CI pending strings excluded
+    assert dr._is_pending_checks_merge_error("Required status checks were unsuccessful") is False
+    assert dr._is_pending_checks_merge_error("review is pending") is False
+    assert dr._is_pending_checks_merge_error("checks are pending") is True

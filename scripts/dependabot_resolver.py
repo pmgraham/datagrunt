@@ -225,15 +225,15 @@ _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _PY_REQ_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:requires[- ]python\s*[=:]\s*[\"']?\s*(>=|>|~=|==)?|requires?\s+python\s*(>=|>|~=|==)?\s*|python\s*(>=|>)\s*)"
+    r"(?:requires[- ]python\s*[=:]\s*[\"']?\s*(>=|>|~=|==)?\s*"
+    r"|requires?\s+python\s*(>=|>|~=|==)?\s*|python\s*(>=|>)\s*)"
     r"(\d+\.\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
+_PY_DROP_ITEM = r"(?:(?:<=|<)\s*\d+\.\d+|\d+\.\d+(?:\s*(?:-|–|—|\bthrough\b|\bto\b)\s*\d+\.\d+)?)"
 _PY_DROP_LIST_PART = (
-    r"(?:(?:<=|<)\s*\d+\.\d+|"
-    r"\d+\.\d+(?:\s*(?:-|–|—|\bthrough\b|\bto\b)\s*\d+\.\d+)?"
-    r"(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s*/\s*|\s+)(?:python\s+)?\d+\.\d+"
-    r"(?:\s*(?:-|–|—|\bthrough\b|\bto\b)\s*\d+\.\d+)?)*)"
+    rf"(?:{_PY_DROP_ITEM}"
+    rf"(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s*/\s*|\s+)(?:python\s+)?{_PY_DROP_ITEM})*)"
 )
 _PY_DROP_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<!\bnot\s)(?<!\bnever\s)(?<!\bhasn't\s)(?<!\bhaven't\s)"
@@ -255,8 +255,7 @@ def _iter_dropped_python_versions(text: str) -> list[str]:
     versions: list[str] = []
     for match in _PY_DROP_CLAUSE_RE.finditer(text):
         clause = match.group(1) or match.group(2) or ""
-        comp_m = _PY_COMP_RE.search(clause)
-        if comp_m:
+        for comp_m in _PY_COMP_RE.finditer(clause):
             op, maj_s, min_s = comp_m.group(1), comp_m.group(2), comp_m.group(3)
             maj, minor = int(maj_s), int(min_s)
             if op == "<":
@@ -264,9 +263,8 @@ def _iter_dropped_python_versions(text: str) -> list[str]:
                     versions.append(f"{maj}.{minor - 1}")
             else:
                 versions.append(f"{maj}.{minor}")
-            continue
-        remaining = clause
-        for rm in _PY_RANGE_RE.finditer(clause):
+        remaining = _PY_COMP_RE.sub(" ", clause)
+        for rm in _PY_RANGE_RE.finditer(remaining):
             m1, n1, m2, n2 = int(rm.group(1)), int(rm.group(2)), int(rm.group(3)), int(rm.group(4))
             if m1 == m2 and n1 <= n2 and (n2 - n1) <= 20:
                 versions.extend(f"{m1}.{k}" for k in range(n1, n2 + 1))
@@ -938,9 +936,8 @@ def _added_diff_lines(diff_text: str) -> str:
 
 
 def _unescape_git_path(raw: str) -> str:
-    token = raw.strip()
-    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
-        inner = token[1:-1]
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
         out = bytearray()
         i = 0
         while i < len(inner):
@@ -948,7 +945,10 @@ def _unescape_git_path(raw: str) -> str:
             if ch == "\\" and i + 1 < len(inner):
                 nxt = inner[i + 1]
                 if nxt in "01234567" and i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1 : i + 4]):
-                    out.append(int(inner[i + 1 : i + 4], 8))
+                    byte_val = int(inner[i + 1 : i + 4], 8)
+                    if byte_val > 255:
+                        raise ValueError(f"Invalid octal byte escape \\{inner[i + 1 : i + 4]} in git path")
+                    out.append(byte_val)
                     i += 4
                     continue
                 esc_map = {"n": 10, "r": 13, "t": 9, "b": 8, "f": 12, "a": 7, "v": 11, '"': 34, "\\": 92}
@@ -961,7 +961,7 @@ def _unescape_git_path(raw: str) -> str:
             out.extend(ch.encode("utf-8"))
             i += 1
         return out.decode("utf-8", errors="replace")
-    return token
+    return raw
 
 
 def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
@@ -969,8 +969,8 @@ def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
     seen: set[str] = set()
 
     def _add(raw_path: str) -> None:
-        rel = _unescape_git_path(raw_path)
         try:
+            rel = _unescape_git_path(raw_path)
             norm = _validate_relative_path(rel)
         except ValueError:
             return
@@ -981,13 +981,26 @@ def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             rest = line[len("diff --git ") :]
-            m_q = re.match(r'^"a/(?:[^"\\]|\\.)*"\s+"b/((?:[^"\\]|\\.)*)"$', rest)
-            if m_q:
-                _add(f'"{m_q.group(1)}"')
+            if rest.startswith("a/") and len(rest) >= 7 and (len(rest) - 5) % 2 == 0:
+                mid = (len(rest) - 5) // 2
+                if rest[2 + mid : 5 + mid] == " b/" and rest[2 : 2 + mid] == rest[5 + mid :]:
+                    _add(rest[5 + mid :])
+                    continue
+            m_qq = re.match(r'^"a/(?:[^"\\]|\\.)*"\s+"b/((?:[^"\\]|\\.)*)"$', rest)
+            if m_qq:
+                _add(f'"{m_qq.group(1)}"')
                 continue
-            m_u = re.match(r"^a/.+?\s+b/(.+)$", rest)
-            if m_u:
-                _add(m_u.group(1))
+            m_uq = re.match(r'^a/.+\s+"b/((?:[^"\\]|\\.)*)"$', rest)
+            if m_uq:
+                _add(f'"{m_uq.group(1)}"')
+                continue
+            m_qu = re.match(r'^"a/(?:[^"\\]|\\.)*"\s+b/(.+)$', rest)
+            if m_qu:
+                _add(m_qu.group(1))
+                continue
+            m_uu = re.match(r"^a/.+\s+b/(.+)$", rest)
+            if m_uu:
+                _add(m_uu.group(1))
         elif line.startswith("rename to "):
             _add(line[len("rename to ") :])
         elif line.startswith("copy to "):
@@ -1148,33 +1161,135 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
     return list(dict.fromkeys(failures)), list(dict.fromkeys(signals))
 
 
+_MARKER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"\s*(?:"
+    r"(?P<atom>(?:python_full_version|python_version)\s*(?:>=|<=|>|<|==|!=)\s*(?P<q>[\"'])\d+\.\d+(?:\.\d+)?(?P=q))"
+    r"|(?P<op>\band\b|\bor\b)"
+    r"|(?P<lparen>\()"
+    r"|(?P<rparen>\))"
+    r")",
+    re.IGNORECASE,
+)
+_MARKER_ATOM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(python_full_version|python_version)\s*(>=|<=|>|<|==|!=)\s*([\"'])(\d+\.\d+(?:\.\d+)?)\3$",
+    re.IGNORECASE,
+)
+
+
+def _eval_marker_for_version(
+    tokens: Sequence[tuple[str, str]],
+    py_full: tuple[int, int, int],
+) -> bool | None:
+    pos = 0
+
+    def _parse_or() -> bool | None:
+        nonlocal pos
+        val = _parse_and()
+        if val is None:
+            return None
+        while pos < len(tokens) and tokens[pos] == ("op", "or"):
+            pos += 1
+            rhs = _parse_and()
+            if rhs is None:
+                return None
+            val = val or rhs
+        return val
+
+    def _parse_and() -> bool | None:
+        nonlocal pos
+        val = _parse_primary()
+        if val is None:
+            return None
+        while pos < len(tokens) and tokens[pos] == ("op", "and"):
+            pos += 1
+            rhs = _parse_primary()
+            if rhs is None:
+                return None
+            val = val and rhs
+        return val
+
+    def _parse_primary() -> bool | None:
+        nonlocal pos
+        if pos >= len(tokens):
+            return None
+        kind, text = tokens[pos]
+        pos += 1
+        if kind == "lparen":
+            val = _parse_or()
+            if val is None or pos >= len(tokens) or tokens[pos][0] != "rparen":
+                return None
+            pos += 1
+            return val
+        if kind != "atom":
+            return None
+        m = _MARKER_ATOM_RE.fullmatch(text)
+        if m is None:
+            return None
+        var_name, op, _, raw_ver = m.groups()
+        lhs: tuple[int, ...] = py_full if var_name.lower() == "python_full_version" else py_full[:2]
+        rhs = tuple(int(part) for part in raw_ver.split("."))
+        if op == ">=":
+            return lhs >= rhs
+        if op == "<=":
+            return lhs <= rhs
+        if op == ">":
+            return lhs > rhs
+        if op == "<":
+            return lhs < rhs
+        if op == "==":
+            return lhs == rhs
+        if op == "!=":
+            return lhs != rhs
+        return None
+
+    result = _parse_or()
+    if result is None or pos != len(tokens):
+        return None
+    return result
+
+
 def _env_marker_excludes_py311(marker_text: str) -> bool:
+    """Return True if marker is malformed, non-Python, or excludes any supported Python 3.11-3.14 version."""
     cleaned = marker_text.strip()
     if not cleaned:
         return False
-    low = cleaned.lower()
-    if "python_version" not in low and "python_full_version" not in low:
-        return True
-    for clause in re.split(r"\b(?:and|or)\b", low):
-        part = clause.strip()
-        m = re.search(r"python_(?:full_)?version\s*(>=|<=|>|<|==|!=)\s*[\"'](\d+\.\d+(?:\.\d+)?)[\"']", part)
+    tokens: list[tuple[str, str]] = []
+    probe_versions: list[tuple[int, int, int]] = [
+        (3, 11, 0),
+        (3, 11, 1),
+        (3, 11, 99),
+        (3, 12, 0),
+        (3, 13, 0),
+        (3, 14, 0),
+    ]
+    pos = 0
+    while pos < len(cleaned):
+        if cleaned[pos:].strip() == "":
+            break
+        m = _MARKER_TOKEN_RE.match(cleaned, pos)
         if m is None:
             return True
-        op, raw_ver = m.group(1), m.group(2)
-        ver = _parse_semver_tuple(raw_ver)
-        if ver is None:
-            return True
-        if op == ">=" and ver > (3, 11, 0):
-            return True
-        if op == ">" and ver >= (3, 11, 0):
-            return True
-        if op == "==" and ver != (3, 11, 0):
-            return True
-        if op == "!=" and ver == (3, 11, 0):
-            return True
-        if op == "<" and ver <= (3, 11, 0):
-            return True
-        if op == "<=" and ver < (3, 11, 0):
+        pos = m.end()
+        if m.group("atom") is not None:
+            atom_text = m.group("atom")
+            am = _MARKER_ATOM_RE.fullmatch(atom_text)
+            if am is None:
+                return True
+            parts = tuple(int(p) for p in am.group(4).split("."))
+            if len(parts) == 3 and parts[0] == 3 and 11 <= parts[1] <= 14 and parts not in probe_versions:
+                probe_versions.append((parts[0], parts[1], parts[2]))
+            tokens.append(("atom", atom_text))
+        elif m.group("op") is not None:
+            tokens.append(("op", m.group("op").lower()))
+        elif m.group("lparen") is not None:
+            tokens.append(("lparen", "("))
+        elif m.group("rparen") is not None:
+            tokens.append(("rparen", ")"))
+    if not tokens:
+        return True
+    for py_ver in probe_versions:
+        ok = _eval_marker_for_version(tokens, py_ver)
+        if ok is not True:
             return True
     return False
 
@@ -1187,16 +1302,17 @@ def _check_pillow_spec(spec: str, failures: list[str], signals: list[str]) -> No
         _, _, marker = spec.partition(";")
         if _env_marker_excludes_py311(marker):
             failures.append(
-                f"Pillow runtime floor must not be gated by an environment marker excluding Python 3.11: {spec!r}"
+                f"Pillow runtime floor must not be gated by an environment marker excluding supported Python: {spec!r}"
             )
             signals.append("pillow_security_floor_lowered")
             return
     rest = _strip_env_marker(name_m.group(2)).strip()
-    if "<" in rest or "==" in rest or "~=" in rest or not rest.startswith(">="):
-        failures.append(f"Pillow runtime floor must remain '>=13.0.0' or higher without upper bounds: {spec!r}")
+    m_ge = re.fullmatch(r">=\s*([0-9A-Za-z._+-]+)", rest)
+    if m_ge is None:
+        failures.append(f"Pillow runtime floor must remain '>=13.0.0' or higher without extra bounds: {spec!r}")
         signals.append("pillow_security_floor_lowered")
         return
-    floor_raw = rest[2:].strip()
+    floor_raw = m_ge.group(1).strip()
     if _is_prerelease_version(floor_raw):
         failures.append(f"Pillow floor must not use a prerelease version: {spec!r}")
         signals.append("pillow_security_floor_lowered")
@@ -1251,10 +1367,14 @@ def _check_datagrunt_manifest_invariants(
                 _check_pillow_spec(spec, failures, signals)
 
     for line in added_diff.splitlines():
-        dep_match = re.match(r'^\s*["\']([A-Za-z0-9._-]+)(?:\[[^\]]+\])?([^"\']*)["\']\s*,?\s*$', line)
+        dep_match = re.match(
+            r'^\s*(?P<q>["\'])(?P<pkg>[A-Za-z0-9._-]+)(?:\[[^\]]+\])?(?P<spec>(?:(?!(?P=q)).)*)(?P=q)\s*,?\s*$',
+            line,
+        )
         if dep_match is not None:
-            pkg_name = _normalize_pep503_name(dep_match.group(1))
-            constraint = dep_match.group(2)
+            pkg_raw = dep_match.group("pkg")
+            pkg_name = _normalize_pep503_name(pkg_raw)
+            constraint = dep_match.group("spec")
             base_constraint = _strip_env_marker(constraint)
             if pkg_name in _RUNTIME_DEPS_KNOWN and "<" in base_constraint:
                 msg = f"Diff adds upper bound to runtime dependency '{pkg_name}{constraint}', violating #307"
@@ -1263,7 +1383,7 @@ def _check_datagrunt_manifest_invariants(
                 if "runtime_dependency_upper_bounded" not in signals:
                     signals.append("runtime_dependency_upper_bounded")
             if pkg_name == "pillow":
-                _check_pillow_spec(f"{dep_match.group(1)}{constraint}", failures, signals)
+                _check_pillow_spec(f"{pkg_raw}{constraint}", failures, signals)
 
     py_cargo = repo_dir / "rust" / "datagrunt-python" / "Cargo.toml"
     if py_cargo.is_file():
@@ -1524,31 +1644,51 @@ def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
     text = raw_text.strip()
     if not text:
         return None
-    fenced_blocks = [m.group(1) for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)]
+    fenced_matches = list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL))
     valid_fenced: list[dict[str, object]] = []
-    for candidate in fenced_blocks:
+    for match in fenced_matches:
+        candidate = match.group(1)
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
-                valid_fenced.append(parsed)
         except json.JSONDecodeError:
             continue
-    if valid_fenced:
-        flags = {v.get("has_breaking_changes") for v in valid_fenced}
-        if len(flags) > 1:
-            return None
-        return valid_fenced[-1]
+        if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
+            if not isinstance(parsed.get("has_breaking_changes"), bool):
+                return None
+            valid_fenced.append(parsed)
 
-    brace_start = text.find("{")
-    brace_end = text.rfind("}")
-    if brace_start != -1 and brace_end > brace_start:
+    # Mask fenced regions so we also catch contradictory or malformed bare JSON verdicts.
+    unmasked_chars = list(text)
+    for match in fenced_matches:
+        for idx in range(match.start(), match.end()):
+            unmasked_chars[idx] = " "
+    unmasked = "".join(unmasked_chars)
+
+    decoder = json.JSONDecoder()
+    valid_bare: list[dict[str, object]] = []
+    pos = 0
+    while True:
+        brace_idx = unmasked.find("{", pos)
+        if brace_idx == -1:
+            break
         try:
-            parsed = json.loads(text[brace_start : brace_end + 1])
-            if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
-                return parsed
+            parsed, end_idx = decoder.raw_decode(unmasked, brace_idx)
         except json.JSONDecodeError:
-            return None
-    return None
+            pos = brace_idx + 1
+            continue
+        pos = end_idx
+        if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
+            if not isinstance(parsed.get("has_breaking_changes"), bool):
+                return None
+            valid_bare.append(parsed)
+
+    all_valid = valid_fenced + valid_bare
+    if not all_valid:
+        return None
+    flags = {(type(v["has_breaking_changes"]), v["has_breaking_changes"]) for v in all_valid}
+    if len(flags) > 1:
+        return None
+    return valid_fenced[-1] if valid_fenced else valid_bare[-1]
 
 
 def _prepare_ai_body_excerpt(pr_body: str, max_chars: int = _MAX_BODY_CHARS) -> str:
@@ -2470,11 +2610,19 @@ def _is_trusted_comment_author(item: Mapping[str, object]) -> bool:
     assoc = str(item.get("authorAssociation") or item.get("author_association") or "").upper()
     if assoc in _TRUSTED_ISSUE_ASSOCIATIONS:
         return True
-    author_obj = item.get("author") if "author" in item else item.get("user")
-    if not isinstance(author_obj, Mapping):
+    raw_author = item.get("author")
+    if isinstance(raw_author, Mapping):
+        login = str(raw_author.get("login", "") or "").lower()
+        return login in _TRUSTED_MARKER_LOGINS
+    raw_user = item.get("user")
+    if isinstance(raw_user, Mapping):
+        login = str(raw_user.get("login", "") or "").lower()
+        if login in _SELF_BOT_LOGINS:
+            return True
+        if login == "github-actions" and str(raw_user.get("type", "") or "") == "Bot":
+            return True
         return False
-    login = str(author_obj.get("login", "") or "").lower()
-    return login in _TRUSTED_MARKER_LOGINS
+    return False
 
 
 def _comment_bodies(meta: Mapping[str, object] | None, *, trusted_only: bool = True) -> tuple[str, ...]:
@@ -2533,7 +2681,7 @@ def _wait_for_bump_version_settle(
     empty_polls = 0
     max_empty_polls = max(1, int(max(0.0, wait_for_new_run_seconds) // 2.0) + 2)
     while True:
-        rc, out, _ = run_command(
+        rc, out, err = run_command(
             [
                 "gh",
                 "run",
@@ -2550,7 +2698,28 @@ def _wait_for_bump_version_settle(
             env=gh_env,
             timeout=30.0,
         )
-        if rc != 0 or not out.strip():
+        if rc != 0:
+            low_err = f"{err}\n{out}".lower()
+            if any(
+                tok in low_err
+                for tok in (
+                    "http 403",
+                    "http 404",
+                    "status 403",
+                    "status 404",
+                    "resource not accessible by integration",
+                    "not found",
+                    "could not find",
+                    "bad credentials",
+                    "permission denied",
+                )
+            ):
+                return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(min(2.0, max(0.5, deadline - time.monotonic())))
+            continue
+        if not out.strip():
             if time.monotonic() >= deadline:
                 return
             time.sleep(min(2.0, max(0.5, deadline - time.monotonic())))
@@ -3056,7 +3225,7 @@ def _wait_for_pr_checks(
     deadline = time.monotonic() + max_wait_seconds
     is_issue_branch = (
         pr_meta is not None
-        and pr_meta.get("isCrossRepository") is not True
+        and pr_meta.get("isCrossRepository") is False
         and bool(re.fullmatch(r"fix/dependabot-issue-\d+", str(pr_meta.get("headRefName", "") or "")))
     )
     while True:
@@ -3092,19 +3261,24 @@ def _is_approval_permission_or_self_error(combined_err: str) -> bool:
 
 def _is_pending_checks_merge_error(combined_err: str) -> bool:
     low = combined_err.lower()
-    if any(tok in low for tok in ("failed", "failing", "cancelled", "canceled", "timed out", "did not pass")):
+    if any(
+        tok in low
+        for tok in ("failed", "failing", "unsuccessful", "cancelled", "canceled", "timed out", "did not pass")
+    ):
         return False
-    return any(
+    if any(
         needle in low
         for needle in (
             "required status check",
             "waiting on status checks",
             "checks have not passed",
             "is expected",
-            "pending",
-            "in progress",
         )
-    )
+    ):
+        return True
+    if ("pending" in low or "in progress" in low) and any(tok in low for tok in ("check", "status", "ci", "build")):
+        return True
+    return False
 
 
 def _is_transient_or_waiting_merge_error(merge_err: str | None) -> bool:
@@ -3220,7 +3394,7 @@ def _approve_and_merge_pr(
             )
         return False, False, None, "PR has merge conflicts (mergeStateStatus=DIRTY)"
 
-    is_issue_branch = pr_meta.get("isCrossRepository") is not True and bool(
+    is_issue_branch = pr_meta.get("isCrossRepository") is False and bool(
         re.fullmatch(r"fix/dependabot-issue-\d+", str(pr_meta.get("headRefName", "") or ""))
     )
     if ci_verified:
@@ -3251,7 +3425,7 @@ def _approve_and_merge_pr(
     approved = False
     approval_note: str | None = None
 
-    if author_login in _SELF_BOT_LOGINS:
+    if author_login.lower() in _SELF_BOT_LOGINS or author_login.lower() == "github-actions":
         approval_note = "Self-opened automation PR; posted verification audit comment instead of self-approval."
         rc_c, _, err_c = run_command(
             ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", f"{audit_body}\n\n> {approval_note}"],
@@ -3663,8 +3837,13 @@ def _verify_pr_against_base(
         if explicit_base_sha:
             base_target = validate_git_ref(explicit_base_sha)
             rc_has, _, _ = run_command(["git", "cat-file", "-e", f"{base_target}^{{commit}}"], cwd=repo_dir)
-            if not fetched_ok and rc_has != 0:
-                return None, None, None, None, f"Could not fetch base branch {base_ref} (explicit base unavailable)"
+            if rc_has != 0:
+                reason = (
+                    f"Explicit base commit {base_target[:12]} unavailable locally"
+                    if fetched_ok
+                    else f"Could not fetch base branch {base_ref} (explicit base unavailable)"
+                )
+                return None, None, None, None, reason
         else:
             if not fetched_ok:
                 return None, None, None, None, f"Could not fetch base branch {base_ref}"
@@ -4559,7 +4738,9 @@ def _is_trusted_candidate_pr_for_issue(
     repo: str = "",
 ) -> bool:
     author = pr.get("author")
-    login = author.get("login") if isinstance(author, Mapping) else None
+    if not isinstance(author, Mapping):
+        return False
+    login = str(author.get("login", "") or "").lower()
     if pr.get("isDraft") is True:
         return False
     if login in _TRUSTED_BOT_LOGINS:
@@ -4573,9 +4754,16 @@ def _is_trusted_candidate_pr_for_issue(
             owner_login = str(owner_obj.get("login", "") or "")
             if owner_login and owner_login.lower() != expected_owner:
                 return False
-    if login not in _SELF_BOT_LOGINS:
-        return False
-    return True
+    if login in _SELF_BOT_LOGINS or login == "github-actions":
+        return True
+    is_bot = (
+        author.get("is_bot") is True
+        or str(author.get("type", "") or "") == "Bot"
+        or str(author.get("__typename", "") or "") == "Bot"
+    )
+    if is_bot and str(pr.get("headRefName", "") or "") == f"fix/dependabot-issue-{issue_number}":
+        return True
+    return False
 
 
 def _strip_details_blocks(text: str) -> str:
@@ -4624,7 +4812,6 @@ def _find_matching_dependabot_pr(
     pkg_re = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(pkg_lower)}(?![A-Za-z0-9_.-])") if pkg_lower else None
     expected_branch = f"fix/dependabot-issue-{issue_number}"
 
-    branch_open: Mapping[str, object] | None = None
     branch_merged: Mapping[str, object] | None = None
     ref_open: Mapping[str, object] | None = None
     ref_merged: Mapping[str, object] | None = None
@@ -4672,7 +4859,7 @@ def _find_matching_dependabot_pr(
             elif state == "OPEN" and pkg_open is None:
                 pkg_open = pr
 
-    return branch_open or branch_merged or ref_open or ref_merged or pkg_open or pkg_merged
+    return branch_merged or ref_open or ref_merged or pkg_open or pkg_merged
 
 
 def _resolve_github_action_commit_sha(pkg: str, target: str, *, gh_env: Mapping[str, str]) -> str:
@@ -4733,9 +4920,9 @@ def _resolve_github_action_commit_sha(pkg: str, target: str, *, gh_env: Mapping[
 
 def _is_prerelease_version(raw: str) -> bool:
     cleaned = raw.strip().lstrip("vV=<>~^!").split("+", 1)[0]
-    if re.search(r"-(?:alpha|beta|rc|pre|dev|preview|canary|nightly|[a-z]+\d*)", cleaned, re.IGNORECASE):
+    if re.search(r"-(?:\d+|alpha|beta|rc|pre|dev|preview|canary|nightly|[a-z]+\d*)", cleaned, re.IGNORECASE):
         return True
-    if re.search(r"\d(?:\.?)(?:a|b|rc|dev|alpha|beta)\d*$", cleaned, re.IGNORECASE):
+    if re.search(r"\d\.?(?:alpha|beta|rc|pre|preview|dev|a|b)\d*(?:$|\.)", cleaned, re.IGNORECASE):
         return True
     return False
 
@@ -4906,12 +5093,15 @@ def _rewrite_pyproject_pip_requirement(
             target_compact = re.sub(r"\s+", "", target)
             target_floor_m = re.search(r">=\s*([0-9A-Za-z._-]+)", target)
             target_upper_m = re.search(r"(?<!<)<(?!=)\s*([0-9A-Za-z._-]+)", target)
+            target_le_m = re.search(r"<=\s*([0-9A-Za-z._-]+)", target)
             target_floor_raw = target_floor_m.group(1) if target_floor_m else ""
             target_floor_ver = _parse_semver_tuple(target_floor_raw) if target_floor_raw else None
             target_upper_raw = target_upper_m.group(1) if target_upper_m else ""
             target_upper_ver = _parse_semver_tuple(target_upper_raw) if target_upper_raw else None
+            target_le_raw = target_le_m.group(1) if target_le_m else ""
+            target_le_ver = _parse_semver_tuple(target_le_raw) if target_le_raw else None
 
-            if is_runtime and "<" in target:
+            if is_runtime and ("<" in target or upper_raw):
                 if target_floor_m is None:
                     return match.group(0)
                 keep_floor = (
@@ -4933,6 +5123,22 @@ def _rewrite_pyproject_pip_requirement(
                     return f"{prefix}>={floor_raw},<{target_upper_raw}{suffix}"
                 return f"{prefix}{target_compact}{suffix}"
 
+            if not is_runtime and target_floor_m is not None and target_le_m is not None and target_upper_m is None:
+                keep_floor = (
+                    floor_raw if _ver_ge(floor_raw, floor_ver, target_floor_raw, target_floor_ver) else target_floor_raw
+                )
+                keep_floor_ver = _parse_semver_tuple(keep_floor)
+                if target_le_ver is not None and keep_floor_ver is not None and keep_floor_ver <= target_le_ver:
+                    if (
+                        upper_ver is not None
+                        and upper_ver <= target_le_ver
+                        and _ver_ge(floor_raw, floor_ver, target_floor_raw, target_floor_ver)
+                    ):
+                        satisfied_count += 1
+                        return match.group(0)
+                    return f"{prefix}>={keep_floor},<={target_le_raw}{suffix}"
+                return match.group(0)
+
             if spec_compact == target_compact:
                 satisfied_count += 1
                 return match.group(0)
@@ -4942,9 +5148,16 @@ def _rewrite_pyproject_pip_requirement(
                     return match.group(0)
                 if floor_m is not None and target_upper_m is not None:
                     return f"{prefix}>={floor_raw},<{target_upper_raw}{suffix}"
-            # Preserve deliberate existing upper bound when target omits or lowers it.
-            if floor_m is not None and target_floor_m is not None and upper_raw:
-                if target_upper_ver is None or (upper_ver is not None and upper_ver > target_upper_ver):
+            # Preserve deliberate existing upper bound only when strictly above the target floor.
+            if (
+                floor_m is not None
+                and target_floor_m is not None
+                and upper_raw
+                and target_floor_ver is not None
+                and upper_ver is not None
+                and target_floor_ver < upper_ver
+            ):
+                if target_upper_ver is None or upper_ver > target_upper_ver:
                     return f"{prefix}>={target_floor_raw},<{upper_raw}{suffix}"
             return f"{prefix}{target_compact}{suffix}"
 
@@ -5476,7 +5689,7 @@ def _evaluate_and_resolve_single_issue(
             )
 
         is_self_branch = (
-            str(matched_pr.get("headRefName", "")) == branch_name and matched_pr.get("isCrossRepository") is not True
+            str(matched_pr.get("headRefName", "")) == branch_name and matched_pr.get("isCrossRepository") is False
         )
         merge_state = str(matched_pr.get("mergeStateStatus", "")).upper()
         if is_self_branch and merge_state == "DIRTY":
@@ -5841,7 +6054,6 @@ def _evaluate_and_resolve_single_issue(
                                     "dirty",
                                     "conflict",
                                     "not mergeable",
-                                    "base branch was modified",
                                     "out of date",
                                     "behind",
                                 )
@@ -5919,7 +6131,7 @@ def _evaluate_and_resolve_single_issue(
                                 timeout=30.0,
                             )
                             if rc_wf == 0:
-                                run_command(
+                                rc_disp, _, err_disp = run_command(
                                     [
                                         "gh",
                                         "issue",
@@ -5932,6 +6144,12 @@ def _evaluate_and_resolve_single_issue(
                                     ],
                                     env=gh_env,
                                 )
+                                if rc_disp != 0:
+                                    print(
+                                        f"::warning::Failed to post ci-dispatch marker on issue #{issue_number}: "
+                                        f"{err_disp}",
+                                        file=sys.stderr,
+                                    )
                     eff_head = str(effective_pr.get("headRefOid", "") or "")
                     if (
                         "autoMergeRequest" in effective_pr
@@ -6219,7 +6437,12 @@ def _evaluate_and_resolve_single_issue(
             if rc_push != 0:
                 low_push = err_push.lower()
                 touches_wf = update.ecosystem == "github-actions" or _touches_workflow_paths(changed_files)
-                if touches_wf and ("workflow" in low_push or "refusing to allow" in low_push or "http 403" in low_push):
+                if touches_wf and (
+                    "workflow" in low_push
+                    or "refusing to allow" in low_push
+                    or "http 403" in low_push
+                    or "returned error: 403" in low_push
+                ):
                     push_msg = (
                         "GitHub Actions token lacks `workflows` permission to push `.github/workflows/` changes "
                         "for this issue; maintainer update or `DEPENDABOT_APP_ID` secret required."
@@ -6408,7 +6631,7 @@ def _evaluate_and_resolve_single_issue(
             )
         if created_head_oid:
             dispatch_marker = _issue_blocked_marker(created_head_oid, reason_tag="ci-dispatch")
-            run_command(
+            rc_disp, _, err_disp = run_command(
                 [
                     "gh",
                     "issue",
@@ -6421,6 +6644,11 @@ def _evaluate_and_resolve_single_issue(
                 ],
                 env=gh_env,
             )
+            if rc_disp != 0:
+                print(
+                    f"::warning::Failed to post ci-dispatch marker on issue #{issue_number}: {err_disp}",
+                    file=sys.stderr,
+                )
 
     with merge_lock:
         created_meta: object = {}
@@ -6482,15 +6710,16 @@ def _evaluate_and_resolve_single_issue(
                 details={"created_pr": created_pr_num, "approval_note": approval_note, "auto_merge": True},
             )
         if not merged:
-            _post_issue_block(
-                repo,
-                issue_number,
-                f"Opened verified PR #{created_pr_num}; awaiting CI checks / maintainer merge: {merge_err}",
-                gh_env=gh_env,
-                add_label=False,
-                marker=_issue_blocked_marker(base_sha if fetched_ok else "", reason_tag="merge-pending"),
-            )
             is_transient_or_wait = _is_transient_or_waiting_merge_error(merge_err)
+            if not is_transient_or_wait:
+                _post_issue_block(
+                    repo,
+                    issue_number,
+                    f"Opened verified PR #{created_pr_num}; awaiting CI checks / maintainer merge: {merge_err}",
+                    gh_env=gh_env,
+                    add_label=False,
+                    marker=_issue_blocked_marker(base_sha if fetched_ok else "", reason_tag="merge-pending"),
+                )
             return ResolutionResult(
                 kind="issue",
                 number=issue_number,
@@ -6644,13 +6873,14 @@ def _is_pr_already_blocked(pr: Mapping[str, object], *, base_sha: str) -> bool:
             return True
 
     if _has_blocked_label(pr):
-        if not markers:
+        non_transient_markers = [m for m in markers if m[1] != "transient"]
+        if not non_transient_markers:
             return True
         if not head_sha:
             return True
-        if any(m_head == head_sha and m_kind == "breaking" for m_head, m_kind, _ in markers):
+        if any(m_head == head_sha and m_kind == "breaking" for m_head, m_kind, _ in non_transient_markers):
             return True
-        if not base_sha and any(m_head == head_sha and m_kind == "base" for m_head, m_kind, _ in markers):
+        if not base_sha and any(m_head == head_sha and m_kind == "base" for m_head, m_kind, _ in non_transient_markers):
             return True
         return False
 
@@ -6841,11 +7071,16 @@ def _detect_breaking_in_pr_worktree(
         if expected_base_sha and expected_base_sha not in ("", "unknown"):
             base_target = validate_git_ref(expected_base_sha)
             rc_has, _, _ = run_command(["git", "cat-file", "-e", f"{base_target}^{{commit}}"], cwd=repo_dir)
-            if not fetched_ok and rc_has != 0:
+            if rc_has != 0:
+                reason = (
+                    f"Base commit {base_target[:12]} unavailable locally for breaking-change verification"
+                    if fetched_ok
+                    else f"Failed to fetch base branch {base_ref} for breaking-change verification"
+                )
                 return BreakingChangeReport(
                     has_breaking_changes=True,
                     confidence="high",
-                    reasons=(f"Failed to fetch base branch {base_ref} for breaking-change verification",),
+                    reasons=(reason,),
                     signals=("ai_review_inconclusive",),
                     ai_reviewed=False,
                     ai_model=None,
@@ -6923,6 +7158,18 @@ def _detect_breaking_in_pr_worktree(
                     confidence="high",
                     reasons=(f"git diff HEAD failed in breaking-change worktree: {err_diff}",),
                     signals=("ai_review_inconclusive",),
+                    ai_reviewed=False,
+                    ai_model=None,
+                )
+            if "diff --git " in wt_diff and not diff_files:
+                return BreakingChangeReport(
+                    has_breaking_changes=True,
+                    confidence="high",
+                    reasons=(
+                        f"Trial-merged diff violates ecosystem '{update.ecosystem}' containment: "
+                        "unable to enumerate changed files",
+                    ),
+                    signals=("containment_violation",),
                     ai_reviewed=False,
                     ai_model=None,
                 )
@@ -7094,10 +7341,12 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     breaking_report=breaking_report,
                 )
                 is_inconclusive_ai = "ai_review_inconclusive" in breaking_report.signals
+                is_merge_conflict = "merge_conflict" in breaking_report.signals
                 is_breaking_block = (
                     breaking_report.has_breaking_changes
                     and not loss_report.has_functional_loss
                     and not is_inconclusive_ai
+                    and not is_merge_conflict
                 )
                 marker = (
                     _blocked_marker(
@@ -7114,7 +7363,7 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                         pr_number,
                         comment,
                         gh_env=gh_env,
-                        add_label=(not is_inconclusive_ai),
+                        add_label=(not is_inconclusive_ai and not is_merge_conflict),
                         marker=marker,
                         existing_comments=existing_comments,
                     )
@@ -7506,8 +7755,14 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                     audit_comment = str(saved_details.get("audit_comment") or default_comment)
                                     if rebase_err_note and saved_details.get("audit_comment"):
                                         audit_comment = f"{audit_comment}\n\n- Rebase request failed{rebase_err_note}"
-                                    should_label = is_breaking or (
-                                        needs_rebase and any(rebase_mark in c for c in existing_comments)
+                                    saved_loss = saved_details.get("loss_report", {})
+                                    has_loss = isinstance(saved_loss, Mapping) and bool(
+                                        saved_loss.get("has_functional_loss", False)
+                                    )
+                                    should_label = (
+                                        is_breaking
+                                        or has_loss
+                                        or (needs_rebase and any(rebase_mark in c for c in existing_comments))
                                     )
                                     _post_pr_block(
                                         repo,
@@ -7578,7 +7833,8 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                         tree_ok = bool(
                             after_snap is not None
                             and (
-                                not meta_after_tree or not after_snap.tree_sha or after_snap.tree_sha == meta_after_tree
+                                not meta_after_tree
+                                or (bool(after_snap.tree_sha) and after_snap.tree_sha == meta_after_tree)
                             )
                         )
                         if (
@@ -7633,8 +7889,13 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                     )
                                     rc_eval = 1
                                 else:
+                                    raw_eval: object = None
                                     if out_json_path.is_file():
-                                        raw_eval = json.loads(out_json_path.read_text(encoding="utf-8"))
+                                        try:
+                                            raw_eval = json.loads(out_json_path.read_text(encoding="utf-8"))
+                                        except (OSError, json.JSONDecodeError):
+                                            raw_eval = None
+                                    if isinstance(raw_eval, Mapping):
                                         eval_res = ResolutionResult(
                                             kind="pr",
                                             number=pr_num,
@@ -7655,15 +7916,22 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                             approved=False,
                                             merged=False,
                                             closed=False,
-                                            summary=f"Fast-path evaluation produced no result JSON (exit={rc_eval})",
+                                            summary=f"Fast-path evaluation produced no valid JSON (exit={rc_eval})",
                                         )
-                            results.append(eval_res)
-                            if eval_res.merged:
-                                if after_snap.tree_sha and not after_snap.errors:
-                                    tree_cache[after_snap.tree_sha] = after_snap
-                                if idx + 1 < len(pr_numbers) and _pr_touches_bump_paths(pr_meta):
-                                    _, prev_merged_bump_sha = _fetch_base_ref(repo_dir, base_ref, gh_env=gh_env)
-                            handled = True
+                            if (
+                                eval_res.action == "blocked"
+                                and bool(eval_res.details.get("deferred"))
+                                and "base branch moved" in eval_res.summary.lower()
+                            ):
+                                handled = False
+                            else:
+                                results.append(eval_res)
+                                if eval_res.merged:
+                                    if after_snap.tree_sha and not after_snap.errors:
+                                        tree_cache[after_snap.tree_sha] = after_snap
+                                    if idx + 1 < len(pr_numbers) and _pr_touches_bump_paths(pr_meta):
+                                        _, prev_merged_bump_sha = _fetch_base_ref(repo_dir, base_ref, gh_env=gh_env)
+                                handled = True
 
         if not handled:
             if max_runtime > 0 and (time.monotonic() - started_at) > max_runtime:
