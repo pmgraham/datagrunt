@@ -173,6 +173,9 @@ jobs:
       )
     permissions:
       contents: read
+      pull-requests: read
+      issues: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -337,6 +340,7 @@ jobs:
           python3 scripts/dependabot_resolver.py resolve-pr "${args[@]}"
 
       - name: Upload PR verification snapshots
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-snapshots-${{ matrix.pr }}
@@ -458,6 +462,9 @@ jobs:
       statuses: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    concurrency:
+      group: dependabot-issue-${{ matrix.issue }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       max-parallel: 8
