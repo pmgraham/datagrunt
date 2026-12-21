@@ -562,7 +562,7 @@ def _load_antigravity_workflow_module() -> ModuleType:
     return module
 
 
-def test_auto_publish_site_pins_antigravity_sdk_for_gemini_4_hydrogen() -> None:
+def test_auto_publish_site_pins_antigravity_sdk_for_gemini_helium() -> None:
     wf = _load_workflow("auto-publish-site.yml")
     steps = _job_steps(wf, "generate-docs")
 
@@ -643,7 +643,7 @@ def _make_antigravity_stubs(
     return google_mod, antigravity_mod, hooks_mod, types_mod
 
 
-def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_antigravity_workflow_uses_gemini_helium(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict = {}
 
     class _StubAgent:
@@ -687,7 +687,7 @@ def test_antigravity_workflow_uses_gemini_4_hydrogen(tmp_path: Path, monkeypatch
         )
     )
 
-    assert captured["model"] == "gemini-4-hydrogen"
+    assert captured["model"] == "gemini-helium"
     assert Path(captured["app_data_dir"]).is_absolute()
     assert Path(captured["save_dir"]).is_absolute()
     policies = captured["policies"]
