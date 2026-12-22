@@ -199,7 +199,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump >/dev/null
+          python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump-only >/dev/null
           BASE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
           DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --skip-blocked --base-sha "$BASE_SHA" --with-baseline-hint)"
           echo "base_sha=$BASE_SHA"

@@ -1096,7 +1096,7 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
     approved_self, merged_self, note_self, err_self = dr._approve_and_merge_pr(
         "pmgraham/datagrunt",
         55,
-        {"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "CLEAN"},
+        {"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": "a" * 40},
         "audit",
         gh_env={},
     )
@@ -1114,7 +1114,7 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
     app_wf, merged_wf, _, err_wf = dr._approve_and_merge_pr(
         "pmgraham/datagrunt",
         56,
-        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN"},
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": "b" * 40},
         "audit",
         gh_env={},
         ecosystem="github-actions",
@@ -1135,12 +1135,12 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
     _, merged_behind, _, err_behind = dr._approve_and_merge_pr(
         "pmgraham/datagrunt",
         57,
-        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BEHIND"},
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "BEHIND", "headRefOid": "c" * 40},
         "audit",
         gh_env={},
     )
     assert merged_behind is False and err_behind is not None and "@dependabot rebase" in err_behind
-    assert any(c[:3] == ["gh", "pr", "comment"] and "@dependabot rebase" in c for c in behind_calls)
+    assert any(c[:3] == ["gh", "pr", "comment"] and any("@dependabot rebase" in arg for arg in c) for c in behind_calls)
 
 
 def test_find_matching_dependabot_pr_and_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2231,7 +2231,17 @@ def test_conflict_auto_rebase_skip_blocked_discover_and_issue_ci_automerge(
             if argv[1:3] == ["pr", "create"]:
                 return 0, "https://github.com/pmgraham/datagrunt/pull/600", ""
             if argv[1:3] == ["pr", "view"]:
-                return 0, json.dumps({"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "BLOCKED"}), ""
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "author": {"login": "github-actions[bot]"},
+                            "mergeStateStatus": "BLOCKED",
+                            "headRefOid": base_sha,
+                        }
+                    ),
+                    "",
+                )
             if argv[1:3] == ["pr", "checks"]:
                 return 0, "[]", ""
             if argv[1:3] == ["workflow", "run"]:
@@ -3179,6 +3189,11 @@ def test_deferred_and_behind_rebase_exempt_from_fail_on_blocked_and_escalate_rep
         return 0, "", ""
 
     monkeypatch.setattr(dr, "run_command", fake_behind_eval)
+    monkeypatch.setattr(
+        dr,
+        "_detect_breaking_in_pr_worktree",
+        lambda **_kw: dr.BreakingChangeReport(False, "high", (), (), False, None),
+    )
     rc_eval = dr.main(
         [
             "evaluate-pr",
@@ -3186,6 +3201,8 @@ def test_deferred_and_behind_rebase_exempt_from_fail_on_blocked_and_escalate_rep
             "pmgraham/datagrunt",
             "--pr",
             "58",
+            "--repo-dir",
+            str(tmp_path),
             "--before-snapshot",
             str(before_path),
             "--after-snapshot",
@@ -3238,6 +3255,8 @@ def test_deferred_and_behind_rebase_exempt_from_fail_on_blocked_and_escalate_rep
             "pmgraham/datagrunt",
             "--pr",
             "58",
+            "--repo-dir",
+            str(tmp_path),
             "--before-snapshot",
             str(before_path),
             "--after-snapshot",
@@ -4090,14 +4109,43 @@ def test_automerge_clean_status_fallback_and_already_merged_race(
     head_sha = "d" * 40
     base_sha = "e" * 40
 
-    # 1. Pending non-required check triggers --auto, which returns "Pull request is in clean status";
-    #    fallback plain squash-merge succeeds.
+    # 1a. Pending non-required check triggers --auto, which returns "Pull request is in clean status";
+    #     when re-checking PR checks still shows unverified/pending CI, do NOT squash-merge.
     monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (False, "Timed out waiting for CI checks: CodeQL"))
+    calls_clean_pending: list[list[str]] = []
+
+    def fake_clean_status_pending(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        calls_clean_pending.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 8, json.dumps([{"name": "CodeQL", "bucket": "pending"}]), ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            if "--auto" in argv:
+                return 1, "", "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)"
+            raise AssertionError("Must not fall through to unconditional squash-merge while CI is not passing")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_clean_status_pending)
+    app1a, merged1a, _note1a, err1a = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        801,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": head_sha, "comments": []},
+        "audit",
+        gh_env={},
+        allow_auto_merge=True,
+    )
+    assert app1a is True and merged1a is False and err1a is not None
+    assert "checks passed" in err1a.lower()
+    assert not any(c[:3] == ["gh", "pr", "merge"] and "--auto" not in c for c in calls_clean_pending)
+
+    # 1b. If re-check confirms CI gate actually passed in the meantime, fallback plain squash-merge succeeds.
     calls_clean: list[list[str]] = []
 
     def fake_clean_status_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
         calls_clean.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 0, json.dumps([{"name": "CI gate", "bucket": "pass"}]), ""
         if argv[:3] == ["gh", "pr", "merge"]:
             if "--auto" in argv:
                 return 1, "", "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)"
@@ -5375,7 +5423,8 @@ def test_edge_cases_issue_pr_refresh_mergeability_rebase_matching_and_py_drop(
     )
     res_905 = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [905], tmp_path, max_workers=1)[0]
     assert res_905.action == "blocked" and not res_905.details.get("rebased")
-    assert dr._is_blocking_attention_result(res_905) is True
+    assert res_905.details.get("deferred") is True
+    assert dr._is_blocking_attention_result(res_905) is False
 
     snap_dir = tmp_path / "snaps"
     snap_dir.mkdir()
@@ -5413,7 +5462,7 @@ def test_edge_cases_issue_pr_refresh_mergeability_rebase_matching_and_py_drop(
             "--fail-on-blocked",
         ]
     )
-    assert rc_merge_905 == 1
+    assert rc_merge_905 == 0
 
     # 4. Upstream <details> release notes and cross-ecosystem PRs must NOT falsely match issues
     nested_body = (
@@ -5613,7 +5662,17 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
     monkeypatch.setattr(dr, "run_command", fake_wf_perm_block)
     res_wf = dr.resolve_dependabot_prs_parallel("pmgraham/datagrunt", [77], tmp_path, max_workers=1)[0]
     assert res_wf.action == "blocked"
-    assert any(dr._blocked_marker(head_sha, breaking=True) in c for c in posted_comments)
+    assert any(dr._blocked_marker(head_sha, workflows_perm=True) in c for c in posted_comments)
+    wf_pr_blocked = {
+        "headRefOid": head_sha,
+        "labels": [],
+        "comments": [{"author": {"login": "github-actions[bot]"}, "body": c} for c in posted_comments],
+    }
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    assert dr._is_pr_already_blocked(wf_pr_blocked, base_sha=base_sha) is True
+    monkeypatch.setenv("DEPENDABOT_APP_TOKEN_ACTIVE", "true")
+    assert dr._is_pr_already_blocked(wf_pr_blocked, base_sha=base_sha) is False
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
 
     # _cmd_evaluate_pr defers on expected SHA mismatch
     before_path = tmp_path / "b.json"
@@ -5655,12 +5714,12 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
     # 6. _check_pillow_spec and _check_datagrunt_manifest_invariants ignore extras and env markers
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nrequires-python = ">=3.11"\n'
-        "dependencies = [\"Pillow[webp]>=13.0.0; python_version < '3.15'\", "
-        "\"duckdb>=1.5.0; python_version < '3.15'\"]\n",
+        "dependencies = [\"Pillow[webp]>=13.0.0; python_version < '3.16'\", "
+        "\"duckdb>=1.5.0; python_version < '3.16'\"]\n",
         encoding="utf-8",
     )
     mf_fail, _ = dr._check_datagrunt_manifest_invariants(
-        tmp_path, "    \"Pillow[webp]>=13.0.0; python_version < '3.15'\",\n", "pip"
+        tmp_path, "    \"Pillow[webp]>=13.0.0; python_version < '3.16'\",\n", "pip"
     )
     assert mf_fail == []
     bad_fail, _ = dr._check_datagrunt_manifest_invariants(tmp_path, '    "Pillow[webp]>=12.0.0",\n', "pip")
@@ -6255,13 +6314,16 @@ def test_issue_579_review_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         'python_full_version != "3.11.7"',
         'python_full_version == "3.11.0"',
         'python_version >= "3.11" == "false"',
+        "python_version < '3.15'",
+        'python_version != "3.11.0"',
+        'python_full_version <= "3.14.5"',
     ):
         assert dr._env_marker_excludes_py311(bad_marker) is True, bad_marker
 
     for good_marker in (
-        "python_version < '3.15'",
+        "python_version < '3.16'",
         'python_version == "3.11" or python_version >= "3.12"',
-        '(python_version >= "3.11" and python_version < "3.15")',
+        '(python_version >= "3.11" and python_version < "3.16")',
     ):
         assert dr._env_marker_excludes_py311(good_marker) is False, good_marker
 
@@ -6445,3 +6507,472 @@ def test_issue_579_review_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
     assert dr._is_pending_checks_merge_error("Required status checks were unsuccessful") is False
     assert dr._is_pending_checks_merge_error("review is pending") is False
     assert dr._is_pending_checks_merge_error("checks are pending") is True
+
+
+def test_issue_585_merge_safety_secrets_markers_and_updaters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    base_sha = "1" * 40
+    new_base = "2" * 40
+    head_sha = "3" * 40
+
+    # 1. Fail closed on missing/invalid headRefOid in _approve_and_merge_pr
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (True, "All passing"))
+    _, merged_bad, _, err_bad = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        10,
+        {"author": {"login": "dependabot[bot]"}, "headRefOid": ""},
+        "audit",
+        gh_env={},
+    )
+    assert merged_bad is False and err_bad is not None and "40-char headRefOid" in err_bad
+
+    # 2. _query_pr_checks fails closed when rc==1 has only passing buckets
+    monkeypatch.setattr(
+        dr,
+        "run_command",
+        lambda *a, **kw: (1, json.dumps([{"name": "CI gate", "bucket": "pass"}]), ""),
+    )
+    st_rc1, _, _ = dr._query_pr_checks("pmgraham/datagrunt", 11, gh_env={})
+    assert st_rc1 == "fail"
+
+    # 3. Error classifiers
+    for msg in (
+        "Required status check 'x' is in error state",
+        "Required status check has not succeeded",
+        "Check concluded stale",
+        "Check action_required",
+        "Check startup_failure",
+        "Check skipped",
+        "Check neutral",
+    ):
+        assert dr._is_pending_checks_merge_error(msg) is False, msg
+    assert dr._is_transient_or_waiting_merge_error("Command timed out after 60.0s") is True
+    assert dr._is_transient_or_waiting_merge_error("Temporary failure in name resolution") is True
+
+    # 4. Allowlist exec env scrubbing drops unlisted secrets and workflow-command paths
+    for secret_key in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "PYPI_API_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "UV_PUBLISH_TOKEN",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_OUTPUT",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+        "DEPENDABOT_APP_ID",
+        "SSH_AUTH_SOCK",
+    ):
+        monkeypatch.setenv(secret_key, "leak-me")
+    monkeypatch.setenv("CARGO_TERM_COLOR", "always")
+    monkeypatch.setenv("CARGO_REGISTRY_DEFAULT", "crates-io")
+    exec_env = dr._build_scrubbed_exec_env()
+    for secret_key in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "PYPI_API_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "UV_PUBLISH_TOKEN",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_OUTPUT",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+        "DEPENDABOT_APP_ID",
+        "SSH_AUTH_SOCK",
+    ):
+        assert secret_key not in exec_env, secret_key
+    assert exec_env.get("CARGO_TERM_COLOR") == "always"
+    assert "PATH" in exec_env
+
+    # 5. Strict snapshot booleans and full 3-suite baseline requirement
+    bad_snap_dict = _make_snapshot(dr, label="before", commit_sha=base_sha).to_dict()
+    bad_snap_dict["ruff_ok"] = "false"
+    with pytest.raises(ValueError, match="boolean"):
+        dr.VerificationSnapshot.from_dict(bad_snap_dict)
+
+    good_after = _make_snapshot(dr, label="after", commit_sha=base_sha)
+    rust_only_before = dr.VerificationSnapshot(
+        label="before",
+        commit_sha=base_sha,
+        cargo_clippy_ok=True,
+        cargo_fmt_ok=True,
+        rust_tests_passed=("test_a",),
+        rust_tests_failed=(),
+        rust_tests_skipped=(),
+        py_rust_tests_passed=(),
+        py_rust_tests_failed=(),
+        py_rust_tests_skipped=(),
+        py_fallback_tests_passed=(),
+        py_fallback_tests_failed=(),
+        py_fallback_tests_skipped=(),
+        ruff_ok=True,
+        mypy_ok=True,
+        smoke_ok=True,
+        errors=(),
+    )
+    assert dr.compare_before_after_snapshots(rust_only_before, good_after).has_functional_loss is True
+
+    # 6. pytest verbose spaces in param IDs and unnamed JUnit XML failures
+    pv_out = (
+        "tests/test_csv.py::test_delim[comma separator] PASSED [ 10%]\n"
+        "[gw0] [ 20%] PASSED tests/test_csv.py::test_delim[tab separator]\n"
+        "FAILED tests/test_csv.py::test_delim[pipe separator] - AssertionError\n"
+    )
+    pv_pass, pv_fail, _ = dr.parse_pytest_verbose(pv_out)
+    assert "tests/test_csv.py::test_delim[comma separator]" in pv_pass
+    assert "tests/test_csv.py::test_delim[tab separator]" in pv_pass
+    assert "tests/test_csv.py::test_delim[pipe separator]" in pv_fail
+
+    xml_path = tmp_path / "junit.xml"
+    xml_path.write_text(
+        '<testsuite><testcase classname="suite" name=""><failure message="boom"/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    _, x_fail, _ = dr.parse_pytest_junitxml(xml_path)
+    assert x_fail == ("suite::<unnamed>",)
+
+    # 7. Workflow YAML duplicate keys, traversal in remote slug, symlink guard, and run-block false-positive fix
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    dup_wf = wf_dir / "dup.yml"
+    dup_wf.write_text(
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+        f'      - {{ "uses": "evil/act@main", "uses": "actions/checkout@{base_sha}" }}\n',
+        encoding="utf-8",
+    )
+    dup_fails, _ = dr._check_workflow_files(
+        tmp_path, "diff --git a/.github/workflows/dup.yml b/.github/workflows/dup.yml\n"
+    )
+    assert any("duplicate key" in f.lower() for f in dup_fails)
+
+    run_wf = wf_dir / "echo.yml"
+    run_wf.write_text(
+        f"on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+        f"      - uses: actions/checkout@{base_sha}\n"
+        f"      - run: |\n          cat <<'EOF'\n          uses: foo/bar@v1\n          EOF\n",
+        encoding="utf-8",
+    )
+    run_fails, _ = dr._check_workflow_files(
+        tmp_path,
+        "diff --git a/.github/workflows/echo.yml b/.github/workflows/echo.yml\n+          uses: foo/bar@v1\n",
+    )
+    assert run_fails == []
+
+    trav_fails: list[str] = []
+    trav_sigs: list[str] = []
+    dr._validate_uses_ref(f"actions/../../evil/act@{base_sha}", "wf.yml", trav_fails, trav_sigs)
+    assert trav_fails
+
+    sym_wf = wf_dir / "sym.yml"
+    sym_wf.symlink_to(run_wf)
+    sym_fails, _ = dr._check_workflow_files(
+        tmp_path, "diff --git a/.github/workflows/sym.yml b/.github/workflows/sym.yml\n"
+    )
+    assert any("symlink" in f.lower() for f in sym_fails)
+
+    # 8. tomllib requires-python, Python regex improvements, prose false-positive fix, and abi3 non-list fail-closed
+    (tmp_path / "pyproject.toml").write_text(
+        '# requires-python = ">=3.14"\n[project]\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+    assert dr._read_repo_python_min_version(tmp_path) == (3, 11, 0)
+    upd_pip = dr.DependencyUpdate("demo", "1.0.0", "2.0.0", "pip", "minor")
+    assert dr.detect_breaking_changes(upd_pip, "Requires Python >=3.10, !=3.11", "", tmp_path).has_breaking_changes
+    assert dr.detect_breaking_changes(upd_pip, "requires-python = '<3.12'", "", tmp_path).has_breaking_changes
+    assert dr.detect_breaking_changes(upd_pip, "Support for Python 3.11 was dropped", "", tmp_path).has_breaking_changes
+    assert dr.detect_breaking_changes(upd_pip, "Fix crash on Python >=3.12", "", tmp_path).has_breaking_changes is False
+    assert (
+        dr.detect_breaking_changes(
+            upd_pip, "No  breaking changes. 0 breaking changes.", "", tmp_path
+        ).has_breaking_changes
+        is False
+    )
+
+    py_cargo_dir = tmp_path / "rust" / "datagrunt-python"
+    py_cargo_dir.mkdir(parents=True)
+    (py_cargo_dir / "Cargo.toml").write_text('[dependencies]\npyo3 = { version = "0.30", features = "abi3-py311" }\n')
+    mf_fails, mf_sigs = dr._check_datagrunt_manifest_invariants(tmp_path, "", "cargo")
+    assert "abi3_py311_missing" in mf_sigs and mf_fails
+
+    # 9. PEP 440 c alias, file:// URI decoding, JSON verdict hardening, and body excerpt merging
+    assert dr._is_prerelease_version("13.0.0c1") is True
+    assert dr._is_allowed_read_path({"AbsolutePath": f"file://{tmp_path.resolve()}/%2eenv"}, repo_dir=tmp_path) is False
+    assert (
+        dr._extract_json_verdict('{"has_breaking_changes": true, "has_breaking_changes": false, "confidence": "high"}')
+        is None
+    )
+    assert (
+        dr._extract_json_verdict(
+            '```json\n{"has_breaking_changes": true, "confidence": "high",}\n```\n'
+            '{"has_breaking_changes": false, "confidence": "high"}'
+        )
+        is None
+    )
+    assert (
+        dr._extract_json_verdict(
+            '{"has_breaking_changes": false, "confidence": "low"}\n'
+            '```json\n{"has_breaking_changes": false, "confidence": "high"}\n```'
+        )
+        is None
+    )
+    long_body = ("a" * 6200) + ("breaking change minor note\n" * 60) + "BREAKING CHANGE: drops Python 3.11\n"
+    excerpt = dr._prepare_ai_body_excerpt(long_body)
+    assert "drops Python 3.11" in excerpt
+
+    # 10. Ecosystem inference avoids 'actions/' URL false positive
+    assert (
+        dr._infer_ecosystem_from_files(
+            [],
+            "Bump pillow from 13.0.0 to 13.1.0",
+            "See https://github.com/python-pillow/Pillow/actions/runs/12345",
+            repo_dir=tmp_path,
+        )
+        == "pip"
+    )
+
+    # 11. Cargo & pip updaters version precision, strict >, <= and != preservation
+    rust_dir = tmp_path / "rust"
+    (rust_dir / "Cargo.lock").write_text(
+        '[[package]]\nname = "foo"\nversion = "1.2.3-alpha.1"\n',
+        encoding="utf-8",
+    )
+    assert dr._cargo_lock_satisfies_version(rust_dir, "foo", "1.2.3-beta.1") is False
+
+    (rust_dir / "Cargo.lock").write_text(
+        '[[package]]\nname = "bar"\nversion = "0.9.0"\n\n[[package]]\nname = "bar"\nversion = "1.5.0"\n',
+        encoding="utf-8",
+    )
+    assert dr._cargo_lock_satisfies_version(rust_dir, "bar", "1.5.0") is False
+
+    toml_post = '[project.optional-dependencies]\ndev = ["demo>=1.2.3"]\n'
+    _, _, sat_post = dr._rewrite_pyproject_pip_requirement(toml_post, "demo", "1.2.3.post1")
+    assert sat_post is False
+    out_gt, _, sat_gt = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["demo>=1.5"]\n', "demo", ">1.5"
+    )
+    assert sat_gt is False and '">1.5"' in out_gt or "demo>1.5" in out_gt
+    out_le_ne, _, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["demo>=1.0,<=1.5,!=1.1"]\n', "demo", "1.2"
+    )
+    assert "<=1.5" in out_le_ne and "!=1.1" in out_le_ne
+
+    # 12. Issue PR match prefers OPEN over older branch_merged and rejects unknown-ecosystem pkg_merged
+    open_ref_pr = {
+        "number": 202,
+        "title": "Fix #77",
+        "body": "Fixes #77",
+        "author": {"login": "github-actions[bot]"},
+        "state": "OPEN",
+        "headRefName": "fix/other-77",
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "isDraft": False,
+        "files": [],
+    }
+    old_merged_branch_pr = {
+        "number": 201,
+        "title": "Old fix",
+        "body": "",
+        "author": {"login": "github-actions[bot]"},
+        "state": "MERGED",
+        "headRefName": "fix/dependabot-issue-77",
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "isDraft": False,
+        "files": [],
+    }
+    matched = dr._find_matching_dependabot_pr(
+        77,
+        dr.DependencyUpdate("demo", "1.0.0", "1.1.0", "pip", "minor"),
+        [old_merged_branch_pr, open_ref_pr],
+        repo="pmgraham/datagrunt",
+    )
+    assert matched is not None and matched["number"] == 202
+    assert (
+        dr._find_matching_dependabot_pr(
+            78,
+            dr.DependencyUpdate("demo", "1.0.0", "1.1.0", "unknown", "minor"),
+            [
+                {
+                    "number": 203,
+                    "title": "Bump demo from 1.0.0 to 1.1.0",
+                    "body": "",
+                    "author": {"login": "dependabot[bot]"},
+                    "state": "MERGED",
+                    "headRefName": "dependabot/cargo/demo-1.1.0",
+                    "isCrossRepository": False,
+                    "headRepositoryOwner": {"login": "pmgraham"},
+                    "isDraft": False,
+                    "files": [{"path": "rust/Cargo.lock"}],
+                }
+            ],
+            repo="pmgraham/datagrunt",
+        )
+        is None
+    )
+
+    # 13. _is_issue_already_blocked unblocks stale base= and workflows-push when app token activates
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda *a, **kw: [
+            [
+                {
+                    "author": {"login": "github-actions[bot]"},
+                    "body": dr._issue_blocked_marker(base_sha, reason_tag="blocked"),
+                }
+            ]
+        ],
+    )
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 42, base_sha=base_sha, gh_env={}) is True
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 42, base_sha=new_base, gh_env={}) is False
+
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda *a, **kw: [
+            [
+                {
+                    "author": {"login": "github-actions[bot]"},
+                    "body": dr._issue_blocked_marker(base_sha, reason_tag="workflows-push"),
+                }
+            ]
+        ],
+    )
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 42, base_sha=new_base, gh_env={}) is True
+    monkeypatch.setenv("DEPENDABOT_APP_TOKEN_ACTIVE", "true")
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 42, base_sha=new_base, gh_env={}) is False
+    monkeypatch.delenv("DEPENDABOT_APP_TOKEN_ACTIVE", raising=False)
+
+    # 14. evaluate-pr --approve-and-merge fails closed without --repo-dir
+    b_path = tmp_path / "b585.json"
+    a_path = tmp_path / "a585.json"
+    o_path = tmp_path / "o585.json"
+    b_path.write_text(json.dumps(_make_snapshot(dr, label="before", commit_sha=base_sha).to_dict()))
+    a_path.write_text(json.dumps(_make_snapshot(dr, label="after", commit_sha=base_sha).to_dict()))
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda *a, **kw: {
+            "number": 88,
+            "title": "chore(deps): bump libc from 0.2.186 to 0.2.191 in /rust",
+            "body": "Patch",
+            "author": {"login": "dependabot[bot]"},
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "baseRefName": "main",
+            "headRefName": "dependabot/cargo/rust/libc-0.2.191",
+            "headRefOid": head_sha,
+            "mergeStateStatus": "CLEAN",
+            "files": [{"path": "rust/Cargo.lock"}],
+            "labels": [],
+            "comments": [],
+            "state": "OPEN",
+        },
+    )
+    rc_no_dir = dr.main(
+        [
+            "evaluate-pr",
+            "--repo",
+            "pmgraham/datagrunt",
+            "--pr",
+            "88",
+            "--before-snapshot",
+            str(b_path),
+            "--after-snapshot",
+            str(a_path),
+            "--approve-and-merge",
+            "--out-json",
+            str(o_path),
+        ]
+    )
+    assert rc_no_dir == 1
+    assert "without --repo-dir" in json.loads(o_path.read_text())["summary"]
+
+    # 15. _emit_attention_report emits ::error:: for error items even when fail_on_blocked=False
+    summary_file = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    err_rc = dr._emit_attention_report(
+        [dr.ResolutionResult("pr", 99, "error", False, False, False, "boom", {})],
+        fail_on_blocked=False,
+    )
+    assert err_rc == 1
+    assert "::error::PR #99 (error): boom" in capsys.readouterr().err
+    assert "PR #99" in summary_file.read_text(encoding="utf-8")
+
+    # 16. discover --wait-for-bump-only does not call discover_open_dependabot
+    monkeypatch.setattr(dr, "_wait_for_bump_version_settle", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        dr,
+        "discover_open_dependabot",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not scan PRs/issues in wait-only mode")),
+    )
+    assert dr.main(["discover", "--repo", "pmgraham/datagrunt", "--wait-for-bump-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["settled"] is True
+
+    # 17. _discover_needs_baseline ignores untrusted/draft PRs on issue branch
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda *a, **kw: [
+            {
+                "number": 500,
+                "author": {"login": "external-user"},
+                "state": "OPEN",
+                "headRefName": "fix/dependabot-issue-77",
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
+                "mergeStateStatus": "CLEAN",
+            }
+        ],
+    )
+    assert dr._discover_needs_baseline("pmgraham/datagrunt", {"prs": [], "issues": [77]}, gh_env={}) is True
+
+    # 18. _recover_concurrent_branch_pr blocks untrusted open PR and skips --auto on blocked PR
+    monkeypatch.setattr(
+        dr,
+        "_find_branch_pr",
+        lambda *a, **kw: {
+            "number": 501,
+            "author": {"login": "external-user"},
+            "state": "OPEN",
+            "headRefName": "fix/dependabot-issue-77",
+            "headRefOid": head_sha,
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "labels": [],
+            "autoMergeRequest": None,
+        },
+    )
+    rec_untrusted = dr._recover_concurrent_branch_pr("pmgraham/datagrunt", 77, "fix/dependabot-issue-77", gh_env={})
+    assert rec_untrusted is not None and rec_untrusted.action == "blocked"
+
+    rec_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        dr,
+        "_find_branch_pr",
+        lambda *a, **kw: {
+            "number": 502,
+            "author": {"login": "github-actions[bot]"},
+            "state": "OPEN",
+            "headRefName": "fix/dependabot-issue-77",
+            "headRefOid": head_sha,
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
+            "labels": [{"name": "blocked"}],
+            "autoMergeRequest": None,
+        },
+    )
+    monkeypatch.setattr(dr, "run_command", lambda cmd, **_kw: rec_calls.append(list(cmd)) or (0, "", ""))
+    rec_blocked = dr._recover_concurrent_branch_pr("pmgraham/datagrunt", 77, "fix/dependabot-issue-77", gh_env={})
+    assert rec_blocked is not None and rec_blocked.action == "linked"
+    assert rec_calls == []
