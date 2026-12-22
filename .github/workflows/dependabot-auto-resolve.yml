@@ -193,14 +193,37 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check optional Dependabot App secrets
+        id: app-secret-check
+        env:
+          HAS_APP_ID: ${{ secrets.DEPENDABOT_APP_ID != '' }}
+          HAS_APP_KEY: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" = "true" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Discover open Dependabot items
         id: discover
         env:
           GH_TOKEN: ${{ github.token }}
+          DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
         run: |
           set -euo pipefail
           python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump-only >/dev/null
-          BASE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          BASE_SHA=""
+          for attempt in 1 2 3; do
+            if BASE_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" && [ -n "$BASE_SHA" ]; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep "$attempt"
+          done
           DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --skip-blocked --base-sha "$BASE_SHA" --with-baseline-hint)"
           echo "base_sha=$BASE_SHA"
           echo "$DISCOVER_JSON"
@@ -424,6 +447,7 @@ jobs:
       - name: Sequentially merge verified Dependabot PRs
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PRS_JSON: ${{ needs.discover.outputs.prs }}
           INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}

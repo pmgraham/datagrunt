@@ -6976,3 +6976,202 @@ def test_issue_585_merge_safety_secrets_markers_and_updaters(
     rec_blocked = dr._recover_concurrent_branch_pr("pmgraham/datagrunt", 77, "fix/dependabot-issue-77", gh_env={})
     assert rec_blocked is not None and rec_blocked.action == "linked"
     assert rec_calls == []
+
+
+def test_issue_589_gh_readonly_retry_and_app_token_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dr = _load_resolver_module()
+    sleeps: list[float] = []
+    monkeypatch.setattr(dr.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    # 1. _gh_json retries transient HTTP 503 and succeeds on attempt 2.
+    calls_503 = 0
+
+    def fake_503(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal calls_503
+        calls_503 += 1
+        if calls_503 == 1:
+            return (
+                1,
+                "",
+                "gh: No server is currently available to service your request. (HTTP 503)",
+            )
+        return 0, '{"ok": true}', ""
+
+    monkeypatch.setattr(dr, "run_command", fake_503)
+    assert dr._gh_json(["api", "--paginate", "--slurp", "repos/pmgraham/datagrunt/issues?state=open"]) == {"ok": True}
+    assert calls_503 == 2
+    assert sleeps == [1.0]
+
+    # 2. _gh_json never retries mutating gh api calls (-X POST, -f, --raw-field, etc.).
+    for mut_args in (
+        ["api", "-X", "POST", "repos/pmgraham/datagrunt/issues/1/comments"],
+        ["api", "-XPOST", "repos/pmgraham/datagrunt/issues/1/comments"],
+        ["api", "--method=PATCH", "repos/pmgraham/datagrunt/issues/1"],
+        ["api", "-f", "body=hi", "repos/pmgraham/datagrunt/issues/1/comments"],
+        ["api", "--raw-field=body=hi", "repos/pmgraham/datagrunt/issues/1/comments"],
+        ["api", "--input", "payload.json", "repos/pmgraham/datagrunt/issues/1"],
+        ["pr", "comment", "1", "--body", "hi"],
+    ):
+        assert dr._is_retryable_gh_readonly_args(mut_args) is False
+    assert dr._is_retryable_gh_readonly_args(["api", "-X", "GET", "repos/pmgraham/datagrunt/issues"]) is True
+    assert dr._is_retryable_gh_readonly_args(["pr", "diff", "12", "--repo", "pmgraham/datagrunt"]) is True
+
+    calls_mut = 0
+    sleeps.clear()
+
+    def fake_mut_503(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal calls_mut
+        calls_mut += 1
+        return 1, "", "HTTP 503 Service Unavailable"
+
+    monkeypatch.setattr(dr, "run_command", fake_mut_503)
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        dr._gh_json(["api", "-X", "POST", "repos/pmgraham/datagrunt/issues/1/comments"])
+    assert calls_mut == 1
+    assert sleeps == []
+
+    # 3. _gh_json never retries non-transient HTTP 404.
+    calls_404 = 0
+
+    def fake_404(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal calls_404
+        calls_404 += 1
+        return 1, "", "gh: Not Found (HTTP 404)"
+
+    monkeypatch.setattr(dr, "run_command", fake_404)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        dr._gh_json(["api", "repos/pmgraham/datagrunt/issues/999999"])
+    assert calls_404 == 1
+    assert sleeps == []
+
+    # 4. _gh_json stops after 3 attempts on persistent HTTP 502.
+    calls_502 = 0
+
+    def fake_502(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal calls_502
+        calls_502 += 1
+        return 1, "", "gh: Bad Gateway (HTTP 502)"
+
+    monkeypatch.setattr(dr, "run_command", fake_502)
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        dr._gh_json(["pr", "list", "--repo", "pmgraham/datagrunt"])
+    assert calls_502 == 3
+    assert sleeps == [1.0, 2.0]
+
+    # 5. _issue_already_has_comment retries transient HTTP 503.
+    calls_comments = 0
+    sleeps.clear()
+
+    def fake_comments_503(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal calls_comments
+        calls_comments += 1
+        if calls_comments == 1:
+            return 1, "", "HTTP 503 Service Unavailable"
+        payload = [[{"body": "<!-- dependabot-resolver:test -->", "user": {"login": "github-actions[bot]"}}]]
+        return 0, json.dumps(payload), ""
+
+    monkeypatch.setattr(dr, "run_command", fake_comments_503)
+    assert (
+        dr._issue_already_has_comment(
+            "pmgraham/datagrunt",
+            42,
+            "<!-- dependabot-resolver:test -->",
+            gh_env={},
+        )
+        is True
+    )
+    assert calls_comments == 2
+    assert sleeps == [1.0]
+
+    # 6. _cmd_evaluate_pr retries transient HTTP 503 on `gh pr diff`.
+    before_p = tmp_path / "before.json"
+    after_p = tmp_path / "after.json"
+    out_p = tmp_path / "out.json"
+    snap = dr.VerificationSnapshot(
+        label="before",
+        commit_sha="a" * 40,
+        cargo_clippy_ok=True,
+        cargo_fmt_ok=True,
+        rust_tests_passed=("t1",),
+        rust_tests_failed=(),
+        rust_tests_skipped=(),
+        py_rust_tests_passed=("t2",),
+        py_rust_tests_failed=(),
+        py_rust_tests_skipped=(),
+        py_fallback_tests_passed=("t3",),
+        py_fallback_tests_failed=(),
+        py_fallback_tests_skipped=(),
+        ruff_ok=True,
+        mypy_ok=True,
+        smoke_ok=True,
+    )
+    before_p.write_text(json.dumps(dr.asdict(snap)), encoding="utf-8")
+    after_p.write_text(
+        json.dumps(dr.asdict(dr.VerificationSnapshot(**{**dr.asdict(snap), "label": "after"}))), encoding="utf-8"
+    )
+    pr_meta = {
+        "number": 88,
+        "title": "chore(deps): bump ruff from 0.15.0 to 0.16.0",
+        "body": "Bumps ruff from 0.15.0 to 0.16.0.",
+        "author": {"login": "app/dependabot", "is_bot": True},
+        "isDraft": False,
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
+        "baseRefName": "main",
+        "headRefOid": "b" * 40,
+        "files": [{"path": "pyproject.toml"}],
+        "labels": [],
+        "comments": [],
+        "state": "OPEN",
+    }
+    monkeypatch.setattr(dr, "_gh_json", lambda args, **_kw: pr_meta)
+    diff_calls = 0
+    sleeps.clear()
+
+    def fake_diff_503(cmd: list[str], **_kw: object) -> tuple[int, str, str]:
+        nonlocal diff_calls
+        if cmd[:3] == ["gh", "pr", "diff"]:
+            diff_calls += 1
+            if diff_calls == 1:
+                return 1, "", "HTTP 503 Service Unavailable"
+            return 0, "diff --git a/pyproject.toml b/pyproject.toml\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_diff_503)
+    dr._cmd_evaluate_pr(
+        dr.argparse.Namespace(
+            repo="pmgraham/datagrunt",
+            pr=88,
+            repo_dir="",
+            before_snapshot=str(before_p),
+            after_snapshot=str(after_p),
+            skip_smoke=False,
+            use_ai=False,
+            approve_and_merge=False,
+            dry_run=True,
+            out_json=str(out_p),
+            breaking_report_json="",
+            expected_head_sha="b" * 40,
+            expected_base_sha="a" * 40,
+            quiet=True,
+        )
+    )
+    assert diff_calls == 2
+    assert sleeps == [1.0]
+
+    # 7. Workflow propagates DEPENDABOT_APP_TOKEN_ACTIVE to discover & merge-prs and retries BASE_SHA fetch.
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    jobs = wf["jobs"]
+    discover_step = next(s for s in jobs["discover"]["steps"] if s.get("id") == "discover")
+    assert "app-secret-check" in [s.get("id") for s in jobs["discover"]["steps"]]
+    assert (
+        discover_step.get("env", {}).get("DEPENDABOT_APP_TOKEN_ACTIVE")
+        == "${{ steps.app-secret-check.outputs.enabled }}"
+    )
+    assert "for attempt in 1 2 3" in str(discover_step.get("run", ""))
+    merge_step = next(
+        s for s in jobs["merge-prs"]["steps"] if s.get("name") == "Sequentially merge verified Dependabot PRs"
+    )
+    assert (
+        merge_step.get("env", {}).get("DEPENDABOT_APP_TOKEN_ACTIVE") == "${{ steps.app-secret-check.outputs.enabled }}"
+    )

@@ -2782,8 +2782,106 @@ def _capture_gh_env() -> dict[str, str]:
     return dict(os.environ)
 
 
+_GH_READONLY_MAX_ATTEMPTS: Final[int] = 3
+_GH_TRANSIENT_ERROR_MARKERS: Final[tuple[str, ...]] = (
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "no server is currently available",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "secondary rate",
+    "connection reset",
+    "unexpected eof",
+    "tls handshake timeout",
+    "dial tcp",
+    "network is unreachable",
+    "i/o timeout",
+    "temporary failure",
+    "timed out",
+)
+_GH_API_VALUE_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-q", "--jq", "-t", "--template", "-H", "--header", "--hostname", "--cache", "--preview"}
+)
+
+
+def _is_transient_gh_error(output: str) -> bool:
+    low = output.lower()
+    return any(tok in low for tok in _GH_TRANSIENT_ERROR_MARKERS)
+
+
+def _is_retryable_gh_readonly_args(args: Sequence[str]) -> bool:
+    """Return True only for strictly read-only `gh` CLI invocations safe to retry."""
+    if len(args) < 2:
+        return False
+    cmd, sub = args[0], args[1]
+    if cmd == "pr":
+        return sub in {"view", "list", "diff"}
+    if cmd == "run":
+        return sub in {"list", "view"}
+    if cmd != "api":
+        return False
+
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return True
+        if tok in {"-f", "-F", "--field", "--raw-field", "--input"} or tok.startswith(
+            ("-f=", "-F=", "--field=", "--raw-field=", "--input=")
+        ):
+            return False
+        if (tok.startswith("-f") or tok.startswith("-F")) and len(tok) > 2:
+            return False
+        if tok in {"-X", "--method"}:
+            if i + 1 >= len(args) or args[i + 1].upper() != "GET":
+                return False
+            i += 2
+            continue
+        if tok.startswith("--method="):
+            if tok.split("=", 1)[1].upper() != "GET":
+                return False
+            i += 1
+            continue
+        if tok.startswith("-X") and len(tok) > 2:
+            method = tok[2:].lstrip("=")
+            if method.upper() != "GET":
+                return False
+            i += 1
+            continue
+        if tok in _GH_API_VALUE_FLAGS:
+            i += 2
+            continue
+        i += 1
+    return True
+
+
+def _run_gh_readonly(
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = _CMD_TIMEOUT_SECONDS,
+) -> tuple[int, str, str]:
+    retryable = _is_retryable_gh_readonly_args(args)
+    for attempt in range(1, _GH_READONLY_MAX_ATTEMPTS + 1):
+        rc, out, err = run_command(["gh", *args], env=env, timeout=timeout)
+        if (
+            rc == 0
+            or attempt >= _GH_READONLY_MAX_ATTEMPTS
+            or not retryable
+            or not _is_transient_gh_error(f"{err}\n{out}")
+        ):
+            return rc, out, err
+        time.sleep(float(2 ** (attempt - 1)))
+    raise AssertionError("unreachable")
+
+
 def _gh_json(args: Sequence[str], *, gh_env: Mapping[str, str] | None = None) -> object:
-    rc, out, err = run_command(["gh", *args], env=gh_env)
+    rc, out, err = _run_gh_readonly(args, env=gh_env)
     if rc != 0:
         raise RuntimeError(f"gh {' '.join(args)} failed (exit {rc}): {err or out}")
     return json.loads(out or "null")
@@ -5975,8 +6073,8 @@ def _issue_already_has_comment(
     gh_env: Mapping[str, str],
     is_regex: bool = False,
 ) -> bool | None:
-    rc, out, _ = run_command(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_number}/comments"],
+    rc, out, _ = _run_gh_readonly(
+        ["api", "--paginate", "--slurp", f"repos/{repo}/issues/{issue_number}/comments"],
         env=gh_env,
         timeout=30.0,
     )
@@ -7968,8 +8066,8 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     raise FileNotFoundError(f"Explicit --breaking-report-json not found: {b_path}")
                 breaking_report = _breaking_report_from_dict(json.loads(b_path.read_text(encoding="utf-8")))
             else:
-                rc_diff, diff_text, err_diff = run_command(
-                    ["gh", "pr", "diff", str(pr_number), "--repo", repo],
+                rc_diff, diff_text, err_diff = _run_gh_readonly(
+                    ["pr", "diff", str(pr_number), "--repo", repo],
                     env=gh_env,
                     timeout=60.0,
                 )
