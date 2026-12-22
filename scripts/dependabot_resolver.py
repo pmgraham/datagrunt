@@ -23,12 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
-from urllib.parse import urlparse
-
-try:
-    importlib.import_module("dotenv").load_dotenv()
-except Exception:
-    pass
+from urllib.parse import unquote, urlparse
 
 _DEFAULT_MODELS: Final[tuple[str, ...]] = ("gemini-4-hydrogen", "gemini-4-neon")
 _RETRYABLE_ERROR_MARKERS: Final[tuple[str, ...]] = (
@@ -206,11 +201,12 @@ _BREAKING_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("no_longer_supported", re.compile(r"\bno\s+longer\s+supported\b", re.IGNORECASE)),
 )
 _CARGO_TEST_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
+_PYTEST_NODEID_PAT: Final[str] = r"[^\s]+?\.py::[^\s\[]+(?:\[[^\]]*\])?"
 _PYTEST_LINE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:\[gw\d+\]\s+\[\s*\d+%\]\s+(?:(PASSED|FAILED|ERROR|SKIPPED)\s+(\S+?\.py::\S+)|(\S+?\.py::\S+)\s+(PASSED|FAILED|ERROR|SKIPPED))|"
-    r"([^\s]+?\.py::\S+)\s+(PASSED|FAILED|ERROR|SKIPPED)(?:\s+\[.*\])?)$"
+    rf"^(?:\[gw\d+\]\s+\[\s*\d+%\]\s+(?:(PASSED|FAILED|ERROR|SKIPPED)\s+({_PYTEST_NODEID_PAT})|({_PYTEST_NODEID_PAT})\s+(PASSED|FAILED|ERROR|SKIPPED))|"
+    rf"({_PYTEST_NODEID_PAT})\s+(PASSED|FAILED|ERROR|SKIPPED)(?:\s+\[.*\])?)$"
 )
-_PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(r"^(FAILED|ERROR|SKIPPED)\s+([^\s]+?\.py::\S+)")
+_PYTEST_SUMMARY_RE: Final[re.Pattern[str]] = re.compile(rf"^(FAILED|ERROR|SKIPPED)\s+({_PYTEST_NODEID_PAT})")
 _TITLE_BUMP_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:bump|update|upgrade)\s+(?:the\s+)?([^\s]+?)(?:\s+requirement)?\s+from\s+([^\s;]+)\s+to\s+([^\s;]+)",
     re.IGNORECASE,
@@ -224,10 +220,12 @@ _BODY_BUMPS_RE: Final[re.Pattern[str]] = re.compile(
     r"Bumps\s+(?:\[([^\]]+)\](?:\([^)]*\))?|([^\s]+))\s+from\s+`?([^\s`]+)`?\s+to\s+`?([^\s`]+)`?",
     re.IGNORECASE,
 )
+_PY_SPEC_ITEM = r"(?:>=|>|<=|<|~=|\!=|==)\s*[\"']?\d+\.\d+(?:\.\d+)?[\"']?"
 _PY_REQ_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:requires[- ]python\s*[=:]\s*[\"']?\s*(>=|>|~=|==)?\s*"
-    r"|requires?\s+python\s*(>=|>|~=|==)?\s*|python\s*(>=|>)\s*)"
-    r"(\d+\.\d+(?:\.\d+)?)",
+    rf"(?:(?:requires[- ]python|python[-_]requires)\s*[=:]\s*[\"']?\s*"
+    rf"(?P<spec>{_PY_SPEC_ITEM}(?:\s*,\s*{_PY_SPEC_ITEM})*)"
+    rf"|requires?\s+python\s*[\"']?(?P<spec_prose>{_PY_SPEC_ITEM}(?:\s*,\s*{_PY_SPEC_ITEM})*)"
+    rf"|requires?\s+python\s*(?P<op>>=|>|<=|<|~=|\!=|==)?\s*[\"']?(?P<ver>\d+\.\d+(?:\.\d+)?))",
     re.IGNORECASE,
 )
 _PY_DROP_ITEM = r"(?:(?:<=|<)\s*\d+\.\d+|\d+\.\d+(?:\s*(?:-|–|—|\bthrough\b|\bto\b)\s*\d+\.\d+)?)"
@@ -241,6 +239,10 @@ _PY_DROP_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(
     rf"(?:drops?|dropped|removes?|removed|no\s+longer\s+supports?)\s+(?:support\s+for\s+)?python\s+({_PY_DROP_LIST_PART})"
     r"|"
     rf"python\s+({_PY_DROP_LIST_PART})\s+(?:is\s+|are\s+)?no\s+longer\s+supported"
+    r"|"
+    rf"support\s+for\s+python\s+({_PY_DROP_LIST_PART})\s+(?:was|has\s+been|is|are)\s+(?:dropped|removed)"
+    r"|"
+    rf"python\s+({_PY_DROP_LIST_PART})\s+support\s+(?:was|has\s+been|is|are)\s+(?:dropped|removed)"
     r")",
     re.IGNORECASE,
 )
@@ -254,7 +256,7 @@ _PY_COMP_RE: Final[re.Pattern[str]] = re.compile(r"(<=|<)\s*(\d+)\.(\d+)")
 def _iter_dropped_python_versions(text: str) -> list[str]:
     versions: list[str] = []
     for match in _PY_DROP_CLAUSE_RE.finditer(text):
-        clause = match.group(1) or match.group(2) or ""
+        clause = match.group(1) or match.group(2) or match.group(3) or match.group(4) or ""
         for comp_m in _PY_COMP_RE.finditer(clause):
             op, maj_s, min_s = comp_m.group(1), comp_m.group(2), comp_m.group(3)
             maj, minor = int(maj_s), int(min_s)
@@ -420,11 +422,17 @@ class VerificationSnapshot:
                 raise ValueError(f"Snapshot field '{key}' must be a sequence of strings")
             return tuple(str(item) for item in raw)
 
+        def _strict_bool(key: str) -> bool:
+            raw = data.get(key, False)
+            if not isinstance(raw, bool):
+                raise ValueError(f"Snapshot field '{key}' must be a boolean")
+            return raw
+
         return cls(
             label=str(data.get("label", "")),
             commit_sha=str(data.get("commit_sha", "")),
-            cargo_clippy_ok=bool(data.get("cargo_clippy_ok", False)),
-            cargo_fmt_ok=bool(data.get("cargo_fmt_ok", False)),
+            cargo_clippy_ok=_strict_bool("cargo_clippy_ok"),
+            cargo_fmt_ok=_strict_bool("cargo_fmt_ok"),
             rust_tests_passed=_tuple_strs("rust_tests_passed"),
             rust_tests_failed=_tuple_strs("rust_tests_failed"),
             rust_tests_skipped=_tuple_strs("rust_tests_skipped"),
@@ -434,9 +442,9 @@ class VerificationSnapshot:
             py_fallback_tests_passed=_tuple_strs("py_fallback_tests_passed"),
             py_fallback_tests_failed=_tuple_strs("py_fallback_tests_failed"),
             py_fallback_tests_skipped=_tuple_strs("py_fallback_tests_skipped"),
-            ruff_ok=bool(data.get("ruff_ok", False)),
-            mypy_ok=bool(data.get("mypy_ok", False)),
-            smoke_ok=bool(data.get("smoke_ok", False)),
+            ruff_ok=_strict_bool("ruff_ok"),
+            mypy_ok=_strict_bool("mypy_ok"),
+            smoke_ok=_strict_bool("smoke_ok"),
             errors=_tuple_strs("errors"),
             tree_sha=str(data.get("tree_sha", "")),
         )
@@ -764,6 +772,7 @@ def _infer_ecosystem_from_files(
         combined = f"{title}\n{body}".lower()
         url_hosts = _extract_url_hosts(f"{title}\n{body}")
         pkg_hint = _extract_title_package_hint(title, body).lower()
+        prose = re.sub(r"https?://\S+", " ", combined)
         if (
             "in /rust" in combined
             or "cargo.toml" in combined
@@ -771,19 +780,20 @@ def _infer_ecosystem_from_files(
             or bool(url_hosts & _CARGO_URL_HOSTS)
         ):
             return "cargo"
-        if ".github/workflows" in combined or "github-actions" in combined or "actions/" in combined:
+        if "pyproject.toml" in combined or "uv.lock" in combined or bool(url_hosts & _PIP_URL_HOSTS):
+            return "pip"
+        if ".github/workflows" in combined or "github-actions" in prose:
             return "github-actions"
         if "/" in pkg_hint and any(pkg_hint.startswith(p.rstrip("@").lower()) for p in _ALLOWED_ACTION_PREFIXES):
             return "github-actions"
-        if "pyproject.toml" in combined or "uv.lock" in combined or bool(url_hosts & _PIP_URL_HOSTS):
-            return "pip"
         if pkg_hint:
             pip_pkgs = _read_repo_pip_packages(repo_dir)
             if pkg_hint in pip_pkgs or _normalize_pep503_name(pkg_hint) in pip_pkgs:
                 return "pip"
             if pkg_hint in _read_repo_cargo_packages(repo_dir):
                 return "cargo"
-        prose = re.sub(r"https?://\S+", " ", combined)
+        if re.search(r"\b(?:actions|github)/[a-z0-9._-]+(?:@|\s+from\b)", prose) is not None:
+            return "github-actions"
         if re.search(r"\b(?:pip|pypi|requirements?)\b", prose) is not None:
             return "pip"
         if re.search(r"\b(?:cargo|crates?)\b", prose) is not None:
@@ -920,8 +930,17 @@ def _read_repo_python_min_version(repo_dir: Path) -> tuple[int, int, int] | None
     pyproject = repo_dir / "pyproject.toml"
     if not pyproject.is_file():
         return None
-    text = pyproject.read_text(encoding="utf-8", errors="replace")
-    match = re.search(r'requires-python\s*=\s*"[^"]*?(\d+)\.(\d+)(?:\.(\d+))?[^"]*"', text)
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    project = data.get("project")
+    if not isinstance(project, Mapping):
+        return None
+    req = project.get("requires-python")
+    if not isinstance(req, str):
+        return None
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", req)
     if match is not None:
         return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
     return None
@@ -960,52 +979,103 @@ def _unescape_git_path(raw: str) -> str:
                 continue
             out.extend(ch.encode("utf-8"))
             i += 1
-        return out.decode("utf-8", errors="replace")
+        try:
+            return out.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Invalid UTF-8 byte sequence in git path: {exc}") from exc
     return raw
 
 
-def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
+def _extract_changed_workflow_paths_with_status(diff_text: str) -> tuple[list[str], bool]:
     paths: list[str] = []
     seen: set[str] = set()
+    had_unparsed_wf = False
 
-    def _add(raw_path: str) -> None:
+    def _add(raw_path: str) -> bool:
         try:
             rel = _unescape_git_path(raw_path)
             norm = _validate_relative_path(rel)
         except ValueError:
-            return
-        if _is_allowed_workflow_path(norm) and norm not in seen:
-            seen.add(norm)
-            paths.append(norm)
+            return False
+        if _is_allowed_workflow_path(norm):
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+        return True
 
     for line in diff_text.splitlines():
+        mentions_wf = ".github/workflows" in line or ".github/actions" in line
         if line.startswith("diff --git "):
             rest = line[len("diff --git ") :]
             if rest.startswith("a/") and len(rest) >= 7 and (len(rest) - 5) % 2 == 0:
                 mid = (len(rest) - 5) // 2
                 if rest[2 + mid : 5 + mid] == " b/" and rest[2 : 2 + mid] == rest[5 + mid :]:
-                    _add(rest[5 + mid :])
+                    if not _add(rest[5 + mid :]) and mentions_wf:
+                        had_unparsed_wf = True
                     continue
             m_qq = re.match(r'^"a/(?:[^"\\]|\\.)*"\s+"b/((?:[^"\\]|\\.)*)"$', rest)
             if m_qq:
-                _add(f'"{m_qq.group(1)}"')
+                if not _add(f'"{m_qq.group(1)}"') and mentions_wf:
+                    had_unparsed_wf = True
                 continue
             m_uq = re.match(r'^a/.+\s+"b/((?:[^"\\]|\\.)*)"$', rest)
             if m_uq:
-                _add(f'"{m_uq.group(1)}"')
+                if not _add(f'"{m_uq.group(1)}"') and mentions_wf:
+                    had_unparsed_wf = True
                 continue
             m_qu = re.match(r'^"a/(?:[^"\\]|\\.)*"\s+b/(.+)$', rest)
             if m_qu:
-                _add(m_qu.group(1))
+                if not _add(m_qu.group(1)) and mentions_wf:
+                    had_unparsed_wf = True
                 continue
             m_uu = re.match(r"^a/.+\s+b/(.+)$", rest)
             if m_uu:
-                _add(m_uu.group(1))
+                if not _add(m_uu.group(1)) and mentions_wf:
+                    had_unparsed_wf = True
+            elif mentions_wf:
+                had_unparsed_wf = True
         elif line.startswith("rename to "):
-            _add(line[len("rename to ") :])
+            if not _add(line[len("rename to ") :]) and mentions_wf:
+                had_unparsed_wf = True
         elif line.startswith("copy to "):
-            _add(line[len("copy to ") :])
+            if not _add(line[len("copy to ") :]) and mentions_wf:
+                had_unparsed_wf = True
+    return paths, had_unparsed_wf
+
+
+def _extract_changed_workflow_paths(diff_text: str) -> list[str]:
+    paths, _ = _extract_changed_workflow_paths_with_status(diff_text)
     return paths
+
+
+def _load_yaml_no_dup(yaml_mod: Any, content: str) -> object:
+    class _NoDupSafeLoader(yaml_mod.SafeLoader):
+        pass
+
+    def _construct_mapping(loader: Any, node: Any, deep: bool = False) -> dict[object, object]:
+        mapping: dict[object, object] = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            try:
+                hashable_key: object = key
+                is_dup = hashable_key in mapping
+            except TypeError:
+                is_dup = False
+            if is_dup:
+                raise yaml_mod.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = loader.construct_object(value_node, deep=deep)
+        return mapping
+
+    _NoDupSafeLoader.add_constructor(
+        yaml_mod.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        _construct_mapping,
+    )
+    return yaml_mod.load(content, Loader=_NoDupSafeLoader)
 
 
 def _check_yaml_structure(content: str, path_label: str) -> list[str]:
@@ -1019,7 +1089,7 @@ def _check_yaml_structure(content: str, path_label: str) -> list[str]:
         return [f"PyYAML is required to validate workflow file {path_label}"]
 
     try:
-        loaded = yaml_mod.safe_load(content)
+        loaded = _load_yaml_no_dup(yaml_mod, content)
         if not isinstance(loaded, dict):
             errors.append(f"Workflow file {path_label} top-level YAML must be a mapping")
     except Exception as exc:
@@ -1081,6 +1151,12 @@ def _validate_uses_ref(ref_spec: str, location: str, failures: list[str], signal
             if "disallowed_github_action" not in signals:
                 signals.append("disallowed_github_action")
         return
+    slug_part, _, ref = ref_spec.partition("@")
+    if ".." in PurePosixPath(slug_part).parts or "\\" in slug_part:
+        failures.append(f"{location}: action '{ref_spec}' contains invalid traversal segment")
+        if "disallowed_github_action" not in signals:
+            signals.append("disallowed_github_action")
+        return
     if not ref_spec.startswith(_ALLOWED_ACTION_PREFIXES):
         failures.append(f"{location}: action '{ref_spec}' is outside repository allowlist")
         if "disallowed_github_action" not in signals:
@@ -1090,7 +1166,6 @@ def _validate_uses_ref(ref_spec: str, location: str, failures: list[str], signal
         if "unpinned_github_action" not in signals:
             signals.append("unpinned_github_action")
         return
-    _, _, ref = ref_spec.partition("@")
     if _FULL_SHA_RE.fullmatch(ref) is None:
         failures.append(f"{location}: action '{ref_spec}' is not pinned to a 40-char lowercase commit SHA")
         if "unpinned_github_action" not in signals:
@@ -1101,9 +1176,10 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
     """Verify SHA pinning, repository allowlist, and YAML validity for GitHub Actions workflow files."""
     failures: list[str] = []
     signals: list[str] = []
-    changed_paths = _extract_changed_workflow_paths(diff_text)
+    resolved_repo = repo_dir.resolve()
+    changed_paths, had_unparsed_wf = _extract_changed_workflow_paths_with_status(diff_text)
 
-    if not changed_paths:
+    if not changed_paths or had_unparsed_wf:
         wf_dir = repo_dir / ".github" / "workflows"
         if wf_dir.is_dir():
             for wf in sorted(wf_dir.iterdir()):
@@ -1121,9 +1197,23 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
     except ImportError:
         yaml_mod = None
 
+    parsed_all_files = bool(changed_paths)
     for rel_path in changed_paths:
         target = repo_dir / rel_path
+        if target.is_symlink() or _has_symlink_component(target, repo_dir, resolved_repo):
+            failures.append(f"Workflow file {rel_path} must not be a symlink")
+            if "invalid_workflow_yaml" not in signals:
+                signals.append("invalid_workflow_yaml")
+            parsed_all_files = False
+            continue
         if not target.is_file():
+            parsed_all_files = False
+            continue
+        if not target.resolve(strict=False).is_relative_to(resolved_repo):
+            failures.append(f"Workflow file {rel_path} resolves outside repository root")
+            if "invalid_workflow_yaml" not in signals:
+                signals.append("invalid_workflow_yaml")
+            parsed_all_files = False
             continue
         content = target.read_text(encoding="utf-8", errors="replace")
         yaml_errs = _check_yaml_structure(content, rel_path)
@@ -1131,32 +1221,31 @@ def _check_workflow_files(repo_dir: Path, diff_text: str) -> tuple[list[str], li
             failures.extend(yaml_errs)
             if "invalid_workflow_yaml" not in signals:
                 signals.append("invalid_workflow_yaml")
+            parsed_all_files = False
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if line.strip().startswith("#"):
+                    continue
+                uses_match = _USES_RE.match(line)
+                if uses_match is None:
+                    continue
+                ref_spec = uses_match.group(1).strip("\"'")
+                _validate_uses_ref(ref_spec, f"{rel_path}:{lineno}", failures, signals)
         elif yaml_mod is not None:
-            try:
-                loaded = yaml_mod.safe_load(content)
-            except Exception:
-                loaded = None
+            loaded = _load_yaml_no_dup(yaml_mod, content)
             for ref_spec, yaml_loc in _iter_yaml_uses_values(loaded, rel_path):
                 _validate_uses_ref(ref_spec, yaml_loc, failures, signals)
+        else:
+            parsed_all_files = False
 
-        for lineno, line in enumerate(content.splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
+    if not parsed_all_files:
+        for line in _added_diff_lines(diff_text).splitlines():
+            if line.strip().startswith("#"):
                 continue
             uses_match = _USES_RE.match(line)
             if uses_match is None:
                 continue
             ref_spec = uses_match.group(1).strip("\"'")
-            _validate_uses_ref(ref_spec, f"{rel_path}:{lineno}", failures, signals)
-
-    for line in _added_diff_lines(diff_text).splitlines():
-        if line.strip().startswith("#"):
-            continue
-        uses_match = _USES_RE.match(line)
-        if uses_match is None:
-            continue
-        ref_spec = uses_match.group(1).strip("\"'")
-        _validate_uses_ref(ref_spec, "Diff", failures, signals)
+            _validate_uses_ref(ref_spec, "Diff", failures, signals)
 
     return list(dict.fromkeys(failures)), list(dict.fromkeys(signals))
 
@@ -1226,8 +1315,11 @@ def _eval_marker_for_version(
         if m is None:
             return None
         var_name, op, _, raw_ver = m.groups()
-        lhs: tuple[int, ...] = py_full if var_name.lower() == "python_full_version" else py_full[:2]
-        rhs = tuple(int(part) for part in raw_ver.split("."))
+        lhs_raw: tuple[int, ...] = py_full if var_name.lower() == "python_full_version" else py_full[:2]
+        rhs_raw = tuple(int(part) for part in raw_ver.split("."))
+        width = max(len(lhs_raw), len(rhs_raw))
+        lhs = lhs_raw + (0,) * (width - len(lhs_raw))
+        rhs = rhs_raw + (0,) * (width - len(rhs_raw))
         if op == ">=":
             return lhs >= rhs
         if op == "<=":
@@ -1249,7 +1341,7 @@ def _eval_marker_for_version(
 
 
 def _env_marker_excludes_py311(marker_text: str) -> bool:
-    """Return True if marker is malformed, non-Python, or excludes any supported Python 3.11-3.14 version."""
+    """Return True if marker is malformed, non-Python, or excludes any supported Python 3.11-3.15 version."""
     cleaned = marker_text.strip()
     if not cleaned:
         return False
@@ -1261,6 +1353,7 @@ def _env_marker_excludes_py311(marker_text: str) -> bool:
         (3, 12, 0),
         (3, 13, 0),
         (3, 14, 0),
+        (3, 15, 0),
     ]
     pos = 0
     while pos < len(cleaned):
@@ -1276,8 +1369,10 @@ def _env_marker_excludes_py311(marker_text: str) -> bool:
             if am is None:
                 return True
             parts = tuple(int(p) for p in am.group(4).split("."))
-            if len(parts) == 3 and parts[0] == 3 and 11 <= parts[1] <= 14 and parts not in probe_versions:
-                probe_versions.append((parts[0], parts[1], parts[2]))
+            if len(parts) == 3 and parts[0] == 3 and 11 <= parts[1] <= 15:
+                for cand in ((parts[0], parts[1], parts[2]), (parts[0], parts[1], parts[2] + 1)):
+                    if cand not in probe_versions:
+                        probe_versions.append(cand)
             tokens.append(("atom", atom_text))
         elif m.group("op") is not None:
             tokens.append(("op", m.group("op").lower()))
@@ -1396,7 +1491,7 @@ def _check_datagrunt_manifest_invariants(
         deps = cargo_data.get("dependencies", {}) if isinstance(cargo_data, dict) else {}
         pyo3 = deps.get("pyo3", {}) if isinstance(deps, dict) else {}
         features = pyo3.get("features", []) if isinstance(pyo3, dict) else []
-        if isinstance(features, list) and "abi3-py311" not in features:
+        if not isinstance(features, list) or "abi3-py311" not in features:
             failures.append("rust/datagrunt-python/Cargo.toml must retain PyO3 'abi3-py311' feature")
             signals.append("abi3_py311_missing")
     elif ecosystem == "cargo" and "pyo3" in added_diff and "abi3-py311" not in added_diff and "features" in added_diff:
@@ -1488,7 +1583,9 @@ def _resolve_tool_path(raw: str, *, base_dir: Path) -> tuple[Path, Path] | None:
     if normalized.lower().startswith("file://"):
         if not normalized.lower().startswith("file:///"):
             return None
-        normalized = normalized[len("file://") :]
+        normalized = unquote(normalized[len("file://") :])
+        if "\x00" in normalized:
+            return None
     elif _SCHEME_RE.match(normalized):
         return None
 
@@ -1640,6 +1737,18 @@ async def _chat_with_model(
 _DEFAULT_CHAT_WITH_MODEL: Final[Any] = _chat_with_model
 
 
+def _json_loads_no_dup(raw: str) -> object:
+    def _hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw, object_pairs_hook=_hook)
+
+
 def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
     text = raw_text.strip()
     if not text:
@@ -1649,8 +1758,10 @@ def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
     for match in fenced_matches:
         candidate = match.group(1)
         try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
+            parsed = _json_loads_no_dup(candidate)
+        except (json.JSONDecodeError, ValueError):
+            if "has_breaking_changes" in candidate:
+                return None
             continue
         if isinstance(parsed, dict) and "has_breaking_changes" in parsed:
             if not isinstance(parsed.get("has_breaking_changes"), bool):
@@ -1672,8 +1783,9 @@ def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
         if brace_idx == -1:
             break
         try:
-            parsed, end_idx = decoder.raw_decode(unmasked, brace_idx)
-        except json.JSONDecodeError:
+            _, end_idx = decoder.raw_decode(unmasked, brace_idx)
+            parsed = _json_loads_no_dup(unmasked[brace_idx:end_idx])
+        except (json.JSONDecodeError, ValueError):
             pos = brace_idx + 1
             continue
         pos = end_idx
@@ -1688,6 +1800,11 @@ def _extract_json_verdict(raw_text: str) -> dict[str, object] | None:
     flags = {(type(v["has_breaking_changes"]), v["has_breaking_changes"]) for v in all_valid}
     if len(flags) > 1:
         return None
+    is_breaking = next(iter(flags))[1]
+    if not is_breaking:
+        confidences = {str(v.get("confidence", "")).strip().lower() for v in all_valid}
+        if len(confidences) > 1:
+            return None
     return valid_fenced[-1] if valid_fenced else valid_bare[-1]
 
 
@@ -1702,24 +1819,48 @@ def _prepare_ai_body_excerpt(pr_body: str, max_chars: int = _MAX_BODY_CHARS) -> 
         re.IGNORECASE,
     )
     low_priority_re = re.compile(r"(migration|removed|deprecated)", re.IGNORECASE)
-    excerpts: list[str] = []
     budget = max_chars - head_len - 128
-    covered: list[tuple[int, int]] = []
+    windows: list[tuple[int, int]] = []
+    used = 0
     for pattern in (high_priority_re, low_priority_re):
         for match in pattern.finditer(tail):
-            if budget <= 0:
+            if used >= budget:
                 break
             start = max(0, match.start() - 300)
             end = min(len(tail), match.end() + 900)
-            if end <= start or any(start >= c_start and end <= c_end for c_start, c_end in covered):
+            if end <= start:
                 continue
-            snippet = tail[start:end][:budget]
-            excerpts.append(snippet)
-            covered.append((start, start + len(snippet)))
-            budget -= len(snippet) + 16
-        if budget <= 0:
+            merged_overlap = False
+            for idx, (w_start, w_end) in enumerate(windows):
+                if start <= w_end and end >= w_start:
+                    new_start = min(w_start, start)
+                    new_end = max(w_end, end)
+                    delta = (new_end - new_start) - (w_end - w_start)
+                    if delta > 0:
+                        allowed_end = min(new_end, w_end + max(0, budget - used))
+                        if allowed_end > w_end:
+                            windows[idx] = (new_start, allowed_end)
+                            used += (w_start - new_start) + (allowed_end - w_end)
+                    merged_overlap = True
+                    break
+            if not merged_overlap:
+                if used + 16 >= budget:
+                    break
+                take = min(end - start, budget - used)
+                windows.append((start, start + take))
+                used += take + 16
+        if used >= budget:
             break
-    if excerpts:
+    if windows:
+        # Collapse any windows that now overlap after expansion and emit in document order.
+        windows.sort()
+        collapsed: list[tuple[int, int]] = []
+        for s, e in windows:
+            if collapsed and s <= collapsed[-1][1]:
+                collapsed[-1] = (collapsed[-1][0], max(collapsed[-1][1], e))
+            else:
+                collapsed.append((s, e))
+        excerpts = [tail[s:e] for s, e in collapsed]
         return f"{head}\n\n[... truncated ...]\n\n" + "\n...\n".join(excerpts)
     return pr_body[:max_chars]
 
@@ -1884,25 +2025,50 @@ def detect_breaking_changes(
         signals.append("major_version_bump")
 
     for signal_name, pattern in _BREAKING_PATTERNS:
-        if pattern.search(body_text):
+        if signal_name == "breaking_changes_phrase":
+            matched_non_negated = any(
+                re.search(r"(?:\b(?:no|without|zero|0)\s+|non-)$", body_text[: m.start()], re.IGNORECASE) is None
+                for m in pattern.finditer(body_text)
+            )
+            if matched_non_negated:
+                signals.append(signal_name)
+                marker_reasons.append(f"Release notes match breaking-change marker '{signal_name}'")
+        elif pattern.search(body_text):
             signals.append(signal_name)
             marker_reasons.append(f"Release notes match breaking-change marker '{signal_name}'")
 
     repo_py = _read_repo_python_min_version(resolved_repo) or (3, 11, 0)
     for source_text in (body_text, added_diff):
         for match in _PY_REQ_RE.finditer(source_text):
-            op = match.group(1) or match.group(2) or match.group(3) or ">="
-            raw_ver = match.group(4)
-            req_ver = _parse_semver_tuple(raw_ver)
-            if req_ver is None:
-                continue
-            incompatible = req_ver >= repo_py if op.strip() == ">" else req_ver > repo_py
-            if incompatible:
-                signals.append("incompatible_python_version")
-                hard_failures.append(
-                    f"Requires Python {op.strip()}{raw_ver}, incompatible with "
-                    f"pyproject.toml >={repo_py[0]}.{repo_py[1]}"
-                )
+            spec_str = match.group("spec") or match.group("spec_prose") or ""
+            pairs: list[tuple[str, str]] = []
+            if spec_str:
+                for clause in spec_str.split(","):
+                    cm = re.match(r"^\s*(>=|>|<=|<|~=|\!=|==)\s*[\"']?(\d+\.\d+(?:\.\d+)?)", clause)
+                    if cm is not None:
+                        pairs.append((cm.group(1), cm.group(2)))
+            else:
+                pairs.append(((match.group("op") or ">=").strip(), match.group("ver") or ""))
+            for op, raw_ver in pairs:
+                req_ver = _parse_semver_tuple(raw_ver)
+                if req_ver is None:
+                    continue
+                incompatible = False
+                if op == ">":
+                    incompatible = req_ver >= repo_py
+                elif op in {">=", "~=", "=="}:
+                    incompatible = req_ver > repo_py
+                elif op == "!=":
+                    incompatible = repo_py <= req_ver <= (3, 15, 0)
+                elif op == "<":
+                    incompatible = req_ver <= (3, 15, 0)
+                elif op == "<=":
+                    incompatible = req_ver < (3, 15, 0)
+                if incompatible:
+                    signals.append("incompatible_python_version")
+                    hard_failures.append(
+                        f"Requires Python {op}{raw_ver}, incompatible with pyproject.toml >={repo_py[0]}.{repo_py[1]}"
+                    )
         for raw_ver in _iter_dropped_python_versions(source_text):
             dropped_ver = _parse_semver_tuple(raw_ver)
             if dropped_ver is not None and dropped_ver >= repo_py:
@@ -1917,7 +2083,12 @@ def detect_breaking_changes(
     hard_failures.extend(manifest_failures)
     signals.extend(manifest_signals)
 
-    if update.ecosystem == "github-actions" or _extract_changed_workflow_paths(diff_str):
+    diff_mentions_wf = any(
+        line.startswith(("diff --git ", "rename to ", "copy to "))
+        and (".github/workflows" in line or ".github/actions" in line)
+        for line in diff_str.splitlines()
+    )
+    if update.ecosystem == "github-actions" or diff_mentions_wf or _extract_changed_workflow_paths(diff_str):
         wf_failures, wf_signals = _check_workflow_files(resolved_repo, diff_str)
         hard_failures.extend(wf_failures)
         signals.extend(wf_signals)
@@ -2095,10 +2266,12 @@ def parse_pytest_junitxml(xml_path: Path) -> tuple[tuple[str, ...], tuple[str, .
     for case in root.iter("testcase"):
         cls = case.attrib.get("classname", "").strip()
         name = case.attrib.get("name", "").strip()
-        if not name:
+        has_fail = case.find("failure") is not None or case.find("error") is not None
+        if not name and not has_fail:
             continue
-        key = f"{cls}::{name}" if cls else name
-        if case.find("failure") is not None or case.find("error") is not None:
+        label = name or "<unnamed>"
+        key = f"{cls}::{label}" if cls else label
+        if has_fail:
             statuses[key] = "fail"
         elif case.find("skipped") is not None:
             if statuses.get(key) != "fail":
@@ -2113,26 +2286,83 @@ def parse_pytest_junitxml(xml_path: Path) -> tuple[tuple[str, ...], tuple[str, .
     return tuple(passed), tuple(failed), tuple(skipped)
 
 
-_EXEC_EXTRA_SCRUB_KEYS: Final[tuple[str, ...]] = (
-    "VIRTUAL_ENV",
-    "GEMINI_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "USE_VERTEX",
-    "GCP_PROJECT",
-    "GCP_LOCATION",
-    "ANTIGRAVITY_MODELS",
-    "ACTIONS_RUNTIME_TOKEN",
-    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-    "ACTIONS_ID_TOKEN_REQUEST_URL",
+_EXEC_ALLOWED_ENV_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "TERM",
+        "CI",
+        "TZ",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "RUNNER_TEMP",
+        "RUNNER_TOOL_CACHE",
+        "RUNNER_OS",
+        "RUNNER_ARCH",
+        "COVERAGE_CORE",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONUNBUFFERED",
+        "PYTHONNOUSERSITE",
+        "PIP_NO_INPUT",
+        "CC",
+        "CXX",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "RUSTFLAGS",
+        "CMAKE_PREFIX_PATH",
+        "PKG_CONFIG_PATH",
+        "TESSDATA_PREFIX",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+    }
+)
+_EXEC_ALLOWED_ENV_PREFIXES: Final[tuple[str, ...]] = ("LC_", "CARGO_", "RUSTUP_", "UV_")
+_EXEC_SECRET_NAME_TOKENS: Final[tuple[str, ...]] = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "PUBLISH",
+    "AUTH",
 )
 
 
 def _build_scrubbed_exec_env() -> dict[str, str]:
-    """Build a build/test execution env with repo tokens, AI keys, and git auth headers removed."""
-    env = dict(os.environ)
+    """Build an allowlisted build/test env excluding repo tokens, AI keys, workflow-command paths, and git auth."""
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        if key in _EXEC_ALLOWED_ENV_KEYS or key.startswith(_EXEC_ALLOWED_ENV_PREFIXES):
+            upper = key.upper()
+            if any(tok in upper for tok in _EXEC_SECRET_NAME_TOKENS):
+                continue
+            env[key] = val
     scrub_sensitive_env(env)
-    for key in _EXEC_EXTRA_SCRUB_KEYS:
-        env.pop(key, None)
     return env
 
 
@@ -2149,16 +2379,15 @@ def _prepare_worktree_venv(repo_dir: Path, errors: list[str]) -> Path | None:
         return venv_python if venv_python.is_file() else None
 
     uv_env = _clean_uv_env()
-    if not venv_python.is_file():
-        rc_venv, out_v, err_v = run_command(
-            [uv_bin, "venv", "--clear"],
-            cwd=repo_dir,
-            timeout=60.0,
-            env=uv_env,
-        )
-        if rc_venv != 0:
-            errors.append(f"uv venv failed in {repo_dir}: {err_v or out_v}")
-            return None
+    rc_venv, out_v, err_v = run_command(
+        [uv_bin, "venv", "--clear"],
+        cwd=repo_dir,
+        timeout=60.0,
+        env=uv_env,
+    )
+    if rc_venv != 0:
+        errors.append(f"uv venv failed in {repo_dir}: {err_v or out_v}")
+        return None
 
     rc_inst, out_i, err_i = run_command(
         [uv_bin, "pip", "install", "--reinstall-package", "datagrunt", "-e", ".[dev,pdf,rationalize,mcp,agent]"],
@@ -2227,7 +2456,11 @@ def _run_pytest_backend(
             env=env,
         )
         if main_xml.is_file():
-            p, f, s = parse_pytest_junitxml(main_xml)
+            try:
+                p, f, s = parse_pytest_junitxml(main_xml)
+            except (ET.ParseError, ValueError, OSError) as exc:
+                errors.append(f"pytest ({backend_label}) produced unreadable junitxml: {exc}")
+                p, f, s = (), (), ()
         else:
             p, f, s = parse_pytest_verbose(out_main)
         all_passed.update(p)
@@ -2254,7 +2487,11 @@ def _run_pytest_backend(
             env=env,
         )
         if nocov_xml.is_file():
-            p2, f2, s2 = parse_pytest_junitxml(nocov_xml)
+            try:
+                p2, f2, s2 = parse_pytest_junitxml(nocov_xml)
+            except (ET.ParseError, ValueError, OSError) as exc:
+                errors.append(f"pytest no_cover ({backend_label}) produced unreadable junitxml: {exc}")
+                p2, f2, s2 = (), (), ()
         else:
             p2, f2, s2 = parse_pytest_verbose(out_nc)
         all_passed.update(p2)
@@ -2454,8 +2691,17 @@ def compare_before_after_snapshots(
 
     if before.errors:
         reasons.append(f"Before-snapshot recorded execution errors: {'; '.join(before.errors[:5])}")
-    if not before.rust_tests_passed and not before.py_rust_tests_passed and not before.py_fallback_tests_passed:
-        reasons.append("Before-snapshot did not establish any passing baseline tests")
+    if not before.rust_tests_passed or not before.py_rust_tests_passed or not before.py_fallback_tests_passed:
+        missing_suites = [
+            label
+            for label, items in (
+                ("rust", before.rust_tests_passed),
+                ("python-rust", before.py_rust_tests_passed),
+                ("python-fallback", before.py_fallback_tests_passed),
+            )
+            if not items
+        ]
+        reasons.append(f"Before-snapshot did not establish passing baseline tests for: {', '.join(missing_suites)}")
 
     if not after.cargo_clippy_ok:
         reasons.append("After-snapshot failed `cargo clippy --all-targets -- -D warnings`")
@@ -2648,9 +2894,17 @@ def _rebase_marker(head_sha: str) -> str:
     return f"{_REBASE_MARKER_PREFIX}{head_sha} -->"
 
 
-def _blocked_marker(head_sha: str, base_sha: str = "", *, breaking: bool = False) -> str:
+def _blocked_marker(
+    head_sha: str,
+    base_sha: str = "",
+    *,
+    breaking: bool = False,
+    workflows_perm: bool = False,
+) -> str:
     if breaking:
         return f"{_BLOCKED_MARKER_PREFIX}head={head_sha}:breaking -->"
+    if workflows_perm:
+        return f"{_BLOCKED_MARKER_PREFIX}head={head_sha}:workflows-perm -->"
     if not base_sha or base_sha == "unknown":
         return f"{_BLOCKED_MARKER_PREFIX}head={head_sha}:transient -->"
     return f"{_BLOCKED_MARKER_PREFIX}head={head_sha}:base={base_sha} -->"
@@ -2791,8 +3045,22 @@ def _post_pr_block(
         ["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "needs-human-review"],
         env=gh_env,
     )
-    if rc != 0 and _is_missing_label_error(out_l, err_l):
-        run_command(["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "blocked"], env=gh_env)
+    if rc != 0:
+        if _is_missing_label_error(out_l, err_l):
+            rc_fb, out_fb, err_fb = run_command(
+                ["gh", "pr", "edit", str(pr_number), "--repo", repo, "--add-label", "blocked"],
+                env=gh_env,
+            )
+            if rc_fb != 0:
+                print(
+                    f"::warning::Failed to add fallback 'blocked' label on PR #{pr_number}: {err_fb or out_fb}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"::warning::Failed to add 'needs-human-review' label on PR #{pr_number}: {err_l or out_l}",
+                file=sys.stderr,
+            )
 
 
 def _post_issue_block(
@@ -2806,7 +3074,14 @@ def _post_issue_block(
 ) -> None:
     if marker:
         has_marker = _issue_already_has_comment(repo, issue_number, marker, gh_env=gh_env)
-        if has_marker is not False:
+        if has_marker is True:
+            return
+        if has_marker is None:
+            print(
+                f"::warning::Could not verify existing comments on issue #{issue_number}; "
+                "skipping duplicate block post.",
+                file=sys.stderr,
+            )
             return
     full_body = f"{comment_body}\n\n{marker}" if marker else comment_body
     rc_c, out_c, err_c = run_command(
@@ -2822,8 +3097,22 @@ def _post_issue_block(
         ["gh", "issue", "edit", str(issue_number), "--repo", repo, "--add-label", "needs-human-review"],
         env=gh_env,
     )
-    if rc != 0 and _is_missing_label_error(out_l, err_l):
-        run_command(["gh", "issue", "edit", str(issue_number), "--repo", repo, "--add-label", "blocked"], env=gh_env)
+    if rc != 0:
+        if _is_missing_label_error(out_l, err_l):
+            rc_fb, out_fb, err_fb = run_command(
+                ["gh", "issue", "edit", str(issue_number), "--repo", repo, "--add-label", "blocked"],
+                env=gh_env,
+            )
+            if rc_fb != 0:
+                print(
+                    f"::warning::Failed to add fallback 'blocked' label on issue #{issue_number}: {err_fb or out_fb}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"::warning::Failed to add 'needs-human-review' label on issue #{issue_number}: {err_l or out_l}",
+                file=sys.stderr,
+            )
 
 
 def _is_blocking_attention_result(result: ResolutionResult) -> bool:
@@ -2842,10 +3131,8 @@ def _is_blocking_attention_result(result: ResolutionResult) -> bool:
 def _emit_attention_report(results: Sequence[ResolutionResult], *, fail_on_blocked: bool) -> int:
     """Surface blocking/error items to GitHub Actions annotations & step summary; return exit code."""
     errors = [r for r in results if r.action == "error"]
-    attention = [r for r in results if _is_blocking_attention_result(r)]
+    attention = [r for r in results if _is_blocking_attention_result(r)] if fail_on_blocked else errors
     if not attention:
-        return 0 if not errors else 1
-    if not fail_on_blocked:
         return 0 if not errors else 1
 
     lines = [
@@ -2907,6 +3194,12 @@ def _query_pr_checks(
         passing = [c for c, b in zip(check_dicts, buckets, strict=True) if b == "pass"]
         if not passing:
             return "pending", "No passing CI checks yet (only skipped/neutral checks reported)", check_dicts
+        if rc == 1:
+            return (
+                "fail",
+                f"gh pr checks exited 1 without failing check buckets ({len(check_dicts)} checks)",
+                check_dicts,
+            )
 
         return "pass", f"All {len(check_dicts)} CI checks passing", check_dicts
 
@@ -3094,6 +3387,8 @@ def _inspect_and_sync_issue_pr_ci(
     if any(p == ".github" or p.startswith(".github/") for p in touched_paths):
         if os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() == "true":
             return "pending", detail
+        if status == "pending" and _checks_cover_ci_gate(checks, require_pass=False):
+            return "pending", detail
         return (
             "fail",
             "Refusing workflow_dispatch commit status sync for PR modifying .github/ workflows; "
@@ -3125,18 +3420,17 @@ def _inspect_and_sync_issue_pr_ci(
         return "pending", detail
 
     matching_runs = [r for r in runs if isinstance(r, Mapping) and str(r.get("headSha", "") or "") == head_sha]
-    if os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() != "true":
-        matching_runs = [
-            r
-            for r in matching_runs
-            if not (
-                str(r.get("event", "") or "").lower() == "pull_request"
-                and (
-                    str(r.get("status", "") or "").lower() == "waiting"
-                    or str(r.get("conclusion", "") or "").lower() == "action_required"
-                )
+    matching_runs = [
+        r
+        for r in matching_runs
+        if not (
+            str(r.get("event", "") or "").lower() == "pull_request"
+            and (
+                str(r.get("status", "") or "").lower() == "waiting"
+                or str(r.get("conclusion", "") or "").lower() == "action_required"
             )
-        ]
+        )
+    ]
     if not matching_runs:
         if (
             not dry_run
@@ -3146,6 +3440,11 @@ def _inspect_and_sync_issue_pr_ci(
             return "pending", f"No ci.yml run found for commit {head_sha}"
         return "pending", detail
 
+    def _run_sort_key(run: Mapping[str, object]) -> int:
+        rid = run.get("databaseId")
+        return rid if isinstance(rid, int) and not isinstance(rid, bool) else 0
+
+    matching_runs.sort(key=_run_sort_key, reverse=True)
     latest_run = matching_runs[0]
     run_id = latest_run.get("databaseId")
     if not isinstance(run_id, int) or run_id <= 0:
@@ -3263,7 +3562,22 @@ def _is_pending_checks_merge_error(combined_err: str) -> bool:
     low = combined_err.lower()
     if any(
         tok in low
-        for tok in ("failed", "failing", "unsuccessful", "cancelled", "canceled", "timed out", "did not pass")
+        for tok in (
+            "failed",
+            "failing",
+            "unsuccessful",
+            "cancelled",
+            "canceled",
+            "timed out",
+            "did not pass",
+            "has not succeeded",
+            "error",
+            "stale",
+            "action_required",
+            "startup_failure",
+            "skipped",
+            "neutral",
+        )
     ):
         return False
     if any(
@@ -3305,6 +3619,8 @@ def _is_transient_or_waiting_merge_error(merge_err: str | None) -> bool:
             "secondary rate",
             "connection reset",
             "unexpected eof",
+            "timed out",
+            "temporary failure",
             "tls handshake timeout",
             "dial tcp",
             "network is unreachable",
@@ -3408,7 +3724,9 @@ def _approve_and_merge_pr(
             pr_meta=pr_meta if is_issue_branch else None,
         )
     touches_wf = ecosystem == "github-actions" or _touches_workflow_paths(_extract_pr_changed_files(pr_meta))
-    match_head_args = ["--match-head-commit", head_sha] if _FULL_SHA_RE.fullmatch(head_sha) else []
+    if not _FULL_SHA_RE.fullmatch(head_sha):
+        return False, False, None, f"Refusing merge without valid 40-char headRefOid (got {head_sha!r})"
+    match_head_args = ["--match-head-commit", head_sha]
     merge_base_cmd = ["gh", "pr", "merge", str(pr_number), "--repo", repo]
     auto_merge_cmd = [*merge_base_cmd, "--auto", "--squash", "--delete-branch", *match_head_args]
     squash_merge_cmd = [*merge_base_cmd, "--squash", "--delete-branch", *match_head_args]
@@ -3489,6 +3807,15 @@ def _approve_and_merge_pr(
             )
         if not _is_clean_status_automerge_error(combined_auto_err):
             return approved, False, approval_note, f"{ci_detail}; auto-merge failed: {err_auto or out_auto}"
+        recheck_status, recheck_detail, recheck_checks = _query_pr_checks(repo, pr_number, gh_env=gh_env)
+        if recheck_status != "pass" or not _checks_cover_ci_gate(recheck_checks, require_pass=True):
+            return (
+                approved,
+                False,
+                approval_note,
+                f"Timed out waiting for CI checks: auto-merge reported clean status before checks passed "
+                f"({recheck_detail})",
+            )
 
     rc_merge, out_merge, err_merge = run_command(
         squash_merge_cmd,
@@ -3725,6 +4052,7 @@ def _fetch_pr_head_ref(
             raise RuntimeError(f"Failed to fetch PR #{checked_pr} head: {err}")
         rc_sha, sha, err_sha = run_command(["git", "rev-parse", pr_ref], cwd=repo_dir)
         if rc_sha != 0 or not sha:
+            run_command(["git", "update-ref", "-d", pr_ref], cwd=repo_dir, timeout=30.0)
             raise RuntimeError(f"Failed to resolve PR #{checked_pr} head SHA: {err_sha}")
     return pr_ref, sha
 
@@ -3848,18 +4176,25 @@ def _verify_pr_against_base(
             if not fetched_ok:
                 return None, None, None, None, f"Could not fetch base branch {base_ref}"
             base_target = fetched_base
-        raw_pr_ref, raw_pr_head = _fetch_pr_head_ref(repo_dir, pr_number, gh_env=gh_env)
-        if isinstance(raw_pr_ref, bool):
-            pr_ref = str(raw_pr_head)
-            pr_head_sha = ""
-        else:
-            pr_ref = str(raw_pr_ref)
-            pr_head_sha = str(raw_pr_head)
-        if out_meta is not None:
-            out_meta["base_commit_sha"] = base_target
-            out_meta["pr_head_sha"] = pr_head_sha
-
+        pr_ref = ""
+        pr_head_sha = ""
         try:
+            try:
+                raw_pr_ref, raw_pr_head = _fetch_pr_head_ref(repo_dir, pr_number, gh_env=gh_env)
+            except Exception as exc:
+                return None, None, None, None, f"Failed to fetch PR #{pr_number} head: {exc}"
+            if isinstance(raw_pr_ref, bool):
+                if not raw_pr_ref:
+                    return None, None, None, None, str(raw_pr_head)
+                pr_ref = str(raw_pr_head)
+                pr_head_sha = ""
+            else:
+                pr_ref = str(raw_pr_ref)
+                pr_head_sha = str(raw_pr_head)
+            if out_meta is not None:
+                out_meta["base_commit_sha"] = base_target
+                out_meta["pr_head_sha"] = pr_head_sha
+
             _create_isolated_worktree(repo_dir, after_wt, base_target)
             merged_ok, merge_err_msg = _trial_merge_pr_head(after_wt, pr_head_sha or pr_ref)
             if not merged_ok:
@@ -3920,7 +4255,8 @@ def _verify_pr_against_base(
         finally:
             _remove_worktree(repo_dir, before_wt)
             _remove_worktree(repo_dir, after_wt)
-            _cleanup_ref(repo_dir, pr_ref)
+            if pr_ref:
+                _cleanup_ref(repo_dir, pr_ref)
 
 
 def _evaluate_and_resolve_single_pr(
@@ -4159,7 +4495,12 @@ def _evaluate_and_resolve_single_pr(
         ):
             msg = prep_err or "Verification failed before snapshots completed"
             low_msg = msg.lower()
-            is_fetch_err = "could not fetch base branch" in low_msg or "failed to fetch base" in low_msg
+            is_fetch_err = (
+                "could not fetch base branch" in low_msg
+                or "failed to fetch base" in low_msg
+                or "failed to fetch pr #" in low_msg
+                or "failed to resolve pr #" in low_msg
+            )
             if is_fetch_err:
                 return ResolutionResult(
                     kind="pr",
@@ -4210,7 +4551,16 @@ def _evaluate_and_resolve_single_pr(
                             details={"rebased": True, "update": asdict(update), "pr_head_sha": verified_head_sha},
                         )
                     detail = err_rebase or out_rebase or f"exit {rc_rebase}"
-                    msg = f"{msg}; failed to post @dependabot rebase comment: {detail}"
+                    return ResolutionResult(
+                        kind="pr",
+                        number=pr_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=f"{msg}; failed to post @dependabot rebase comment: {detail}",
+                        details={"deferred": True, "update": asdict(update), "pr_head_sha": verified_head_sha},
+                    )
             block_comment = f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {msg}"
             block_marker = (
                 _blocked_marker(verified_head_sha, verified_base_sha, breaking=is_containment_err)
@@ -4244,6 +4594,28 @@ def _evaluate_and_resolve_single_pr(
                     "needs_rebase": is_conflict,
                     "audit_comment": block_comment,
                 },
+            )
+
+        if (
+            head_sha
+            and _FULL_SHA_RE.fullmatch(head_sha)
+            and _FULL_SHA_RE.fullmatch(verified_head_sha)
+            and verified_head_sha != head_sha
+        ):
+            if attempt < _MAX_REVERIFY_ATTEMPTS:
+                continue
+            return ResolutionResult(
+                kind="pr",
+                number=pr_number,
+                action="blocked",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary=(
+                    f"PR #{pr_number} head moved before git fetch "
+                    f"({head_sha[:12]} -> {verified_head_sha[:12]}); deferred."
+                ),
+                details={"deferred": True, "update": asdict(update)},
             )
 
         if after_only:
@@ -4346,7 +4718,7 @@ def _evaluate_and_resolve_single_pr(
             )
             marker = _blocked_marker(
                 verified_head_sha,
-                before_snap.commit_sha,
+                "" if is_inconclusive_ai else before_snap.commit_sha,
                 breaking=is_breaking_block,
             )
             if not dry_run:
@@ -4359,6 +4731,17 @@ def _evaluate_and_resolve_single_pr(
                     marker=marker,
                     existing_comments=existing_comments,
                 )
+            block_details: dict[str, object] = {
+                "base_commit_sha": before_snap.commit_sha,
+                "pr_head_sha": verified_head_sha,
+                "use_ai": bool(use_ai),
+                "update": asdict(update),
+                "loss_report": asdict(loss_report),
+                "breaking_report": asdict(breaking_report),
+                "audit_comment": comment,
+            }
+            if is_inconclusive_ai:
+                block_details["deferred"] = True
             return ResolutionResult(
                 kind="pr",
                 number=pr_number,
@@ -4367,15 +4750,7 @@ def _evaluate_and_resolve_single_pr(
                 merged=False,
                 closed=False,
                 summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
-                details={
-                    "base_commit_sha": before_snap.commit_sha,
-                    "pr_head_sha": verified_head_sha,
-                    "use_ai": bool(use_ai),
-                    "update": asdict(update),
-                    "loss_report": asdict(loss_report),
-                    "breaking_report": asdict(breaking_report),
-                    "audit_comment": comment,
-                },
+                details=block_details,
             )
 
         if snapshot_dir is not None:
@@ -4476,7 +4851,7 @@ def _evaluate_and_resolve_single_pr(
                         "--repo",
                         repo,
                         "--json",
-                        "author,isDraft,isCrossRepository,headRepositoryOwner,mergeStateStatus,headRefOid,files,comments,state",
+                        "author,isDraft,isCrossRepository,headRepositoryOwner,baseRefName,mergeStateStatus,headRefOid,files,comments,state",
                     ],
                     gh_env=gh_env,
                 )
@@ -4540,6 +4915,50 @@ def _evaluate_and_resolve_single_pr(
                     summary=f"PR #{pr_number} failed trust re-check before merge: {still_reason}",
                     details={"trust_reason": still_reason},
                 )
+            refreshed_base_ref = str(latest_meta.get("baseRefName", "") or "")
+            if refreshed_base_ref and refreshed_base_ref != base_ref:
+                if attempt < _MAX_REVERIFY_ATTEMPTS:
+                    continue
+                return ResolutionResult(
+                    kind="pr",
+                    number=pr_number,
+                    action="blocked",
+                    approved=False,
+                    merged=False,
+                    closed=False,
+                    summary=(
+                        f"PR #{pr_number} base branch changed during verification "
+                        f"({base_ref} -> {refreshed_base_ref}); deferred."
+                    ),
+                    details={"deferred": True, "update": asdict(update)},
+                )
+            refreshed_files = _extract_pr_changed_files(latest_meta)
+            if refreshed_files:
+                still_contained, still_violations = verify_changed_files_containment(refreshed_files, update.ecosystem)
+                if not still_contained:
+                    viol_msg = (
+                        f"Refreshed changed files violate ecosystem '{update.ecosystem}' containment: "
+                        f"{', '.join(still_violations)}"
+                    )
+                    if not dry_run:
+                        _post_pr_block(
+                            repo,
+                            pr_number,
+                            f"### Dependabot Auto-Resolver Blocked PR #{pr_number}\n\n- {viol_msg}",
+                            gh_env=gh_env,
+                            marker=_blocked_marker(verified_head_sha, breaking=True) if verified_head_sha else None,
+                            existing_comments=_comment_bodies(latest_meta) or existing_comments,
+                        )
+                    return ResolutionResult(
+                        kind="pr",
+                        number=pr_number,
+                        action="blocked",
+                        approved=False,
+                        merged=False,
+                        closed=False,
+                        summary=viol_msg,
+                        details={"violations": list(still_violations), "update": asdict(update)},
+                    )
             refreshed_head_sha = str(latest_meta.get("headRefOid", ""))
             if not _FULL_SHA_RE.fullmatch(verified_head_sha) or refreshed_head_sha != verified_head_sha:
                 if _FULL_SHA_RE.fullmatch(verified_head_sha) and attempt < _MAX_REVERIFY_ATTEMPTS:
@@ -4588,13 +5007,8 @@ def _evaluate_and_resolve_single_pr(
                 rebase_requested = bool(merge_err and "triggered @dependabot rebase" in merge_err)
                 is_wf_perm_block = bool(merge_err and "lacks 'workflows' permission" in merge_err)
                 is_transient_or_wait = _is_transient_or_waiting_merge_error(merge_err)
-                is_ci_block = bool(
-                    merge_err
-                    and (
-                        merge_err.startswith("Failing CI checks:")
-                        or merge_err.startswith("Timed out waiting for CI checks:")
-                    )
-                )
+                is_ci_timeout = bool(merge_err and merge_err.startswith("Timed out waiting for CI checks:"))
+                is_ci_block = bool(merge_err and (merge_err.startswith("Failing CI checks:") or is_ci_timeout))
                 touches_wf = update.ecosystem == "github-actions" or _touches_workflow_paths(changed_files)
                 should_label = not touches_wf and not is_transient_or_wait and not is_ci_block
                 if not rebase_requested and not is_transient_or_wait:
@@ -4607,15 +5021,15 @@ def _evaluate_and_resolve_single_pr(
                         add_label=should_label,
                         marker=_blocked_marker(
                             verified_head_sha,
-                            before_snap.commit_sha,
-                            breaking=is_wf_perm_block,
+                            "" if is_ci_block else before_snap.commit_sha,
+                            workflows_perm=is_wf_perm_block,
                         ),
                         existing_comments=_comment_bodies(latest_meta) or existing_comments,
                     )
                 details: dict[str, object] = {"approval_note": approval_note, "update": asdict(update)}
                 if rebase_requested:
                     details["rebased"] = True
-                elif is_transient_or_wait:
+                elif is_transient_or_wait or is_ci_timeout:
                     details["deferred"] = True
                 return ResolutionResult(
                     kind="pr",
@@ -4846,10 +5260,12 @@ def _find_matching_dependabot_pr(
         title_lower = title.lower()
         if pkg_re is not None and pkg_re.search(title_lower) is not None:
             pr_files = _extract_pr_changed_files(pr)
+            pr_eco = _infer_ecosystem_from_files(pr_files, title, searchable_body)
             if update.ecosystem != "unknown":
-                pr_eco = _infer_ecosystem_from_files(pr_files, title, searchable_body)
                 if pr_eco != "unknown" and pr_eco != update.ecosystem:
                     continue
+            elif state == "MERGED":
+                continue
             if update.to_version.strip():
                 if _pr_title_matches_target_version(title, searchable_body, pr_files, update.to_version):
                     if state == "OPEN" and pkg_open is None:
@@ -4859,7 +5275,7 @@ def _find_matching_dependabot_pr(
             elif state == "OPEN" and pkg_open is None:
                 pkg_open = pr
 
-    return branch_merged or ref_open or ref_merged or pkg_open or pkg_merged
+    return ref_open or pkg_open or branch_merged or ref_merged or pkg_merged
 
 
 def _resolve_github_action_commit_sha(pkg: str, target: str, *, gh_env: Mapping[str, str]) -> str:
@@ -4922,9 +5338,57 @@ def _is_prerelease_version(raw: str) -> bool:
     cleaned = raw.strip().lstrip("vV=<>~^!").split("+", 1)[0]
     if re.search(r"-(?:\d+|alpha|beta|rc|pre|dev|preview|canary|nightly|[a-z]+\d*)", cleaned, re.IGNORECASE):
         return True
-    if re.search(r"\d\.?(?:alpha|beta|rc|pre|preview|dev|a|b)\d*(?:$|\.)", cleaned, re.IGNORECASE):
+    if re.search(r"\d\.?(?:alpha|beta|rc|pre|preview|dev|a|b|c)\d*(?:$|\.)", cleaned, re.IGNORECASE):
         return True
     return False
+
+
+_VER_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[vV=<>~^!]*\s*(?P<rel>\d+(?:\.\d+)*)"
+    r"(?:(?:[-.]?(?P<pre_kind>dev|alpha|beta|rc|pre|preview|canary|nightly|post|a|b|c))[-.]?(?P<pre_num>\d+)?|"
+    r"-(?P<semi_pre>[0-9A-Za-z._-]+))?",
+    re.IGNORECASE,
+)
+
+
+def _parse_version_key(raw: str) -> tuple[tuple[int, ...], int, int, str] | None:
+    cleaned = raw.strip().split("+", 1)[0]
+    if not cleaned:
+        return None
+    if "," in cleaned:
+        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+        for part in parts:
+            if part.startswith((">=", ">")):
+                cleaned = part
+                break
+        else:
+            cleaned = parts[0]
+    m = _VER_KEY_RE.match(cleaned)
+    if m is None:
+        return None
+    rel_parts = [int(p) for p in m.group("rel").split(".")]
+    while len(rel_parts) > 1 and rel_parts[-1] == 0:
+        rel_parts.pop()
+    rel = tuple(rel_parts)
+    pre_kind = (m.group("pre_kind") or "").lower()
+    pre_num_s = m.group("pre_num")
+    pre_num = int(pre_num_s) if pre_num_s is not None else 0
+    semi_pre = (m.group("semi_pre") or "").lower()
+    if pre_kind == "dev":
+        return (rel, 0, pre_num, "")
+    if pre_kind in {"a", "alpha"}:
+        return (rel, 1, pre_num, "")
+    if pre_kind in {"b", "beta"}:
+        return (rel, 2, pre_num, "")
+    if pre_kind in {"c", "rc", "pre", "preview"}:
+        return (rel, 3, pre_num, "")
+    if pre_kind in {"canary", "nightly"}:
+        return (rel, 0, pre_num, pre_kind)
+    if pre_kind == "post":
+        return (rel, 5, pre_num, "")
+    if semi_pre:
+        return (rel, 3, 0, semi_pre)
+    return (rel, 4, 0, "")
 
 
 def _cargo_compat_key(ver: tuple[int, int, int]) -> tuple[int, ...]:
@@ -4969,33 +5433,30 @@ def _cargo_lock_satisfies_version(
     from_version: str = "",
 ) -> bool:
     target_ver = _parse_semver_tuple(clean_ver)
-    if target_ver is None:
+    target_key = _parse_version_key(clean_ver)
+    if target_ver is None or target_key is None:
         return False
-    target_is_pre = _is_prerelease_version(clean_ver)
     entries = _read_cargo_lock_entries(rust_dir, pkg)
     if not entries:
         return False
     from_clean = from_version.lstrip("vV=<>~^!").strip()
-    from_ver = _parse_semver_tuple(from_clean) if from_clean else None
-    if from_ver is not None and any(
-        ver == from_ver and _is_prerelease_version(raw) == _is_prerelease_version(from_clean) for raw, ver in entries
-    ):
+    from_key = _parse_version_key(from_clean) if from_clean else None
+    if from_key is not None and any(_parse_version_key(raw) == from_key for raw, _ in entries):
         return False
 
-    def _entry_satisfies(raw_ver: str, ver: tuple[int, int, int]) -> bool:
-        if ver > target_ver:
-            return True
-        if ver < target_ver:
+    def _entry_satisfies(raw_ver: str) -> bool:
+        entry_key = _parse_version_key(raw_ver)
+        if entry_key is None:
             return False
-        if _is_prerelease_version(raw_ver) and not target_is_pre:
-            return False
-        return True
+        return entry_key >= target_key
 
+    if from_key is None and len(entries) > 1:
+        return all(_entry_satisfies(raw) for raw, _ in entries)
     target_compat = _cargo_compat_key(target_ver)
     same_series = [(raw, ver) for raw, ver in entries if _cargo_compat_key(ver) == target_compat]
     if same_series:
-        return all(_entry_satisfies(raw, ver) for raw, ver in same_series)
-    return all(_entry_satisfies(raw, ver) for raw, ver in entries)
+        return all(_entry_satisfies(raw) for raw, _ in same_series)
+    return all(_entry_satisfies(raw) for raw, _ in entries)
 
 
 def _runtime_pip_packages_in_pyproject(pyproject_text: str) -> set[str]:
@@ -5062,6 +5523,10 @@ def _rewrite_pyproject_pip_requirement(
     def _ver_ge(
         cur_raw: str, cur_ver: tuple[int, int, int] | None, tgt_raw: str, tgt_ver: tuple[int, int, int] | None
     ) -> bool:
+        cur_key = _parse_version_key(cur_raw) if cur_raw else None
+        tgt_key = _parse_version_key(tgt_raw) if tgt_raw else None
+        if cur_key is not None and tgt_key is not None:
+            return cur_key >= tgt_key
         if cur_ver is None or tgt_ver is None:
             return False
         if cur_ver > tgt_ver:
@@ -5071,6 +5536,15 @@ def _rewrite_pyproject_pip_requirement(
         if _is_prerelease_version(cur_raw) and not _is_prerelease_version(tgt_raw):
             return False
         return True
+
+    def _with_ne(core_spec: str, ne_clauses: Sequence[str]) -> str:
+        if not ne_clauses:
+            return core_spec
+        parts = [p.strip() for p in core_spec.split(",") if p.strip()]
+        for ne in ne_clauses:
+            if ne not in parts:
+                parts.append(ne)
+        return ",".join(parts)
 
     def _replace(match: re.Match[str]) -> str:
         nonlocal matches, satisfied_count
@@ -5082,12 +5556,37 @@ def _rewrite_pyproject_pip_requirement(
         suffix = f"{marker}{quote}"
 
         floor_m = re.search(r">=\s*([0-9A-Za-z._-]+)", spec)
+        gt_m = re.search(r"(?<!>)>(?!=)\s*([0-9A-Za-z._-]+)", spec)
         upper_m = re.search(r"(?<!<)<(?!=)\s*([0-9A-Za-z._-]+)", spec)
+        le_m = re.search(r"<=\s*([0-9A-Za-z._-]+)", spec)
+        ne_clauses = [re.sub(r"\s+", "", p) for p in spec.split(",") if p.strip().startswith("!=")]
         floor_raw = floor_m.group(1) if floor_m else ""
         floor_ver = _parse_semver_tuple(floor_raw) if floor_raw else None
         upper_raw = upper_m.group(1) if upper_m else ""
         upper_ver = _parse_semver_tuple(upper_raw) if upper_raw else None
+        le_raw = le_m.group(1) if le_m else ""
+        le_ver = _parse_semver_tuple(le_raw) if le_raw else None
         spec_compact = re.sub(r"\s+", "", spec)
+
+        if target.startswith(">") and not target.startswith(">="):
+            target_compact = re.sub(r"\s+", "", target)
+            target_gt_m = re.search(r"(?<!>)>(?!=)\s*([0-9A-Za-z._-]+)", target)
+            target_gt_raw = target_gt_m.group(1) if target_gt_m else clean_ver
+            target_gt_key = _parse_version_key(target_gt_raw)
+            cur_gt_key = _parse_version_key(gt_m.group(1)) if gt_m else None
+            cur_ge_key = _parse_version_key(floor_raw) if floor_raw else None
+            if spec_compact == target_compact or (
+                target_gt_key is not None
+                and (
+                    (cur_gt_key is not None and cur_gt_key >= target_gt_key)
+                    or (cur_ge_key is not None and cur_ge_key > target_gt_key)
+                )
+            ):
+                satisfied_count += 1
+                return match.group(0)
+            if floor_m is not None or gt_m is not None:
+                return f"{prefix}{_with_ne(target_compact, ne_clauses)}{suffix}"
+            return match.group(0)
 
         if target.startswith((">=", "<")):
             target_compact = re.sub(r"\s+", "", target)
@@ -5101,16 +5600,16 @@ def _rewrite_pyproject_pip_requirement(
             target_le_raw = target_le_m.group(1) if target_le_m else ""
             target_le_ver = _parse_semver_tuple(target_le_raw) if target_le_raw else None
 
-            if is_runtime and ("<" in target or upper_raw):
+            if is_runtime and ("<" in target or upper_raw or le_raw):
                 if target_floor_m is None:
                     return match.group(0)
                 keep_floor = (
                     floor_raw if _ver_ge(floor_raw, floor_ver, target_floor_raw, target_floor_ver) else target_floor_raw
                 )
-                if _ver_ge(floor_raw, floor_ver, target_floor_raw, target_floor_ver) and not upper_raw:
+                if _ver_ge(floor_raw, floor_ver, target_floor_raw, target_floor_ver) and not upper_raw and not le_raw:
                     satisfied_count += 1
                     return match.group(0)
-                return f"{prefix}>={keep_floor}{suffix}"
+                return f"{prefix}{_with_ne(f'>={keep_floor}', ne_clauses)}{suffix}"
 
             if target.startswith("<=") and target_floor_m is None:
                 return match.group(0)
@@ -5120,8 +5619,8 @@ def _rewrite_pyproject_pip_requirement(
                     satisfied_count += 1
                     return match.group(0)
                 if floor_m is not None:
-                    return f"{prefix}>={floor_raw},<{target_upper_raw}{suffix}"
-                return f"{prefix}{target_compact}{suffix}"
+                    return f"{prefix}{_with_ne(f'>={floor_raw},<{target_upper_raw}', ne_clauses)}{suffix}"
+                return f"{prefix}{_with_ne(target_compact, ne_clauses)}{suffix}"
 
             if not is_runtime and target_floor_m is not None and target_le_m is not None and target_upper_m is None:
                 keep_floor = (
@@ -5136,7 +5635,7 @@ def _rewrite_pyproject_pip_requirement(
                     ):
                         satisfied_count += 1
                         return match.group(0)
-                    return f"{prefix}>={keep_floor},<={target_le_raw}{suffix}"
+                    return f"{prefix}{_with_ne(f'>={keep_floor},<={target_le_raw}', ne_clauses)}{suffix}"
                 return match.group(0)
 
             if spec_compact == target_compact:
@@ -5147,7 +5646,7 @@ def _rewrite_pyproject_pip_requirement(
                     satisfied_count += 1
                     return match.group(0)
                 if floor_m is not None and target_upper_m is not None:
-                    return f"{prefix}>={floor_raw},<{target_upper_raw}{suffix}"
+                    return f"{prefix}{_with_ne(f'>={floor_raw},<{target_upper_raw}', ne_clauses)}{suffix}"
             # Preserve deliberate existing upper bound only when strictly above the target floor.
             if (
                 floor_m is not None
@@ -5158,30 +5657,56 @@ def _rewrite_pyproject_pip_requirement(
                 and target_floor_ver < upper_ver
             ):
                 if target_upper_ver is None or upper_ver > target_upper_ver:
-                    return f"{prefix}>={target_floor_raw},<{upper_raw}{suffix}"
-            return f"{prefix}{target_compact}{suffix}"
+                    return f"{prefix}{_with_ne(f'>={target_floor_raw},<{upper_raw}', ne_clauses)}{suffix}"
+            if (
+                floor_m is not None
+                and target_floor_m is not None
+                and le_raw
+                and not upper_raw
+                and target_floor_ver is not None
+                and le_ver is not None
+                and target_floor_ver <= le_ver
+            ):
+                return f"{prefix}{_with_ne(f'>={target_floor_raw},<={le_raw}', ne_clauses)}{suffix}"
+            return f"{prefix}{_with_ne(target_compact, ne_clauses)}{suffix}"
 
         if upper_raw:
             if target_ver is not None and upper_ver is not None and target_ver < upper_ver:
                 if _ver_ge(floor_raw, floor_ver, clean_ver, target_ver):
                     satisfied_count += 1
                     return match.group(0)
-                return f"{prefix}>={clean_ver},<{upper_raw}{suffix}"
+                return f"{prefix}{_with_ne(f'>={clean_ver},<{upper_raw}', ne_clauses)}{suffix}"
             if is_runtime:
                 if _ver_ge(floor_raw, floor_ver, clean_ver, target_ver):
                     satisfied_count += 1
                     return match.group(0)
-                return f"{prefix}>={clean_ver}{suffix}"
+                return f"{prefix}{_with_ne(f'>={clean_ver}', ne_clauses)}{suffix}"
             if target_ver is not None and not target_is_pre:
                 new_upper = _bump_upper_bound_preserving_precision(upper_raw, target_ver)
-                return f"{prefix}>={clean_ver},<{new_upper}{suffix}"
+                return f"{prefix}{_with_ne(f'>={clean_ver},<{new_upper}', ne_clauses)}{suffix}"
+            return match.group(0)
+
+        if le_raw:
+            if target_ver is not None and le_ver is not None and target_ver <= le_ver:
+                if _ver_ge(floor_raw, floor_ver, clean_ver, target_ver):
+                    satisfied_count += 1
+                    return match.group(0)
+                return f"{prefix}{_with_ne(f'>={clean_ver},<={le_raw}', ne_clauses)}{suffix}"
+            if is_runtime:
+                if _ver_ge(floor_raw, floor_ver, clean_ver, target_ver):
+                    satisfied_count += 1
+                    return match.group(0)
+                return f"{prefix}{_with_ne(f'>={clean_ver}', ne_clauses)}{suffix}"
+            if target_ver is not None and not target_is_pre:
+                new_upper = _bump_upper_bound_preserving_precision(le_raw, target_ver)
+                return f"{prefix}{_with_ne(f'>={clean_ver},<{new_upper}', ne_clauses)}{suffix}"
             return match.group(0)
 
         if _ver_ge(floor_raw, floor_ver, clean_ver, target_ver):
             satisfied_count += 1
             return match.group(0)
         if floor_m is not None:
-            return f"{prefix}>={clean_ver}{suffix}"
+            return f"{prefix}{_with_ne(f'>={clean_ver}', ne_clauses)}{suffix}"
         return match.group(0)
 
     updated = req_re.sub(_replace, text)
@@ -5249,19 +5774,32 @@ def _apply_deterministic_issue_update(
                     seen_vers.add(raw_v)
 
             if clean_ver:
+                from_key = _parse_version_key(from_clean) if from_clean else None
+                clean_key = _parse_version_key(clean_ver)
                 precise_candidates = (
-                    [raw_v for raw_v, parsed_v in locked_entries if from_ver is not None and parsed_v == from_ver]
-                    if from_ver is not None and any(parsed_v == from_ver for _, parsed_v in locked_entries)
+                    [
+                        raw_v
+                        for raw_v, _ in locked_entries
+                        if from_key is not None and _parse_version_key(raw_v) == from_key
+                    ]
+                    if from_key is not None
+                    and any(_parse_version_key(raw_v) == from_key for raw_v, _ in locked_entries)
                     else [
                         raw_v
                         for raw_v in candidates
                         if target_ver is None
+                        or clean_key is None
                         or any(
-                            rv == raw_v and _cargo_compat_key(pv) == _cargo_compat_key(target_ver) and pv < target_ver
+                            rv == raw_v
+                            and _cargo_compat_key(pv) == _cargo_compat_key(target_ver)
+                            and (rk := _parse_version_key(rv)) is not None
+                            and rk < clean_key
                             for rv, pv in locked_entries
                         )
                     ]
                 )
+                precise_updated: list[str] = []
+                precise_failed: list[str] = []
                 last_err = ""
                 for raw_v in dict.fromkeys(precise_candidates):
                     spec = f"{pkg}@{raw_v}"
@@ -5273,8 +5811,18 @@ def _apply_deterministic_issue_update(
                         timeout=180.0,
                     )
                     if rc_upd == 0:
-                        return True, f"Updated cargo dependency {spec} -> {target}"
-                    last_err = err_upd
+                        precise_updated.append(spec)
+                    else:
+                        precise_failed.append(spec)
+                        last_err = err_upd
+                if precise_updated and not precise_failed:
+                    return True, f"Updated cargo dependency {', '.join(precise_updated)} -> {target}"
+                if precise_updated and precise_failed:
+                    return (
+                        False,
+                        f"cargo update -p {pkg} partially updated ({', '.join(precise_updated)}) "
+                        f"but failed for {', '.join(precise_failed)}: {last_err}",
+                    )
                 return False, f"cargo update -p {pkg} failed across matching multi-version specs: {last_err}"
 
             updated_specs: list[str] = []
@@ -5490,7 +6038,7 @@ def _find_branch_pr(
                 "--limit",
                 "10",
                 "--json",
-                "number,author,state,url,headRefName,headRefOid,isDraft,isCrossRepository,headRepositoryOwner,autoMergeRequest",
+                "number,author,state,url,headRefName,headRefOid,isDraft,isCrossRepository,headRepositoryOwner,labels,autoMergeRequest",
             ],
             gh_env=gh_env,
         )
@@ -5558,14 +6106,25 @@ def _recover_concurrent_branch_pr(
             details={"linked_pr": pr_num},
         )
     if state == "OPEN":
+        if not _is_trusted_candidate_pr_for_issue(pr, issue_number, repo=repo):
+            return ResolutionResult(
+                kind="issue",
+                number=issue_number,
+                action="blocked",
+                approved=False,
+                merged=False,
+                closed=False,
+                summary=f"Concurrent open PR #{pr_num} on {branch_name} is untrusted; blocked for review.",
+                details={"linked_pr": pr_num, "pr_state": "OPEN"},
+            )
         head_oid = str(pr.get("headRefOid", "") or "")
         if (
             pr.get("autoMergeRequest") is None
             and pr.get("isDraft") is not True
+            and not _has_blocked_label(pr)
             and _FULL_SHA_RE.fullmatch(head_oid)
-            and _is_trusted_candidate_pr_for_issue(pr, issue_number, repo=repo)
         ):
-            run_command(
+            rc_auto, out_auto, err_auto = run_command(
                 [
                     "gh",
                     "pr",
@@ -5582,6 +6141,11 @@ def _recover_concurrent_branch_pr(
                 env=gh_env,
                 timeout=60.0,
             )
+            if rc_auto != 0 and "already enabled" not in f"{err_auto}\n{out_auto}".lower():
+                print(
+                    f"::warning::Failed to arm auto-merge on concurrent PR #{pr_num}: {err_auto or out_auto}",
+                    file=sys.stderr,
+                )
         return ResolutionResult(
             kind="issue",
             number=issue_number,
@@ -5692,7 +6256,7 @@ def _evaluate_and_resolve_single_issue(
             str(matched_pr.get("headRefName", "")) == branch_name and matched_pr.get("isCrossRepository") is False
         )
         merge_state = str(matched_pr.get("mergeStateStatus", "")).upper()
-        if is_self_branch and merge_state == "DIRTY":
+        if is_self_branch and merge_state == "DIRTY" and not _has_blocked_label(matched_pr):
             dirty_oid = str(matched_pr.get("headRefOid", "") or "")
             dirty_marker = _issue_blocked_marker(dirty_oid or "unknown", reason_tag="dirty-refresh")
             has_dirty_in_pr = any(dirty_marker in comment for comment in _comment_bodies(matched_pr))
@@ -6474,6 +7038,11 @@ def _evaluate_and_resolve_single_issue(
             rc_local_sha, out_local_sha, _ = run_command(["git", "rev-parse", "HEAD"], cwd=after_wt, timeout=15.0)
             local_pushed_head_sha = out_local_sha.strip() if rc_local_sha == 0 else ""
             if pending_dirty_comment:
+                dirty_comment_body = pending_dirty_comment
+                if local_pushed_head_sha and local_pushed_head_sha != existing_pr_head_oid:
+                    pushed_marker = _issue_blocked_marker(local_pushed_head_sha, reason_tag="dirty-refresh")
+                    if pushed_marker not in dirty_comment_body:
+                        dirty_comment_body = f"{dirty_comment_body}\n{pushed_marker}"
                 rc_dirty_c, _, err_dirty_c = run_command(
                     [
                         "gh",
@@ -6483,7 +7052,7 @@ def _evaluate_and_resolve_single_issue(
                         "--repo",
                         repo,
                         "--body",
-                        pending_dirty_comment,
+                        dirty_comment_body,
                     ],
                     env=gh_env,
                 )
@@ -6801,7 +7370,7 @@ def resolve_dependabot_issues_parallel(
             "--limit",
             "1000",
             "--json",
-            "number,title,body,author,state,url,headRefName,headRefOid,isDraft,isCrossRepository,headRepositoryOwner,mergeStateStatus,labels,autoMergeRequest,files",
+            "number,title,body,author,state,url,headRefName,headRefOid,isDraft,isCrossRepository,headRepositoryOwner,mergeStateStatus,labels,autoMergeRequest,files,comments",
         ],
         gh_env=gh_env,
     )
@@ -6849,23 +7418,39 @@ def resolve_dependabot_issues_parallel(
 
 
 _BLOCKED_MARKER_PARSE_RE: Final[re.Pattern[str]] = re.compile(
-    r"<!-- dependabot-resolver:blocked:head=([0-9a-fA-F]*):(?:(breaking)|(transient)|base=([0-9a-fA-F]+)) -->"
+    r"<!-- dependabot-resolver:blocked:head=([0-9a-fA-F]*):"
+    r"(?:(breaking)|(workflows-perm)|(transient)|base=([0-9a-fA-F]+)) -->"
+)
+_ISSUE_BLOCKED_MARKER_PARSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"<!-- dependabot-resolver:issue-blocked:tag=([A-Za-z0-9._-]+)(?::base=([0-9a-fA-F]+))? -->"
 )
 
 
 def _is_pr_already_blocked(pr: Mapping[str, object], *, base_sha: str) -> bool:
     head_sha = str(pr.get("headRefOid", ""))
+    app_token_active = os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() == "true"
     comments = _comment_bodies(pr)
     markers: list[tuple[str, str, str]] = []
     for body in comments:
         for match in _BLOCKED_MARKER_PARSE_RE.finditer(body):
             m_head = match.group(1) or ""
-            m_kind = "breaking" if match.group(2) else ("transient" if match.group(3) else "base")
-            m_base = match.group(4) or ""
+            if match.group(2):
+                m_kind = "breaking"
+            elif match.group(3):
+                m_kind = "workflows-perm"
+            elif match.group(4):
+                m_kind = "transient"
+            else:
+                m_kind = "base"
+            m_base = match.group(5) or ""
             markers.append((m_head, m_kind, m_base))
 
     if head_sha:
         if any(m_head == head_sha and m_kind == "breaking" for m_head, m_kind, _ in markers):
+            return True
+        if not app_token_active and any(
+            m_head == head_sha and m_kind == "workflows-perm" for m_head, m_kind, _ in markers
+        ):
             return True
         if base_sha and any(
             m_head == head_sha and m_kind == "base" and m_base == base_sha for m_head, m_kind, m_base in markers
@@ -6880,10 +7465,62 @@ def _is_pr_already_blocked(pr: Mapping[str, object], *, base_sha: str) -> bool:
             return True
         if any(m_head == head_sha and m_kind == "breaking" for m_head, m_kind, _ in non_transient_markers):
             return True
+        if not app_token_active and any(
+            m_head == head_sha and m_kind == "workflows-perm" for m_head, m_kind, _ in non_transient_markers
+        ):
+            return True
         if not base_sha and any(m_head == head_sha and m_kind == "base" for m_head, m_kind, _ in non_transient_markers):
             return True
         return False
 
+    return False
+
+
+def _is_issue_already_blocked(
+    repo: str,
+    issue_number: int,
+    *,
+    base_sha: str,
+    gh_env: Mapping[str, str],
+) -> bool:
+    app_token_active = os.getenv("DEPENDABOT_APP_TOKEN_ACTIVE", "").strip().lower() == "true"
+    try:
+        raw_pages = _gh_json(
+            [
+                "api",
+                "--paginate",
+                "--slurp",
+                f"repos/{validate_repo(repo)}/issues/{issue_number}/comments?per_page=100",
+            ],
+            gh_env=gh_env,
+        )
+    except Exception:
+        return True
+    items: list[Mapping[str, object]] = []
+    if isinstance(raw_pages, list):
+        for entry in raw_pages:
+            if isinstance(entry, list):
+                items.extend(c for c in entry if isinstance(c, Mapping))
+            elif isinstance(entry, Mapping):
+                items.append(entry)
+    trusted_bodies = [str(c.get("body", "")) for c in items if _is_trusted_comment_author(c)]
+    markers: list[tuple[str, str]] = []
+    for body in trusted_bodies:
+        for match in _ISSUE_BLOCKED_MARKER_PARSE_RE.finditer(body):
+            markers.append((match.group(1), match.group(2) or ""))
+    if not markers:
+        return True
+    for tag, m_base in markers:
+        if tag == "dirty-refresh":
+            continue
+        if tag == "workflows-push":
+            if not app_token_active:
+                return True
+            continue
+        if tag.endswith("-dirty") or tag.endswith("-ci-fail"):
+            return True
+        if not base_sha or not m_base or m_base == base_sha:
+            return True
     return False
 
 
@@ -6946,9 +7583,11 @@ def discover_open_dependabot(
         ok, _ = is_trusted_dependabot_issue(issue)
         if not ok or "number" not in issue:
             continue
+        issue_num = validate_positive_int(issue["number"])
         if skip_blocked and _has_blocked_label(issue):
-            continue
-        issue_numbers.append(validate_positive_int(issue["number"]))
+            if _is_issue_already_blocked(checked_repo, issue_num, base_sha=base_sha, gh_env=env):
+                continue
+        issue_numbers.append(issue_num)
 
     return {"prs": sorted(pr_numbers), "issues": sorted(issue_numbers)}
 
@@ -6977,7 +7616,7 @@ def _discover_needs_baseline(
                 "--limit",
                 "1000",
                 "--json",
-                "number,state,headRefName,isCrossRepository,mergeStateStatus",
+                "number,author,state,headRefName,isDraft,isCrossRepository,headRepositoryOwner,mergeStateStatus",
             ],
             gh_env=gh_env,
         )
@@ -6988,7 +7627,7 @@ def _discover_needs_baseline(
 
     prs_by_branch: dict[str, list[Mapping[str, object]]] = {}
     for pr in prs_raw:
-        if not isinstance(pr, Mapping) or pr.get("isCrossRepository") is True:
+        if not isinstance(pr, Mapping) or pr.get("isCrossRepository") is not False:
             continue
         branch = str(pr.get("headRefName", "") or "")
         if branch:
@@ -6996,7 +7635,9 @@ def _discover_needs_baseline(
 
     for issue_num in issues:
         branch = f"fix/dependabot-issue-{issue_num}"
-        matching = prs_by_branch.get(branch, [])
+        matching = [
+            pr for pr in prs_by_branch.get(branch, []) if _is_trusted_candidate_pr_for_issue(pr, issue_num, repo=repo)
+        ]
         if not matching:
             return True
         has_clean_or_merged = False
@@ -7006,7 +7647,7 @@ def _discover_needs_baseline(
             if state == "MERGED":
                 has_clean_or_merged = True
                 break
-            if state == "OPEN" and merge_state != "DIRTY":
+            if state == "OPEN" and pr.get("isDraft") is not True and merge_state != "DIRTY":
                 has_clean_or_merged = True
                 break
         if not has_clean_or_merged:
@@ -7269,6 +7910,31 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
             summary=(f"Base branch moved ({before.commit_sha[:12]} -> {expected_base_sha[:12]}); deferred."),
             details={"deferred": True},
         )
+    elif (
+        args.approve_and_merge
+        and not args.dry_run
+        and (
+            not raw_repo_dir
+            or before.commit_sha in ("", "unknown")
+            or (
+                after.commit_sha not in ("", "unknown")
+                and after.commit_sha not in {before.commit_sha, str(pr_meta.get("headRefOid", ""))}
+            )
+        )
+    ):
+        result = ResolutionResult(
+            kind="pr",
+            number=pr_number,
+            action="blocked",
+            approved=False,
+            merged=False,
+            closed=False,
+            summary=(
+                "Refusing approve/merge in evaluate-pr without --repo-dir "
+                "and matching before/after snapshot commit SHAs."
+            ),
+            details={"deferred": False},
+        )
     else:
         title = str(pr_meta.get("title", ""))
         body = str(pr_meta.get("body", ""))
@@ -7351,7 +8017,7 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                 marker = (
                     _blocked_marker(
                         head_sha,
-                        before.commit_sha,
+                        "" if is_inconclusive_ai else before.commit_sha,
                         breaking=is_breaking_block,
                     )
                     if head_sha
@@ -7367,6 +8033,13 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                         marker=marker,
                         existing_comments=existing_comments,
                     )
+                eval_block_details: dict[str, object] = {
+                    "loss_report": asdict(loss_report),
+                    "breaking_report": asdict(breaking_report),
+                    "use_ai": bool(args.use_ai),
+                }
+                if is_inconclusive_ai:
+                    eval_block_details["deferred"] = True
                 result = ResolutionResult(
                     kind="pr",
                     number=pr_number,
@@ -7375,11 +8048,7 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     merged=False,
                     closed=False,
                     summary="; ".join(loss_report.reasons + breaking_report.reasons) or "Blocked by verification gate",
-                    details={
-                        "loss_report": asdict(loss_report),
-                        "breaking_report": asdict(breaking_report),
-                        "use_ai": bool(args.use_ai),
-                    },
+                    details=eval_block_details,
                 )
             elif args.approve_and_merge and not args.dry_run:
                 if (
@@ -7441,8 +8110,10 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     rebase_requested = bool(merge_err and "triggered @dependabot rebase" in merge_err)
                     is_wf_perm_block = bool(merge_err and "lacks 'workflows' permission" in merge_err)
                     is_transient_or_wait = _is_transient_or_waiting_merge_error(merge_err)
+                    is_ci_timeout = bool(merge_err and merge_err.startswith("Timed out waiting for CI checks:"))
+                    is_ci_block = bool(merge_err and (merge_err.startswith("Failing CI checks:") or is_ci_timeout))
                     touches_wf = update.ecosystem == "github-actions" or _touches_workflow_paths(changed_files)
-                    should_label = not touches_wf and not is_transient_or_wait
+                    should_label = not touches_wf and not is_transient_or_wait and not is_ci_block
                     if not rebase_requested and not is_transient_or_wait:
                         _post_pr_block(
                             repo,
@@ -7453,8 +8124,8 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                             marker=(
                                 _blocked_marker(
                                     head_sha,
-                                    before.commit_sha,
-                                    breaking=is_wf_perm_block,
+                                    "" if is_ci_block else before.commit_sha,
+                                    workflows_perm=is_wf_perm_block,
                                 )
                                 if head_sha
                                 else None
@@ -7464,7 +8135,7 @@ def _cmd_evaluate_pr(args: argparse.Namespace) -> int:
                     eval_details: dict[str, object] = {"approval_note": approval_note, "update": asdict(update)}
                     if rebase_requested:
                         eval_details["rebased"] = True
-                    elif is_transient_or_wait:
+                    elif is_transient_or_wait or is_ci_timeout:
                         eval_details["deferred"] = True
                     result = ResolutionResult(
                         "pr",
@@ -7679,8 +8350,12 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                             )
                             saved_use_ai = saved_details.get("use_ai")
                             ai_mode_compatible = saved_use_ai is None or bool(saved_use_ai) == bool(args.use_ai)
+                            saved_summary_low = str(saved_res.get("summary", "") or "").lower()
+                            is_containment_err = (
+                                "violates ecosystem" in saved_summary_low and "containment:" in saved_summary_low
+                            )
                             is_inconclusive_ai = "ai_review_inconclusive" in sig_list
-                            is_breaking = (
+                            is_breaking = is_containment_err or (
                                 isinstance(saved_breaking, Mapping)
                                 and bool(saved_breaking.get("has_breaking_changes", False))
                                 and not is_inconclusive_ai
@@ -7746,15 +8421,28 @@ def _cmd_merge_prs(args: argparse.Namespace) -> int:
                                         detail = err_rebase or out_rebase or f"exit {rc_rebase}"
                                         rebase_err_note = f"; failed to post @dependabot rebase comment: {detail}"
                                 if not handled:
-                                    summary_msg = str(saved_res.get("summary", "Blocked in pre-verification"))
                                     if rebase_err_note:
-                                        summary_msg = f"{summary_msg}{rebase_err_note}"
+                                        out_details = dict(saved_details)
+                                        out_details["deferred"] = True
+                                        results.append(
+                                            ResolutionResult(
+                                                kind="pr",
+                                                number=pr_num,
+                                                action="blocked",
+                                                approved=False,
+                                                merged=False,
+                                                closed=False,
+                                                summary=f"{saved_res.get('summary', 'Conflict')}{rebase_err_note}",
+                                                details=out_details,
+                                            )
+                                        )
+                                        handled = True
+                                if not handled:
+                                    summary_msg = str(saved_res.get("summary", "Blocked in pre-verification"))
                                     default_comment = (
                                         f"### Dependabot Auto-Resolver Blocked PR #{pr_num}\n\n- {summary_msg}"
                                     )
                                     audit_comment = str(saved_details.get("audit_comment") or default_comment)
-                                    if rebase_err_note and saved_details.get("audit_comment"):
-                                        audit_comment = f"{audit_comment}\n\n- Rebase request failed{rebase_err_note}"
                                     saved_loss = saved_details.get("loss_report", {})
                                     has_loss = isinstance(saved_loss, Mapping) and bool(
                                         saved_loss.get("has_functional_loss", False)
@@ -8027,8 +8715,12 @@ def _cmd_resolve_issue(args: argparse.Namespace) -> int:
 def _cmd_discover(args: argparse.Namespace) -> int:
     repo = validate_repo(args.repo)
     gh_env = _capture_gh_env()
-    if getattr(args, "wait_for_bump", False):
+    wait_only = bool(getattr(args, "wait_for_bump_only", False))
+    if wait_only or getattr(args, "wait_for_bump", False):
         _wait_for_bump_version_settle(repo, gh_env=gh_env)
+    if wait_only:
+        print(json.dumps({"settled": True}))
+        return 0
     discovered = discover_open_dependabot(
         repo,
         gh_env=gh_env,
@@ -8137,6 +8829,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--skip-smoke", action="store_true", help="Do not require smoke_ok in snapshots.")
     p_eval.add_argument("--use-ai", action="store_true", help="Enable optional Antigravity breaking-change review.")
     p_eval.add_argument("--approve-and-merge", action="store_true", help="Approve and squash-merge if all gates pass.")
+    p_eval.add_argument("--expected-head-sha", default="", help="Optional expected 40-char PR head commit SHA.")
+    p_eval.add_argument("--expected-base-sha", default="", help="Optional expected 40-char base commit SHA.")
     p_eval.add_argument("--dry-run", action="store_true", help="Evaluate without mutating GitHub PR state.")
     p_eval.add_argument("--out-json", default="", help="Optional path to write ResolutionResult JSON.")
     p_eval.set_defaults(func=_cmd_evaluate_pr)
@@ -8196,6 +8890,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--base-sha", default="", help="Current base SHA for marker deduplication.")
     p_disc.add_argument("--wait-for-bump", action="store_true", help="Wait briefly for in-flight Bump Version runs.")
     p_disc.add_argument(
+        "--wait-for-bump-only",
+        action="store_true",
+        help="Wait for in-flight Bump Version runs and exit without querying open PRs/issues.",
+    )
+    p_disc.add_argument(
         "--with-baseline-hint",
         action="store_true",
         help="Include needs_baseline boolean hint based on open PRs/issues needing worktrees.",
@@ -8226,6 +8925,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command != "_ai-review":
+        try:
+            importlib.import_module("dotenv").load_dotenv()
+        except Exception:
+            pass
     return int(args.func(args))
 
 
