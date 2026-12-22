@@ -10,6 +10,7 @@ PDF user space (bottom-left origin) on a 400 x 300 pt page, so a display y is
 
 import ast
 import dataclasses
+import math
 import pickle
 import re
 from functools import partial
@@ -529,13 +530,20 @@ class TestTransforms:
         assert renders_dark(path, 200, (146, 147, 153, 154)) == [False, False, False, False]
         assert rows(segments_of(path)) == [("h", 150.0, 50.0, 350.0, 0.0, "stroke", 0)]
 
-    @pytest.mark.parametrize("number", [b"1e5", b"1" + b"0" * 38])
+    @pytest.mark.parametrize("number", [b"1e5", b"1" + b"0" * 39])
     def test_a_number_pdfium_cannot_read_is_zero_so_the_path_collapses(self, tmp_path, number):
         path = content_page(tmp_path, number + b" 0 0 1 0 0 cm 2 0 m 50 0 l S")
         page = pdfium.PdfDocument(path)[0]
         (line,) = page.get_objects()
 
-        assert line.get_matrix().get() == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        matrix = line.get_matrix().get()
+        if number == b"1e5":
+            assert matrix == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        else:
+            # pypdfium2 <=5.15.2 returns 0.0 on overflow (at 10**38+); 5.16.0 parses 10**38
+            # as float32 and returns NaN at 10**39+. Either way the path collapses.
+            assert all(v == 0.0 or math.isnan(v) for v in matrix[:2])
+            assert matrix[2:] == (0.0, 1.0, 0.0, 0.0)
         assert segments_of(path) == ()
 
     def test_every_form_level_pdfium_parses_is_walked(self, tmp_path):
