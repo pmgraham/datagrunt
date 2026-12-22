@@ -21,7 +21,7 @@ Use `scripts/dependabot_resolver.py` to discover, verify, and resolve Dependabot
    - Scans PR descriptions/release notes for breaking-change markers and incompatible Python requirements against `pyproject.toml` (`requires-python = ">=3.11"`).
    - Enforces `abi3-py311` in `rust/datagrunt-python/Cargo.toml` and datagrunt's library dependency policy (rejecting unexpected upper bounds on runtime dependencies or lowering `Pillow>=13.0.0`).
    - Verifies `.github/workflows/*.yml` changes match the repository action allowlist, 40-char commit SHA pinning, and valid YAML structure.
-   - Optionally invokes a read-only, subprocess-isolated Antigravity SDK review (`--use-ai`, `gemini-4-hydrogen` -> `gemini-4-neon` fallback, allowlisted env with zero GitHub/Git tokens) when `GEMINI_API_KEY` or `USE_VERTEX` is configured, failing closed on confirmed, low-confidence, or inconclusive verdicts.
+   - Optionally invokes a read-only, subprocess-isolated Antigravity SDK review (`--use-ai`, `gemini-helium` -> `gemini-4-neon` fallback, allowlisted env with zero GitHub/Git tokens) when `GEMINI_API_KEY` or `USE_VERTEX` is configured, failing closed on confirmed, low-confidence, or inconclusive verdicts.
 
 ## CLI Workflows
 
