@@ -461,7 +461,7 @@ def test_ai_review_scrubs_env_falls_back_and_enforces_readonly_toolcall_policies
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dr = _load_resolver_module()
-    assert dr.resolve_model_chain("") == ("gemini-4-hydrogen", "gemini-4-neon")
+    assert dr.resolve_model_chain("") == ("gemini-helium", "gemini-4-neon")
     assert dr.is_retryable_model_error(RuntimeError("429 RESOURCE_EXHAUSTED"))
     assert dr.is_retryable_model_error(RuntimeError("503 UNAVAILABLE"))
     assert not dr.is_retryable_model_error(RuntimeError("400 Bad Request"))
@@ -529,14 +529,14 @@ def test_ai_review_scrubs_env_falls_back_and_enforces_readonly_toolcall_policies
 
     async def fake_chat(model_name: str, **_kwargs) -> str:
         attempted.append(model_name)
-        if model_name == "gemini-4-hydrogen":
+        if model_name == "gemini-helium":
             raise RuntimeError("429 RESOURCE_EXHAUSTED")
         return json.dumps({"has_breaking_changes": False, "confidence": "high", "reasons": [], "signals": []})
 
     monkeypatch.setattr(dr, "_chat_with_model", fake_chat)
     update = dr.DependencyUpdate("duckdb", "1.5.3", "2.0.0", "pip", "major")
     report = dr.detect_breaking_changes(update, "BREAKING CHANGE: old API removed", "", repo_dir, use_ai=True)
-    assert attempted == ["gemini-4-hydrogen", "gemini-4-neon"]
+    assert attempted == ["gemini-helium", "gemini-4-neon"]
     assert report.ai_reviewed is True
     assert report.ai_model == "gemini-4-neon"
     assert report.has_breaking_changes is False
@@ -619,7 +619,7 @@ def test_chat_with_model_uses_types_capabilities_without_run_command(
 
     raw_out = asyncio.run(
         dr._chat_with_model(
-            "gemini-4-hydrogen",
+            "gemini-helium",
             system_instructions="sys",
             prompt="check",
             app_data_dir=str(tmp_path / "brain"),
@@ -692,7 +692,7 @@ def test_ai_review_subprocess_env_isolation_and_fail_closed_verdicts(
         "_run_ai_breaking_change_review_isolated",
         lambda *a, **kw: (
             {"has_breaking_changes": False, "confidence": "low", "reasons": [], "signals": []},
-            "gemini-4-hydrogen",
+            "gemini-helium",
         ),
     )
     low_conf_rep = dr.detect_breaking_changes(update, "Major update", "", tmp_path, use_ai=True)
@@ -4839,7 +4839,7 @@ def test_cargo_ecosystem_prose_disambiguation_versionless_pr_match_and_workflow_
     # 3. _cmd_ai_review isolates stdout so stray print calls inside SDK never corrupt JSON output
     async def noisy_review(*_a, **_kw):
         print("SDK telemetry noise on stdout")
-        return {"has_breaking_changes": False, "confidence": "high"}, "gemini-4-hydrogen"
+        return {"has_breaking_changes": False, "confidence": "high"}, "gemini-helium"
 
     monkeypatch.setattr(dr, "_run_ai_breaking_change_review_inproc", noisy_review)
     monkeypatch.setattr(
