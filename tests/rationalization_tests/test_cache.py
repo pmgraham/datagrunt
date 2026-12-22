@@ -14,6 +14,7 @@ import copy
 import dataclasses
 import errno
 import fnmatch
+import gc
 import hashlib
 import json
 import os
@@ -1174,12 +1175,10 @@ class TestFileCacheWrites:
     def test_put_and_get_close_what_they_open(self, cache, root):
         cache.put(key_of("warm"), make_response(), make_meta())
         cache.get(key_of("warm"))
-        before = open_descriptors()
-        for name in "abc":
-            cache.put(key_of(name), make_response(name), make_meta())
-            cache.get(key_of(name))
-
-        assert open_descriptors() == before
+        with assert_no_leaked_descriptors():
+            for name in "abc":
+                cache.put(key_of(name), make_response(name), make_meta())
+                cache.get(key_of(name))
 
     def test_no_temp_files_remain(self, cache, root):
         for name in "abcdef":
@@ -1470,9 +1469,72 @@ def swap(directory: Path, replacement: str, outside: Path) -> Path:
     return gone
 
 
-def open_descriptors() -> int:
-    """How many descriptors this process holds (``/dev/fd`` on macOS and Linux)."""
-    return len(os.listdir("/dev/fd"))
+def open_descriptors() -> frozenset[tuple[int, int, int]]:
+    """Return ``(fd, st_dev, st_ino)`` identities for open descriptors (``/dev/fd`` on macOS and Linux)."""
+    identities: set[tuple[int, int, int]] = set()
+    for entry in os.listdir("/dev/fd"):
+        if not entry.isdigit():
+            continue
+        fd = int(entry)
+        try:
+            status = os.fstat(fd)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            continue
+        identities.add((fd, status.st_dev, status.st_ino))
+    return frozenset(identities)
+
+
+@contextlib.contextmanager
+def assert_no_leaked_descriptors():
+    """Fail if any new descriptor identity remains open after the block, ignoring unrelated closures."""
+    gc.collect()
+    before = open_descriptors()
+    yield
+    leaked = open_descriptors() - before
+    assert not leaked, f"leaked file descriptors (fd, st_dev, st_ino): {sorted(leaked)}"
+
+
+@needs_posix
+class TestDescriptorLeakCheck:
+    def test_closing_unrelated_fd_does_not_fail(self, tmp_path):
+        unrelated: int | None = os.open(tmp_path / "unrelated", os.O_CREAT | os.O_RDWR)
+        try:
+            with assert_no_leaked_descriptors():
+                os.close(unrelated)
+                unrelated = None
+        finally:
+            if unrelated is not None:
+                os.close(unrelated)
+
+    def test_leaked_fd_with_reused_number_fails(self, tmp_path):
+        gc.collect()
+        unrelated: int | None = os.open(tmp_path / "unrelated", os.O_CREAT | os.O_RDWR)
+        reused: int | None = None
+        try:
+            freed_fd = unrelated
+            with (
+                pytest.raises(AssertionError, match=rf"leaked.*\({freed_fd},"),
+                assert_no_leaked_descriptors(),
+            ):
+                os.close(unrelated)
+                unrelated = None
+                opened = os.open(tmp_path / "leaked", os.O_CREAT | os.O_RDWR)
+                try:
+                    if opened == freed_fd:
+                        reused = opened
+                    else:
+                        os.dup2(opened, freed_fd)
+                        reused = freed_fd
+                finally:
+                    if reused != opened:
+                        os.close(opened)
+        finally:
+            if unrelated is not None:
+                os.close(unrelated)
+            if reused is not None:
+                os.close(reused)
 
 
 @pytest.fixture
@@ -1498,11 +1560,11 @@ class TestFileCacheSwappedSubDirectory:
             return identity
 
         monkeypatch.setattr(cache_module, "_subdirectory", checked_then_swapped)
-        before = open_descriptors()
-
-        with pytest.raises(RationalizationError, match="tampered"):
+        with (
+            assert_no_leaked_descriptors(),
+            pytest.raises(RationalizationError, match="tampered"),
+        ):
             cache.put(key, make_response(), make_meta())
-        assert open_descriptors() == before
         assert list(outside.iterdir()) == []
         assert list(moved[0].iterdir()) == []  # nothing in the checked directory either: the write never started
         if replacement == "directory":
@@ -1556,11 +1618,11 @@ class TestFileCacheSwappedSubDirectory:
             return identity
 
         monkeypatch.setattr(cache_module, "_directory_status", checked_then_swapped)
-        before = open_descriptors()
-
-        with pytest.raises(RationalizationError, match="tampered"):
+        with (
+            assert_no_leaked_descriptors(),
+            pytest.raises(RationalizationError, match="tampered"),
+        ):
             cache.get(key)
-        assert open_descriptors() == before
 
     def test_swapped_and_swapped_back_around_the_read_never_reads_outside(self, cache, root, outside, monkeypatch):
         # A path-based read checks the directory again after it reads, which a second swap (back) defeats: so the
