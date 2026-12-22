@@ -1509,6 +1509,7 @@ class TestDescriptorLeakCheck:
                 os.close(unrelated)
 
     def test_leaked_fd_with_reused_number_fails(self, tmp_path):
+        gc.collect()
         unrelated: int | None = os.open(tmp_path / "unrelated", os.O_CREAT | os.O_RDWR)
         reused: int | None = None
         try:
@@ -1519,8 +1520,16 @@ class TestDescriptorLeakCheck:
             ):
                 os.close(unrelated)
                 unrelated = None
-                reused = os.open(tmp_path / "leaked", os.O_CREAT | os.O_RDWR)
-                assert reused == freed_fd
+                opened = os.open(tmp_path / "leaked", os.O_CREAT | os.O_RDWR)
+                try:
+                    if opened == freed_fd:
+                        reused = opened
+                    else:
+                        os.dup2(opened, freed_fd)
+                        reused = freed_fd
+                finally:
+                    if reused != opened:
+                        os.close(opened)
         finally:
             if unrelated is not None:
                 os.close(unrelated)
