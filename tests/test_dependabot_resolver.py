@@ -54,6 +54,7 @@ def _make_snapshot(
     mypy_ok: bool = True,
     smoke_ok: bool = True,
     errors: tuple[str, ...] = (),
+    tree_sha: str = "",
 ):
     return dr.VerificationSnapshot(
         label=label,
@@ -73,6 +74,7 @@ def _make_snapshot(
         mypy_ok=mypy_ok,
         smoke_ok=smoke_ok,
         errors=errors,
+        tree_sha=tree_sha,
     )
 
 
@@ -1088,6 +1090,8 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
 
     def fake_self_pr(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
         gh_calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "labels": []}), ""
         if cmd[:3] == ["gh", "pr", "review"]:
             raise AssertionError("Self-PR must not invoke gh pr review --approve")
         return 0, "", ""
@@ -1106,6 +1110,8 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
 
     # github-actions ecosystem returns clear maintainer note when workflow token lacks `workflows` scope
     def fake_workflow_refused(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": "b" * 40, "labels": []}), ""
         if cmd[:3] == ["gh", "pr", "merge"]:
             return 1, "", "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml`"
         return 0, "", ""
@@ -1127,6 +1133,8 @@ def test_check_pr_ci_status_and_approve_merge_edge_cases(monkeypatch: pytest.Mon
 
     def fake_behind(cmd, cwd=None, *, timeout=30.0, env=None, stdin_text=None):
         behind_calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": "c" * 40, "labels": []}), ""
         if cmd[:3] == ["gh", "pr", "merge"]:
             return 1, "", "Pull request is out of date with base branch"
         return 0, "", ""
@@ -1274,9 +1282,13 @@ def test_parallel_pr_reverification_on_moved_base_and_cmd_merge_prs(
             json.dumps(_make_snapshot(dr, label="before", commit_sha=sha).to_dict()), encoding="utf-8"
         )
         (d / "after.json").write_text(
-            json.dumps(_make_snapshot(dr, label="after", commit_sha=sha).to_dict()), encoding="utf-8"
+            json.dumps(_make_snapshot(dr, label="after", commit_sha=sha, tree_sha="f" * 40).to_dict()),
+            encoding="utf-8",
         )
-        (d / "meta.json").write_text(json.dumps({"base_commit_sha": sha, "pr_head_sha": "cccc" * 10}), encoding="utf-8")
+        (d / "meta.json").write_text(
+            json.dumps({"base_commit_sha": sha, "pr_head_sha": "cccc" * 10, "after_tree_sha": "f" * 40}),
+            encoding="utf-8",
+        )
 
     monkeypatch.setattr(dr, "_gh_json", lambda args, **kw: {**pr_meta, "number": int(args[2])})
     monkeypatch.setattr(dr, "_fetch_base_ref", lambda *a, **kw: (True, "aaaa" * 10))
@@ -1844,7 +1856,7 @@ def test_snapshot_tree_sha_after_only_and_merge_prs_staleness_and_blocked_reuse(
 
     def fake_snap(wt_path: Path, label: str, *, run_smoke: bool = True):
         snap_labels_called.append(label)
-        return _make_snapshot(dr, label=label, commit_sha=base_sha)
+        return _make_snapshot(dr, label=label, commit_sha=base_sha, tree_sha="f" * 40)
 
     orig_detect = dr.detect_breaking_changes
 
@@ -1951,6 +1963,7 @@ def test_snapshot_tree_sha_after_only_and_merge_prs_staleness_and_blocked_reuse(
 
     snap_labels_called.clear()
     gh_calls.clear()
+    (tmp_path / ".git").mkdir(exist_ok=True)
     rc_merge = dr.main(
         [
             "merge-prs",
@@ -2301,6 +2314,8 @@ def test_wait_for_bump_settle_dedup_comments_zero_diff_issue_and_automerge(
     def fake_merge_run(argv: list[str], **_kw: object) -> tuple[int, str, str]:
         if argv[:2] == ["gh", "pr"]:
             merge_calls.append(list(argv))
+            if argv[1:3] == ["pr", "view"]:
+                return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "labels": []}), ""
             if argv[1:3] == ["pr", "checks"]:
                 return 0, json.dumps([{"name": "CI gate", "state": "SUCCESS", "bucket": "pass"}]), ""
             if argv[1:3] == ["pr", "review"]:
@@ -2903,7 +2918,7 @@ def test_self_opened_issue_pr_matching_dirty_self_heal_and_push_error_handling(
     assert not any(c[:3] == ["gh", "pr", "create"] for c in gh_calls)
 
     # Open DIRTY self-opened PR refreshes branch & re-dispatches CI without calling gh pr create
-    dirty_pr = {**self_pr, "mergeStateStatus": "DIRTY"}
+    dirty_pr = {**self_pr, "mergeStateStatus": "DIRTY", "headRefOid": "d" * 40}
     dirty_gh_calls: list[list[str]] = []
 
     def fake_dirty_heal(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
@@ -2937,7 +2952,17 @@ def test_self_opened_issue_pr_matching_dirty_self_heal_and_push_error_handling(
                 "",
             )
         if argv[:3] == ["gh", "pr", "view"]:
-            return 0, json.dumps({"author": {"login": "github-actions[bot]"}, "mergeStateStatus": "CLEAN"}), ""
+            return (
+                0,
+                json.dumps(
+                    {
+                        "author": {"login": "github-actions[bot]"},
+                        "mergeStateStatus": "CLEAN",
+                        "headRefOid": "d" * 40,
+                    }
+                ),
+                "",
+            )
         if argv[:3] == ["gh", "pr", "checks"]:
             return 0, "[]", ""
         if argv[:3] == ["gh", "pr", "merge"]:
@@ -3176,6 +3201,8 @@ def test_deferred_and_behind_rebase_exempt_from_fail_on_blocked_and_escalate_rep
     def fake_behind_eval(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
         gh_calls.append(argv)
+        if argv[0] == "git" and argv[1:2] == ["rev-parse"]:
+            return 0, base_sha, ""
         if argv[:3] == ["gh", "pr", "view"]:
             return 0, json.dumps(pr_meta), ""
         if argv[:3] == ["gh", "pr", "diff"]:
@@ -3194,6 +3221,7 @@ def test_deferred_and_behind_rebase_exempt_from_fail_on_blocked_and_escalate_rep
         "_detect_breaking_in_pr_worktree",
         lambda **_kw: dr.BreakingChangeReport(False, "high", (), (), False, None),
     )
+    (tmp_path / ".git").mkdir(exist_ok=True)
     rc_eval = dr.main(
         [
             "evaluate-pr",
@@ -4117,6 +4145,8 @@ def test_automerge_clean_status_fallback_and_already_merged_race(
     def fake_clean_status_pending(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
         calls_clean_pending.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": head_sha, "labels": []}), ""
         if argv[:3] == ["gh", "pr", "checks"]:
             return 8, json.dumps([{"name": "CodeQL", "bucket": "pending"}]), ""
         if argv[:3] == ["gh", "pr", "merge"]:
@@ -4144,6 +4174,8 @@ def test_automerge_clean_status_fallback_and_already_merged_race(
     def fake_clean_status_run(cmd, cwd=None, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
         calls_clean.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": head_sha, "labels": []}), ""
         if argv[:3] == ["gh", "pr", "checks"]:
             return 0, json.dumps([{"name": "CI gate", "bucket": "pass"}]), ""
         if argv[:3] == ["gh", "pr", "merge"]:
@@ -4172,6 +4204,8 @@ def test_automerge_clean_status_fallback_and_already_merged_race(
         if argv[:3] == ["gh", "pr", "merge"]:
             return 1, "", "GraphQL: Pull request cannot be merged: Pull request is already merged"
         if argv[:3] == ["gh", "pr", "view"]:
+            if "--json" in argv and "isDraft" in argv[-1]:
+                return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": head_sha, "labels": []}), ""
             return 0, json.dumps({"state": "MERGED"}), ""
         return 0, "", ""
 
@@ -5364,6 +5398,8 @@ def test_edge_cases_issue_pr_refresh_mergeability_rebase_matching_and_py_drop(
     imm_attempts = {"n": 0}
 
     def fake_imm_retry(cmd, **_kw: object) -> tuple[int, str, str]:
+        if cmd[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": new_head, "labels": []}), ""
         if cmd[:3] == ["gh", "pr", "merge"]:
             imm_attempts["n"] += 1
             if imm_attempts["n"] == 1:
@@ -5572,6 +5608,8 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
 
     def fake_merge_pin(cmd, **_kw: object) -> tuple[int, str, str]:
         argv = list(cmd)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": head_sha, "labels": []}), ""
         if argv[:3] == ["gh", "pr", "merge"]:
             merge_cmds.append(argv)
         return 0, "", ""
@@ -5859,7 +5897,21 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
         argv = list(cmd)
         fb_cmds.append(argv)
         if argv[:3] == ["gh", "pr", "list"]:
-            return 0, json.dumps([{"number": 9, "state": "MERGED", "isCrossRepository": False}]), ""
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "number": 9,
+                            "state": "MERGED",
+                            "isCrossRepository": False,
+                            "author": {"login": "github-actions[bot]"},
+                            "headRepositoryOwner": {"login": "pmgraham"},
+                        }
+                    ]
+                ),
+                "",
+            )
         if argv[:3] == ["gh", "issue", "close"]:
             return 1, "", "api error"
         return 0, "", ""
@@ -7175,3 +7227,413 @@ def test_issue_589_gh_readonly_retry_and_app_token_env(monkeypatch: pytest.Monke
     assert (
         merge_step.get("env", {}).get("DEPENDABOT_APP_TOKEN_ACTIVE") == "${{ steps.app-secret-check.outputs.enabled }}"
     )
+
+
+def test_issue_593_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dr = _load_resolver_module()
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+
+    # 1. Clean-status detection rejects negated phrases + second --auto fallback re-checks CI.
+    assert dr._is_clean_status_automerge_error("Pull request is not in clean status") is False
+    assert dr._is_clean_status_automerge_error("Cannot enable auto-merge: PR does not have clean status") is False
+    assert dr._is_clean_status_automerge_error("GraphQL: Pull request is in clean status") is True
+    assert dr._is_transient_or_waiting_merge_error("GraphQL: Head branch was modified. Review and try again.") is True
+
+    calls_2nd: list[list[str]] = []
+
+    def fake_2nd_auto(cmd, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        calls_2nd.append(argv)
+        if argv[:3] == ["gh", "pr", "checks"]:
+            return 8, json.dumps([{"name": "CodeQL", "bucket": "pending"}]), ""
+        if argv[:3] == ["gh", "pr", "merge"]:
+            if "--auto" in argv:
+                return 1, "", "GraphQL: Pull request is in clean status"
+            return 1, "", "Required status check 'CI gate' is expected"
+        return 0, "", ""
+
+    monkeypatch.setattr(dr.time, "sleep", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dr, "run_command", fake_2nd_auto)
+    _, merged_2nd, _, err_2nd = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        593,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": sha_a},
+        "audit",
+        gh_env={},
+        ci_verified=True,
+    )
+    assert merged_2nd is False and err_2nd is not None and "before checks passed" in err_2nd.lower()
+
+    # 2. Post-poll TOCTOU guard aborts before unpinned gh pr review --approve when head moved.
+    toctou_calls: list[list[str]] = []
+
+    def fake_toctou(cmd, **_kw: object) -> tuple[int, str, str]:
+        argv = list(cmd)
+        toctou_calls.append(argv)
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": sha_b, "labels": []}), ""
+        if argv[:3] == ["gh", "pr", "review"]:
+            raise AssertionError("Must not approve unverified moved head")
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "_wait_for_pr_checks", lambda *a, **kw: (True, "ok"))
+    monkeypatch.setattr(dr, "run_command", fake_toctou)
+    app_t, merged_t, _, err_t = dr._approve_and_merge_pr(
+        "pmgraham/datagrunt",
+        594,
+        {"author": {"login": "dependabot[bot]"}, "mergeStateStatus": "CLEAN", "headRefOid": sha_a},
+        "audit",
+        gh_env={},
+    )
+    assert app_t is False and merged_t is False and err_t is not None and "head branch was modified" in err_t.lower()
+
+    # 3. _is_retryable_gh_readonly_args rejects bundled short/unknown flags in gh api.
+    for bad in (
+        ["api", "-iXPOST", "repos/a/b/issues"],
+        ["api", "-iX", "POST", "repos/a/b/issues"],
+        ["api", "-if", "body=hi", "repos/a/b/issues"],
+        ["api", "-iF", "body=hi", "repos/a/b/issues"],
+        ["api", "--silent", "-iXPOST", "repos/a/b/issues"],
+        ["api", "--unknown-flag", "repos/a/b/issues"],
+    ):
+        assert dr._is_retryable_gh_readonly_args(bad) is False, f"expected False for {bad}"
+    assert dr._is_retryable_gh_readonly_args(["api", "-i", "--paginate", "-p", "foo", "repos/a/b"]) is True
+
+    # 4. Custom GitHub App bot login trusted in markers, comments, and stale-block recovery.
+    monkeypatch.setenv("DEPENDABOT_APP_BOT_LOGIN", "dg-dependabot-app")
+    app_comment = {
+        "user": {"login": "dg-dependabot-app[bot]", "type": "Bot"},
+        "author_association": "NONE",
+        "body": f"<!-- dependabot-resolver:issue-blocked:tag=apply:base={sha_a} -->",
+    }
+    assert dr._is_trusted_comment_author(app_comment) is True
+    assert (
+        dr._is_pr_already_blocked(
+            {
+                "headRefOid": sha_a,
+                "labels": [{"name": "needs-human-review"}],
+                "comments": [
+                    {
+                        "author": {"login": "app/dg-dependabot-app"},
+                        "body": f"<!-- dependabot-resolver:blocked:head={sha_a}:base={sha_a} -->",
+                    }
+                ],
+            },
+            base_sha=sha_b,
+        )
+        is False
+    )
+
+    # 5. _is_issue_already_blocked ignores ci-dispatch and unblocks PR-scoped markers when PR closed or moved.
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda args, **kw: (
+            [
+                [
+                    {
+                        "user": {"login": "dg-dependabot-app[bot]", "type": "Bot"},
+                        "body": f"<!-- dependabot-resolver:issue-blocked:tag=ci-dispatch:base={sha_a} -->",
+                    }
+                ]
+            ]
+            if "issues/10/comments" in str(args)
+            else (
+                [
+                    [
+                        {
+                            "user": {"login": "dg-dependabot-app[bot]", "type": "Bot"},
+                            "body": f"<!-- dependabot-resolver:issue-blocked:tag=pr-100-ci-fail:base={sha_a} -->",
+                        }
+                    ]
+                ]
+                if "issues/11/comments" in str(args)
+                else {"state": "OPEN", "headRefOid": sha_b}
+            )
+        ),
+    )
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 10, base_sha="", gh_env={}) is False
+    assert dr._is_issue_already_blocked("pmgraham/datagrunt", 11, base_sha=sha_b, gh_env={}) is False
+    monkeypatch.delenv("DEPENDABOT_APP_BOT_LOGIN", raising=False)
+
+    # 6. Pillow underscore prereleases & invalid suffixes rejected.
+    for bad_spec in (
+        "Pillow>=13.0.0_a1",
+        "Pillow>=13.0.0_dev0",
+        "Pillow>=13.0.0a_1",
+        "Pillow>=13.0.0_rc1",
+        "Pillow>=13.0.0.foo",
+    ):
+        p_fails: list[str] = []
+        p_sigs: list[str] = []
+        dr._check_pillow_spec(bad_spec, p_fails, p_sigs)
+        assert p_fails and "pillow_security_floor_lowered" in p_sigs, f"expected fail for {bad_spec}"
+
+    # 7. Bare malformed/duplicate-key JSON verdict alongside valid fenced verdict fails closed; no fallback override.
+    assert (
+        dr._extract_json_verdict(
+            '{"has_breaking_changes": true, "has_breaking_changes": false, "confidence": "high"}\n'
+            '```json\n{"has_breaking_changes": false, "confidence": "high"}\n```'
+        )
+        is None
+    )
+    assert (
+        dr._extract_json_verdict(
+            '{"has_breaking_changes": true, "reasons": ["breaks"\n'
+            '```json\n{"has_breaking_changes": false, "confidence": "high"}\n```'
+        )
+        is None
+    )
+    models_called: list[str] = []
+
+    async def fake_contradict(model_name: str, **_kw: object) -> str:
+        models_called.append(model_name)
+        return (
+            '{"has_breaking_changes": true, "confidence": "high"}\n'
+            '{"has_breaking_changes": false, "confidence": "high"}'
+        )
+
+    monkeypatch.setattr(dr, "_chat_with_model", fake_contradict)
+    verdict_c, model_c = asyncio.run(
+        dr._run_ai_breaking_change_review_inproc(
+            dr.DependencyUpdate("duckdb", "1.0.0", "2.0.0", "pip", "major"),
+            "Major",
+            "",
+            tmp_path,
+            models=("gemini-helium", "gemini-4-neon"),
+        )
+    )
+    assert verdict_c is None and model_c == "gemini-helium" and models_called == ["gemini-helium"]
+
+    # 8. file:// query/fragment rejected & nested tool-call paths inspected.
+    repo_d = tmp_path / "repo"
+    repo_d.mkdir()
+    assert dr._is_allowed_read_path({"AbsolutePath": f"file://{repo_d.resolve()}/.env?x=1"}, repo_dir=repo_d) is False
+    assert dr._is_allowed_read_path({"AbsolutePath": f"file://{repo_d.resolve()}/.env#frag"}, repo_dir=repo_d) is False
+    assert (
+        dr._is_allowed_read_path(
+            {"path": str(repo_d / "a.txt"), "targets": [{"path": "/etc/passwd"}]},
+            repo_dir=repo_d,
+        )
+        is False
+    )
+    assert dr._is_allowed_read_path({"path": "a.txt", "cwd": "/etc"}, repo_dir=repo_d) is False
+
+    # 9. requires-python, dropped-Python, PEP 440 epochs, and _parse_version_key ordering.
+    (repo_d / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\ndependencies = ["ruff>=0.1"]\n')
+    u_pip = dr.DependencyUpdate("demo", "1.0.0", "1.1.0", "pip", "minor")
+    for req_txt in (
+        "Requires-Python: ==3.11",
+        "Requires-Python: ~=3.11.0",
+        "Requires Python >=3.11 and <3.14",
+        'requires-python = ">=3.11, <=3.15.0"',
+        'requires-python = ">=3.11, !=3.15.1"',
+        "Drops support for Python 3.10.12 and 3.11",
+        "Drops support for Python 3.10 or 3.11",
+        "Python 3.11 was dropped",
+        "Support for Python 3.10 and 3.11 dropped",
+    ):
+        assert dr.detect_breaking_changes(u_pip, req_txt, "", repo_d).has_breaking_changes, req_txt
+    assert dr._classify_bump("1!1.0.0", "1!2.0.0") == "major"
+    assert dr._classify_bump("1!1.0.0", "2!1.0.0") == "major"
+    assert dr._parse_version_key("1.0.0-rc.1.dev1") < dr._parse_version_key("1.0.0-rc.1")
+    assert dr._parse_version_key("1.0.0-2") < dr._parse_version_key("1.0.0-10")
+    assert dr._parse_version_key("1!2.0.0") > dr._parse_version_key("2.0.0")
+
+    # 10. Left-overlapping AI excerpt, octal header, and pure deletion handling.
+    body_left = "H" * 6000 + "x" * 500 + "deprecated" + "y" * 500 + "breaking" + "z" * 6000
+    exc_left = dr._prepare_ai_body_excerpt(body_left)
+    assert "breaking" in exc_left and "deprecated" in exc_left
+    _, had_unparsed = dr._extract_changed_workflow_paths_with_status(
+        'diff --git "a/\\056github/workflows/\\377.yml" "b/\\056github/workflows/\\377.yml"\n'
+    )
+    assert had_unparsed is True
+    wf_dir = repo_d / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        f"on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+        f"      - uses: actions/checkout@{sha_a}\n      - run: |\n          uses: evil/action@main\n",
+        encoding="utf-8",
+    )
+    del_fails, _ = dr._check_workflow_files(
+        repo_d,
+        "diff --git a/.github/workflows/old.yml b/.github/workflows/old.yml\n"
+        "deleted file mode 100644\n"
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "+          uses: evil/action@main\n",
+    )
+    assert del_fails == []
+
+    # 11. Grouped PR max bump promotion and Rust-backed pip package inference.
+    grp = dr.parse_dependency_update(
+        "Bump the python-deps group with 2 updates",
+        "Bumps [foo](https://pypi.org/project/foo) from 1.0.0 to 1.1.0.\n"
+        "Bumps [bar](https://pypi.org/project/bar) from 1.0.0 to 2.0.0.",
+        [],
+    )
+    assert grp.bump_type == "major"
+    assert (
+        dr._infer_ecosystem_from_files(
+            [],
+            "Bump ruff from 0.15.0 to 0.16.0",
+            "See Cargo.toml changes and https://crates.io/crates/ruff_python_formatter",
+            repo_dir=repo_d,
+        )
+        == "pip"
+    )
+
+    # 12. Strict _breaking_report_from_dict & VerificationSnapshot.from_dict.
+    for bad_rep in ({}, {"has_breaking_changes": 0}, {"has_breaking_changes": True, "reasons": "str"}):
+        with pytest.raises(ValueError):
+            dr._breaking_report_from_dict(bad_rep)
+    with pytest.raises(ValueError):
+        dr.VerificationSnapshot.from_dict({"commit_sha": None})
+
+    # 13. _is_missing_label_error excludes HTTP 404, _post_pr_block retries dropped label, ::error:: strips CR/LF.
+    assert dr._is_missing_label_error("", "gh: Not Found (HTTP 404)") is False
+    label_calls: list[list[str]] = []
+
+    def fake_retry_lbl(cmd, **_kw: object) -> tuple[int, str, str]:
+        label_calls.append(list(cmd))
+        return 0, "", ""
+
+    monkeypatch.setattr(dr, "run_command", fake_retry_lbl)
+    dr._post_pr_block(
+        "pmgraham/datagrunt",
+        15,
+        "msg",
+        gh_env={},
+        add_label=True,
+        marker="<!-- m -->",
+        existing_comments=("<!-- m -->",),
+        already_labeled=False,
+    )
+    assert len(label_calls) == 1 and label_calls[0][:3] == ["gh", "pr", "edit"]
+    dr._emit_attention_report(
+        [dr.ResolutionResult("pr", 15, "error", False, False, False, "line1\r\n::warning::evil", {})],
+        fail_on_blocked=False,
+    )
+    err_out = capsys.readouterr().err
+    assert "\r" not in err_out.strip() and "\n" not in err_out.strip()
+
+    # 14. Partial pull_request CI checks on .github/ issue PR return pending, not fail.
+    monkeypatch.setattr(
+        dr,
+        "_query_pr_checks",
+        lambda *a, **kw: ("pass", "partial", [{"name": "wheel matrix / sdist", "bucket": "pass"}]),
+    )
+    st_partial, _ = dr._inspect_and_sync_issue_pr_ci(
+        "pmgraham/datagrunt",
+        77,
+        {
+            "headRefName": "fix/dependabot-issue-77",
+            "headRefOid": sha_a,
+            "isCrossRepository": False,
+            "files": [{"path": ".github/workflows/ci.yml"}],
+        },
+        gh_env={},
+    )
+    assert st_partial == "pending"
+
+    # 15. Nested-bracket pytest verbose & cargo binary namespacing + ignored reason.
+    pv_p, pv_f, _ = dr.parse_pytest_verbose(
+        "[gw0] PASSED tests/test_a.py::test_x[a[0]]\nFAILED tests/test_a.py::test_y[b[1]] - AssertionError\n"
+    )
+    assert pv_p == ("tests/test_a.py::test_x[a[0]]",)
+    assert pv_f == ("tests/test_a.py::test_y[b[1]]",)
+    c_p, _, c_s = dr.parse_cargo_test_output(
+        "Running unittests src/lib.rs (target/debug/deps/crate_a-0123456789abcdef)\n"
+        "test tests::smoke ... ok\n"
+        "Running unittests src/lib.rs (target/debug/deps/crate_b-fedcba9876543210)\n"
+        "test tests::smoke ... ok\n"
+        "test tests::slow ... ignored, flaky on CI\n"
+    )
+    assert c_p == ("crate_a::tests::smoke", "crate_b::tests::smoke")
+    assert c_s == ("crate_b::tests::slow",)
+
+    # 16. _is_clean_baseline_snapshot rejects failing tests or empty suites.
+    assert dr._is_clean_baseline_snapshot(_make_snapshot(dr)) is True
+    assert dr._is_clean_baseline_snapshot(_make_snapshot(dr, rust_tests_failed=("a",))) is False
+    assert dr._is_clean_baseline_snapshot(_make_snapshot(dr, rust_tests_passed=())) is False
+
+    # 17. _rewrite_pyproject_pip_requirement fixes <=/< inversion, prerelease upper bounds, and strict > floor.
+    _, _, sat_inv = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["mypy>=1.14,<2.5"]\n', "mypy", ">=1.14,<=2.6"
+    )
+    assert sat_inv is False
+    _, _, sat_inv2 = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["mypy>=1.14,<=2.5"]\n', "mypy", ">=1.14,<2.6"
+    )
+    assert sat_inv2 is False
+    _, _, sat_exact = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["mypy>=1.14,<=2.5"]\n', "mypy", ">=1.14,<=2.5"
+    )
+    assert sat_exact is True
+    _, _, sat_pre = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["mypy>=1.14,<2.0rc1"]\n', "mypy", ">=1.14,<2.0"
+    )
+    assert sat_pre is False
+    out_gt_keep, _, sat_gt = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["mypy>1.0,<2.0"]\n', "mypy", ">=0.9.0,<2.0"
+    )
+    assert sat_gt is True and ">1.0" in out_gt_keep
+
+    # 18. _find_matching_dependabot_pr ignores unrelated 'PR #42' mentions and normalizes PEP 503 names.
+    unrelated_pr = {
+        "number": 12,
+        "title": "fix(deps): resolve #99",
+        "body": "Audit note: unrelated to PR #42",
+        "author": {"login": "github-actions[bot]"},
+        "headRefName": "fix/dependabot-issue-99",
+        "isCrossRepository": False,
+        "state": "OPEN",
+    }
+    assert (
+        dr._find_matching_dependabot_pr(
+            42, dr.DependencyUpdate("pillow", "13.0.0", "13.1.0", "pip", "minor"), [unrelated_pr]
+        )
+        is None
+    )
+    md_pr = {
+        "number": 13,
+        "title": "chore(deps-dev): bump markdown-it-py from 4.2.0 to 4.3.0",
+        "body": "",
+        "author": {"login": "dependabot[bot]"},
+        "state": "OPEN",
+        "files": [{"path": "pyproject.toml"}],
+    }
+    assert (
+        dr._find_matching_dependabot_pr(
+            44, dr.DependencyUpdate("markdown_it_py", "4.2.0", "4.3.0", "pip", "minor"), [md_pr]
+        )
+        is not None
+    )
+    assert (
+        dr._pr_title_matches_target_version(
+            "chore(deps-dev): update mypy requirement from <2.5,>=1.14 to >=1.14,<2.6",
+            "",
+            ["pyproject.toml"],
+            "<2.6,>=1.14",
+        )
+        is True
+    )
+    assert (
+        dr._pr_title_matches_target_version(
+            "Update foo requirement from >=1.0, <2.0 to >=1.5, <2.0",
+            "",
+            ["pyproject.toml"],
+            ">=1.0,<2.0",
+        )
+        is False
+    )
+
+    # 19. Workflow filters cancelled workflow_run events on fix/dependabot-issue-* and propagates app slug.
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert "conclusion != 'cancelled'" in str(wf["concurrency"]["group"])
+    assert "conclusion != 'cancelled'" in str(wf["jobs"]["discover"]["if"])
+    for job_name in ("resolve-issue", "discover", "merge-prs", "sweep-issues"):
+        env_map = wf["jobs"][job_name]["steps"][-1].get("env", {})
+        assert env_map.get("DEPENDABOT_APP_BOT_LOGIN") == "${{ steps.app-token.outputs.app-slug }}"
