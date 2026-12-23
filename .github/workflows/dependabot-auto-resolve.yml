@@ -51,7 +51,10 @@ concurrency:
                 startsWith(github.event.workflow_run.head_branch, 'dependabot/')
               )
             ) ||
-            startsWith(github.event.workflow_run.head_branch, 'fix/dependabot-issue-')
+            (
+              github.event.workflow_run.conclusion != 'cancelled' &&
+              startsWith(github.event.workflow_run.head_branch, 'fix/dependabot-issue-')
+            )
           )
         ) &&
         format('dependabot-noop-{0}', github.run_id)
@@ -133,6 +136,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
+          DEPENDABOT_APP_BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
         run: |
@@ -168,7 +172,10 @@ jobs:
               startsWith(github.event.workflow_run.head_branch, 'dependabot/')
             )
           ) ||
-          startsWith(github.event.workflow_run.head_branch, 'fix/dependabot-issue-')
+          (
+            github.event.workflow_run.conclusion != 'cancelled' &&
+            startsWith(github.event.workflow_run.head_branch, 'fix/dependabot-issue-')
+          )
         )
       )
     permissions:
@@ -206,11 +213,21 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Resolve optional Dependabot App slug
+        id: app-token
+        if: steps.app-secret-check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
+          permission-metadata: read
+
       - name: Discover open Dependabot items
         id: discover
         env:
           GH_TOKEN: ${{ github.token }}
           DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
+          DEPENDABOT_APP_BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
           python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump-only >/dev/null
@@ -448,6 +465,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
+          DEPENDABOT_APP_BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PRS_JSON: ${{ needs.discover.outputs.prs }}
           INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}
@@ -550,6 +568,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
+          DEPENDABOT_APP_BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ISSUE_NUMBER: ${{ matrix.issue }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
