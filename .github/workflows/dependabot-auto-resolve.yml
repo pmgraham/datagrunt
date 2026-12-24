@@ -87,7 +87,7 @@ jobs:
       actions: write
       statuses: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout main branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
@@ -228,6 +228,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPENDABOT_APP_TOKEN_ACTIVE: ${{ steps.app-secret-check.outputs.enabled }}
           DEPENDABOT_APP_BOT_LOGIN: ${{ steps.app-token.outputs.app-slug }}
+          HAS_GEMINI_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
+          INPUT_USE_AI: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.use_ai }}
         run: |
           set -euo pipefail
           python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --wait-for-bump-only >/dev/null
@@ -241,7 +243,16 @@ jobs:
             fi
             sleep "$attempt"
           done
-          DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover --repo "$GITHUB_REPOSITORY" --skip-blocked --base-sha "$BASE_SHA" --with-baseline-hint)"
+          discover_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --skip-blocked
+            --base-sha "$BASE_SHA"
+            --with-baseline-hint
+          )
+          if [ "${INPUT_USE_AI:-true}" = "true" ] && [ "${HAS_GEMINI_KEY:-false}" = "true" ]; then
+            discover_args+=(--use-ai)
+          fi
+          DISCOVER_JSON="$(python3 scripts/dependabot_resolver.py discover "${discover_args[@]}")"
           echo "base_sha=$BASE_SHA"
           echo "$DISCOVER_JSON"
           python3 - <<'PY' "$DISCOVER_JSON" "$BASE_SHA"
@@ -323,7 +334,7 @@ jobs:
       contents: read
       pull-requests: read
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -504,7 +515,7 @@ jobs:
       actions: write
       statuses: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     concurrency:
       group: dependabot-issue-${{ matrix.issue }}
       cancel-in-progress: false
