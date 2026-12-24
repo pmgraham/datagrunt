@@ -993,6 +993,8 @@ def test_resolve_dependabot_issues_parallel_links_merged_pr_and_blocks_on_loss(
     }
     candidate_prs = [
         {
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
             "number": 494,
             "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
             "body": "Resolves #21",
@@ -1156,6 +1158,8 @@ def test_find_matching_dependabot_pr_and_cli_exit_codes(tmp_path: Path, monkeypa
     upd = dr.DependencyUpdate("ruff", "0.17.0", "0.17.7", "pip", "minor")
     candidates = [
         {
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
             "number": 100,
             "title": "Bump other from 1 to 2",
             "body": "Closes #20 and #21",
@@ -1163,6 +1167,8 @@ def test_find_matching_dependabot_pr_and_cli_exit_codes(tmp_path: Path, monkeypa
             "state": "OPEN",
         },
         {
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
             "number": 101,
             "title": "Bump ruff from 0.17.0 to 0.17.7",
             "body": "Related to #2",
@@ -1170,6 +1176,8 @@ def test_find_matching_dependabot_pr_and_cli_exit_codes(tmp_path: Path, monkeypa
             "state": "CLOSED",
         },
         {
+            "isCrossRepository": False,
+            "headRepositoryOwner": {"login": "pmgraham"},
             "number": 102,
             "title": "Bump unrelated-pkg",
             "body": "Fixes #2 cleanly",
@@ -2198,6 +2206,8 @@ def test_conflict_auto_rebase_skip_blocked_discover_and_issue_ci_automerge(
     # Exact token boundary in _find_matching_dependabot_pr (regex must NOT match fancy-regex)
     upd_regex = dr.DependencyUpdate("regex", "1.13.1", "1.13.2", "cargo", "patch")
     fancy_pr = {
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 10,
         "title": "chore(deps): bump fancy-regex from 0.20.0 to 0.20.2 in /rust",
         "body": "",
@@ -2248,6 +2258,7 @@ def test_conflict_auto_rebase_skip_blocked_discover_and_issue_ci_automerge(
                     0,
                     json.dumps(
                         {
+                            "state": "OPEN",
                             "author": {"login": "github-actions[bot]"},
                             "mergeStateStatus": "BLOCKED",
                             "headRefOid": base_sha,
@@ -2378,6 +2389,8 @@ def test_wait_for_bump_settle_dedup_comments_zero_diff_issue_and_automerge(
                 json.dumps(
                     [
                         {
+                            "isCrossRepository": False,
+                            "headRepositoryOwner": {"login": "pmgraham"},
                             "number": 456,
                             "title": "Bump ruff from 0.14.0 to 0.16.0",
                             "body": "",
@@ -2867,6 +2880,7 @@ def test_self_opened_issue_pr_matching_dirty_self_heal_and_push_error_handling(
     assert dr._find_matching_dependabot_pr(90, upd, [spoof_pr]) is None
 
     self_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 701,
         "title": "fix(deps): resolve #90 (duckdb 1.6.0)",
         "body": "Closes #90",
@@ -3335,6 +3349,7 @@ def test_self_opened_issue_pr_ci_fail_pass_and_pending_automerge(
 
     # 1. Failing CI on open fix/dependabot-issue-<N> PR alerts loudly & blocks
     fail_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 710,
         "title": "fix(deps): resolve #96 (duckdb 1.6.0)",
         "body": "Closes #96",
@@ -3573,6 +3588,7 @@ def test_issue_pr_workflow_dispatch_ci_verification_and_status_sync(
         }
 
     base_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 720,
         "title": "fix(deps): resolve #101 (duckdb 1.6.0)",
         "body": "Closes #101",
@@ -3798,6 +3814,7 @@ def test_issue_pr_merge_conflict_self_heal_and_superseded_pr_close(
         "state": "OPEN",
     }
     stale_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 730,
         "title": "fix(deps): resolve #105 (duckdb 1.6.0)",
         "body": "Closes #105",
@@ -4016,6 +4033,7 @@ def test_merge_prs_fallback_populates_tree_cache_and_discover_baseline_hint(
     # discover --with-baseline-hint skips baseline when prs=[] and all issues have clean open PRs
     issue_open = {"number": 50, "user": {"login": "dependabot[bot]"}, "labels": []}
     linked_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 500,
         "title": "fix(deps): resolve #50",
         "body": "Closes #50",
@@ -4280,6 +4298,7 @@ def test_automerge_clean_status_fallback_and_already_merged_race(
         "state": "OPEN",
     }
     pr_103 = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 804,
         "title": "fix(deps): resolve #103 (duckdb 1.6.0)",
         "body": "Closes #103",
@@ -4371,6 +4390,7 @@ def test_orphaned_issue_pr_ci_dispatch_recovery_and_workflow_wait_for_bump(
         "state": "OPEN",
     }
     orphan_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 805,
         "title": "fix(deps): resolve #104 (duckdb 1.6.0)",
         "body": "Closes #104",
@@ -4726,6 +4746,7 @@ def test_concurrent_issue_race_recovery_and_approval_gated_pr_run_filtering(
 
     # 1. Approval-gated GITHUB_TOKEN pull_request run (action_required/waiting) must NOT mask passing workflow_dispatch
     issue_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 820,
         "title": "fix(deps): resolve #210 (duckdb 1.6.0)",
         "body": "Closes #210",
@@ -4795,6 +4816,7 @@ def test_concurrent_issue_race_recovery_and_approval_gated_pr_run_filtering(
         "state": "OPEN",
     }
     concurrent_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 821,
         "title": "fix(deps): resolve #211 (duckdb 1.6.0)",
         "body": "Closes #211",
@@ -4926,6 +4948,7 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
     head_sha = "b" * 40
 
     issue_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 830,
         "title": "fix(deps): resolve #220 (duckdb 1.6.0)",
         "body": "Closes #220",
@@ -5038,6 +5061,7 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
         "state": "OPEN",
     }
     dirty_pr_221 = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 831,
         "title": "fix(deps): resolve #221 (duckdb 1.6.0)",
         "body": "Closes #221",
@@ -5211,7 +5235,7 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
         lambda cmd, **_kw: (
             (1, "", "Auto merge is already enabled on this pull request")
             if cmd[:3] == ["gh", "pr", "merge"]
-            else (0, json.dumps({"state": "OPEN"}), "")
+            else (0, json.dumps({"state": "OPEN", "headRefOid": head_sha}), "")
         ),
     )
     _, merged_ae, _, err_ae = dr._approve_and_merge_pr(
@@ -5232,7 +5256,7 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
             if calc_attempts["n"] == 1:
                 return 1, "", "Pull request mergeability is still being calculated"
             return 0, "auto-merge enabled", ""
-        return 0, json.dumps({"state": "OPEN"}), ""
+        return 0, json.dumps({"state": "OPEN", "headRefOid": head_sha}), ""
 
     monkeypatch.setattr(dr, "run_command", fake_calc_retry)
     _, merged_calc, _, err_calc = dr._approve_and_merge_pr(
@@ -5251,7 +5275,7 @@ def test_codeql_check_does_not_mask_issue_ci_and_post_push_dirty_and_closed_pr_r
         lambda cmd, **_kw: (
             (1, "", "refusing to allow integration to update workflow `.github/workflows/ci.yml` without workflows")
             if cmd[:3] == ["gh", "pr", "merge"]
-            else (0, json.dumps({"state": "OPEN"}), "")
+            else (0, json.dumps({"state": "OPEN", "headRefOid": head_sha}), "")
         ),
     )
     _, merged_wf, _, err_wf = dr._approve_and_merge_pr(
@@ -5284,6 +5308,7 @@ def test_edge_cases_issue_pr_refresh_mergeability_rebase_matching_and_py_drop(
         "state": "OPEN",
     }
     pr_301_old = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 901,
         "title": "fix(deps): resolve #301 (duckdb 1.6.0)",
         "body": "Closes #301",
@@ -5925,6 +5950,7 @@ def test_issue_577_safety_toctou_races_and_deterministic_updates(
     #     actual merge conflict triggers refresh, defers dirty-refresh comment until push,
     #     and recovers cleanly on stale-lease push failure even when existing_pr_num is set
     issue_pr = {
+        "headRepositoryOwner": {"login": "pmgraham"},
         "number": 950,
         "title": "fix(deps): resolve #950 (duckdb 1.6.0)",
         "body": "Closes #950",
