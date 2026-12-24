@@ -7942,9 +7942,7 @@ def test_issue_595_resolver_round_3_regressions(tmp_path: Path, monkeypatch: pyt
         "pmgraham/datagrunt", 9, "fix/dependabot-issue-9", gh_env={}, strict=True
     )
     assert (
-        rec_closed is not None
-        and rec_closed.action == "blocked"
-        and rec_closed.details.get("needs_attention") is True
+        rec_closed is not None and rec_closed.action == "blocked" and rec_closed.details.get("needs_attention") is True
     )
 
     # 16. _is_clean_baseline_snapshot requires smoke_ok and valid commit_sha.

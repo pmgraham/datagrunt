@@ -7775,8 +7775,7 @@ def _evaluate_and_resolve_single_issue(
                         merged=False,
                         closed=False,
                         summary=(
-                            f"Could not inspect remote branch {branch_name} before push: "
-                            f"{ls_err or ls_out}; deferred."
+                            f"Could not inspect remote branch {branch_name} before push: {ls_err or ls_out}; deferred."
                         ),
                         details={"deferred": True},
                     )
