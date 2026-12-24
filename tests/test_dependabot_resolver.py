@@ -6299,12 +6299,14 @@ def test_issue_579_review_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         )
         is True
     )
+    monkeypatch.setenv("DEPENDABOT_APP_BOT_LOGIN", "my-dg-bot")
     assert (
         dr._is_trusted_candidate_pr_for_issue(
             {
                 "author": {"login": "app/my-dg-bot", "is_bot": True},
                 "isDraft": False,
                 "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
                 "headRefName": "fix/dependabot-issue-12",
             },
             12,
@@ -6318,13 +6320,28 @@ def test_issue_579_review_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
                 "author": {"login": "app/my-dg-bot", "is_bot": True},
                 "isDraft": False,
                 "isCrossRepository": False,
-                "headRefName": "fix/other-branch",
+                "headRefName": "fix/dependabot-issue-12",
             },
             12,
             repo="pmgraham/datagrunt",
         )
         is False
     )
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {
+                "author": {"login": "app/random-other-bot", "is_bot": True},
+                "isDraft": False,
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
+                "headRefName": "fix/dependabot-issue-12",
+            },
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is False
+    )
+    monkeypatch.delenv("DEPENDABOT_APP_BOT_LOGIN", raising=False)
     assert (
         dr._is_trusted_candidate_pr_for_issue(
             {
@@ -7637,3 +7654,280 @@ def test_issue_593_hardening_regressions(
     for job_name in ("resolve-issue", "discover", "merge-prs", "sweep-issues"):
         env_map = wf["jobs"][job_name]["steps"][-1].get("env", {})
         assert env_map.get("DEPENDABOT_APP_BOT_LOGIN") == "${{ steps.app-token.outputs.app-slug }}"
+
+
+def test_issue_595_resolver_round_3_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dr = _load_resolver_module()
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+
+    # 1. Comma-space version ranges, semicolon markers, and grouped Updates lines.
+    u_major = dr.parse_dependency_update(
+        "Bump foo requirement from >=1.0, <2.0 to >=1.1, <3.0",
+        "",
+        ["pyproject.toml"],
+    )
+    assert u_major.to_version == ">=1.1, <3.0" and u_major.bump_type == "major"
+    u_patch = dr.parse_dependency_update(
+        "Bump foo requirement from >=1.0.0, <2.0.0 to >=1.0.1, <3.0.0",
+        "",
+        ["pyproject.toml"],
+    )
+    assert u_patch.bump_type == "major"
+    u_marker = dr.parse_dependency_update(
+        'Bump foo requirement from >=1.0; python_version < "3.12" to >=2.0; python_version < "3.12"',
+        "",
+        ["pyproject.toml"],
+    )
+    assert u_marker.bump_type == "major"
+    u_grouped = dr.parse_dependency_update(
+        "Bump the python-deps group with 2 updates",
+        "Updates `foo` from 1.0.0 to 2.0.0\nUpdates `bar` from 1.0.0 to 1.0.1",
+        ["pyproject.toml"],
+    )
+    assert u_grouped.package == "foo" and u_grouped.bump_type == "major"
+    u_body_range = dr.parse_dependency_update(
+        "Bump group",
+        "Bumps [foo](https://example.com) from >=1.0, <2.0 to >=2.0, <3.0.",
+        ["pyproject.toml"],
+    )
+    assert u_body_range.to_version == ">=2.0, <3.0" and u_body_range.bump_type == "major"
+
+    # 2. CalVer / mixed digest classification, multi-!= bump comparison, and Cargo host precedence.
+    assert dr._classify_bump("20240101", "20250101") == "major"
+    assert dr._classify_bump("1.0.0", "1234567") != "digest"
+    assert dr._classify_bump(">=1.0,!=1.5,!=1.6,!=1.8", ">=1.0,!=2.5,!=1.6,!=1.7") == "major"
+    assert (
+        dr._infer_ecosystem_from_files(
+            [],
+            "Bump maturin from 1.7.0 to 1.8.0",
+            "See https://crates.io/crates/maturin and Cargo.toml",
+        )
+        == "cargo"
+    )
+
+    # 3. Case-insensitive uses keys, DAG memoization, depth-5 action path detection, and m_uu split.
+    wf_path = tmp_path / ".github" / "workflows" / "ci.yml"
+    wf_path.parent.mkdir(parents=True)
+    wf_path.write_text("jobs:\n  t:\n    steps:\n      - Uses: evil/action@main\n", encoding="utf-8")
+    uses_vals = dr._iter_yaml_uses_values({"jobs": {"t": {"steps": [{"Uses": "evil/action@main"}]}}}, "ci.yml")
+    assert uses_vals == [("evil/action@main", "ci.yml.jobs.t.steps[0].Uses")]
+    assert dr._USES_RE.match("      - USES: evil/action@main") is not None
+    shared: dict[str, object] = {"run": "echo ok"}
+    dag: dict[str, object] = {"s0": [shared, shared]}
+    for i in range(1, 28):
+        dag[f"s{i}"] = [dag[f"s{i - 1}"], dag[f"s{i - 1}"]]
+    assert dr._iter_yaml_uses_values(dag, "dag.yml") == []
+    paths_d5, unparsed_d5 = dr._extract_changed_workflow_paths_with_status(
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "diff --git a/.github/actions/foo/bar/action.yml b/.github/actions/foo/bar/action.yml\n"
+    )
+    assert paths_d5 == [".github/workflows/ci.yml"] and unparsed_d5 is True
+    paths_sp, unparsed_sp = dr._extract_changed_workflow_paths_with_status(
+        "diff --git a/README.md b/.github/workflows/a b/c.yml\n"
+    )
+    assert paths_sp == [] and unparsed_sp is True
+    paths_sp2, unparsed_sp2 = dr._extract_changed_workflow_paths_with_status(
+        "diff --git a/README.md b/.github/workflows/a b.yml\n"
+    )
+    assert paths_sp2 == [".github/workflows/a b.yml"] and unparsed_sp2 is False
+
+    # 4. Dropped-Python patch / <4.0 / passive forms and breaking-change hyphenated phrase.
+    assert "3.11" in dr._iter_dropped_python_versions("Removed Python <3.11.5")
+    assert "3.15" in dr._iter_dropped_python_versions("Drops support for Python <4.0")
+    assert "3.11" in dr._iter_dropped_python_versions("Python 3.11 support dropped")
+    brk_repo = tmp_path / "brk"
+    brk_repo.mkdir()
+    (brk_repo / "pyproject.toml").write_text('[project]\nrequires-python = ">=3.11"\n', encoding="utf-8")
+    brk_upd = dr.DependencyUpdate("foo", "1.0.0", "1.1.0", "pip", "minor")
+    assert dr.detect_breaking_changes(brk_upd, "breaking-change: dropped API", "", brk_repo).has_breaking_changes
+    assert dr.detect_breaking_changes(brk_upd, "Removed Python <3.11.5", "", brk_repo).has_breaking_changes
+    assert dr.detect_breaking_changes(brk_upd, "Python 3.11 support dropped", "", brk_repo).has_breaking_changes
+
+    # 5. Env-marker 3.15.1+ probe and Pillow local version rejection on >=.
+    assert dr._env_marker_excludes_py311("python_full_version <= '3.15'") is True
+    p_fails: list[str] = []
+    p_sigs: list[str] = []
+    dr._check_pillow_spec("pillow>=13.0.0+local1", p_fails, p_sigs)
+    assert p_fails and "pillow_security_floor_lowered" in p_sigs
+
+    # 6. Nested JSON verdict detection, metadata merging, and AI excerpt keyword anchoring.
+    verdict, saw = dr._extract_json_verdict_with_status(
+        '{"outer": {"has_breaking_changes": true, "confidence": "high"}}\n'
+        '{"has_breaking_changes": false, "confidence": "high"}'
+    )
+    assert verdict is None and saw is True
+    merged_v, _ = dr._extract_json_verdict_with_status(
+        '{"has_breaking_changes": false, "confidence": "high", "signals": ["a"], "reasons": ["r1"]}\n'
+        '{"has_breaking_changes": false, "confidence": "high", "signals": ["b"], "reasons": ["r2"]}'
+    )
+    assert merged_v is not None and merged_v["signals"] == ["a", "b"] and merged_v["reasons"] == ["r1", "r2"]
+    tail = ("x" * 1000) + "breaking" + ("y" * 1000)
+    big_body = ("h" * 6000) + (
+        ("breaking" + "z" * 1500)
+        + ("breaking" + "w" * 1500)
+        + ("breaking" + "q" * 1500)
+        + ("breaking" + "m" * 1500)
+        + tail
+    )
+    excerpt = dr._prepare_ai_body_excerpt(big_body, max_chars=12000)
+    assert excerpt.count("breaking") >= 4
+
+    # 7. _is_transient_or_waiting_merge_error rejects failing CI checks mentioning timeout.
+    assert dr._is_transient_or_waiting_merge_error("Failing CI checks: wheel matrix timed out") is False
+
+    # 8. _is_blocking_attention_result surfaces merged results marked needs_attention.
+    assert (
+        dr._is_blocking_attention_result(
+            dr.ResolutionResult("issue", 5, "merged", False, True, False, "close failed", {"needs_attention": True})
+        )
+        is True
+    )
+
+    # 9. breaking-no-ai marker and base=unknown issue marker handling.
+    no_ai_mark = dr._blocked_marker(sha_a, sha_b, breaking=True, use_ai=False)
+    assert ":breaking-no-ai -->" in no_ai_mark
+    no_ai_pr = {
+        "headRefOid": sha_a,
+        "labels": [{"name": "blocked"}],
+        "comments": [{"author": {"login": "github-actions[bot]"}, "body": no_ai_mark}],
+    }
+    assert dr._is_pr_already_blocked(no_ai_pr, base_sha=sha_b, use_ai=False) is True
+    assert dr._is_pr_already_blocked(no_ai_pr, base_sha=sha_b, use_ai=True) is False
+    expected_unknown_mark = "<!-- dependabot-resolver:issue-blocked:tag=pr-1-dirty -->"
+    assert dr._issue_blocked_marker("unknown", reason_tag="pr-1-dirty") == expected_unknown_mark
+    legacy_unknown_mark = "<!-- dependabot-resolver:issue-blocked:tag=pr-1-dirty:base=unknown -->"
+    assert dr._ISSUE_BLOCKED_MARKER_PARSE_RE.search(legacy_unknown_mark) is not None
+
+    # 10. _is_trusted_candidate_pr_for_issue rejects missing owner and indeterminate Dependabot origin.
+    assert (
+        dr._is_trusted_candidate_pr_for_issue(
+            {"author": {"login": "dependabot[bot]"}, "isDraft": False},
+            12,
+            repo="pmgraham/datagrunt",
+        )
+        is False
+    )
+
+    # 11. _pr_title_matches_target_version rejects Revert titles.
+    assert (
+        dr._pr_title_matches_target_version(
+            'Revert "Bump foo from 1.0.0 to 1.2.3"', "", ["pyproject.toml"], "1.2.3"
+        )
+        is False
+    )
+
+    # 12. _cargo_lock_satisfies_version checks compat series of from_version.
+    cargo_dir = tmp_path / "rust"
+    cargo_dir.mkdir()
+    (cargo_dir / "Cargo.lock").write_text(
+        '[[package]]\nname = "foo"\nversion = "1.0.5"\n\n[[package]]\nname = "foo"\nversion = "2.0.1"\n',
+        encoding="utf-8",
+    )
+    assert dr._cargo_lock_satisfies_version(cargo_dir, "foo", "2.0.0", from_version="1.0.2") is False
+
+    # 13. _rewrite_pyproject_pip_requirement supports !=, epochs, local versions, and strict > compound specs.
+    out_ne, cnt_ne, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project]\ndependencies = ["foo>=1.5,!=1.6"]\n', "foo", "1.7"
+    )
+    assert cnt_ne == 1 and '"foo>=1.7,!=1.6"' in out_ne
+    out_ep, cnt_ep, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project]\ndependencies = ["foo>=1!1.0"]\n', "foo", "1!2.0"
+    )
+    assert cnt_ep == 1 and '"foo>=1!2.0"' in out_ep
+    out_loc, cnt_loc, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project]\ndependencies = ["foo>=1.0+cpu"]\n', "foo", "1.2"
+    )
+    assert cnt_loc == 1 and '"foo>=1.2"' in out_loc
+    out_rt_ne, _, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project]\ndependencies = ["foo>=1.0,<2.0"]\n', "foo", ">=1.5,<2.0,!=1.6"
+    )
+    assert '"foo>=1.5,!=1.6"' in out_rt_ne
+    _, _, sat_dev_ne = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["ruff>=1.5,<2.0"]\n',
+        "ruff",
+        ">=1.5,<2.0,!=1.6",
+    )
+    assert sat_dev_ne is False
+    out_rt_gt, _, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project]\ndependencies = ["foo>=1.0"]\n', "foo", ">1.5,<2.0"
+    )
+    assert '"foo>1.5"' in out_rt_gt
+    out_dev_gt, _, _ = dr._rewrite_pyproject_pip_requirement(
+        '[project.optional-dependencies]\ndev = ["ruff>=1.0,<1.8"]\n',
+        "ruff",
+        "<2.0,>1.5",
+    )
+    assert '"ruff>1.5,<2.0"' in out_dev_gt
+
+    # 14. GitHub Action updater handles SHA targets and bare integer comments without false downgrade skip.
+    new_sha = "2f8e1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f"
+    monkeypatch.setattr(dr, "_resolve_github_action_commit_sha", lambda *a, **kw: new_sha)
+    wf_real = tmp_path / ".github" / "workflows" / "act.yml"
+    wf_real.write_text("steps:\n  - uses: actions/checkout@v4 # 123\n", encoding="utf-8")
+    ok_int, msg_int = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("actions/checkout", "v4", "v5.0.0", "github-actions", "major"),
+        repo="pmgraham/datagrunt",
+        gh_env={},
+    )
+    assert ok_int is True and new_sha in wf_real.read_text(encoding="utf-8") and "Pinned" in msg_int
+    wf_real.write_text("steps:\n  - uses: actions/checkout@v4 # v4\n", encoding="utf-8")
+    ok_sha, msg_sha = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("actions/checkout", "v4", new_sha, "github-actions", "digest"),
+        repo="pmgraham/datagrunt",
+        gh_env={},
+    )
+    assert ok_sha is True and new_sha in wf_real.read_text(encoding="utf-8") and "Pinned" in msg_sha
+    wf_real.write_text("steps:\n  - uses: actions/checkout@v5 # v5\n", encoding="utf-8")
+    ok_dn, msg_dn = dr._apply_deterministic_issue_update(
+        tmp_path,
+        dr.DependencyUpdate("actions/checkout", "v5", "v4.0.0", "github-actions", "major"),
+        repo="pmgraham/datagrunt",
+        gh_env={},
+    )
+    assert ok_dn is False and "downgrading" in msg_dn.lower()
+
+    # 15. _find_branch_pr strict mode raises on error and returns CLOSED PRs.
+    monkeypatch.setattr(dr, "_gh_json", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("HTTP 503")))
+    with pytest.raises(RuntimeError):
+        dr._find_branch_pr("pmgraham/datagrunt", "fix/dependabot-issue-9", gh_env={}, strict=True)
+    rec_err = dr._recover_concurrent_branch_pr(
+        "pmgraham/datagrunt", 9, "fix/dependabot-issue-9", gh_env={}, strict=True
+    )
+    assert rec_err is not None and rec_err.action == "blocked" and rec_err.details.get("deferred") is True
+    monkeypatch.setattr(
+        dr,
+        "_gh_json",
+        lambda *a, **kw: [
+            {
+                "number": 99,
+                "state": "CLOSED",
+                "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
+                "author": {"login": "github-actions[bot]"},
+            }
+        ],
+    )
+    rec_closed = dr._recover_concurrent_branch_pr(
+        "pmgraham/datagrunt", 9, "fix/dependabot-issue-9", gh_env={}, strict=True
+    )
+    assert (
+        rec_closed is not None
+        and rec_closed.action == "blocked"
+        and rec_closed.details.get("needs_attention") is True
+    )
+
+    # 16. _is_clean_baseline_snapshot requires smoke_ok and valid commit_sha.
+    assert dr._is_clean_baseline_snapshot(_make_snapshot(dr, smoke_ok=False)) is False
+    assert dr._is_clean_baseline_snapshot(_make_snapshot(dr, commit_sha="unknown")) is False
+
+    # 17. Workflow timeouts raised and discover passes --use-ai when Gemini key is present.
+    wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert wf["jobs"]["resolve-issue"]["timeout-minutes"] == 60
+    assert wf["jobs"]["sweep-prs"]["timeout-minutes"] == 45
+    assert wf["jobs"]["sweep-issues"]["timeout-minutes"] == 60
+    disc_step = wf["jobs"]["discover"]["steps"][-1]
+    assert disc_step["env"]["HAS_GEMINI_KEY"] == "${{ secrets.GEMINI_API_KEY != '' }}"
+    assert "--use-ai" in disc_step["run"]
