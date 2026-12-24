@@ -7841,9 +7841,7 @@ def test_issue_595_resolver_round_3_regressions(tmp_path: Path, monkeypatch: pyt
 
     # 11. _pr_title_matches_target_version rejects Revert titles.
     assert (
-        dr._pr_title_matches_target_version(
-            'Revert "Bump foo from 1.0.0 to 1.2.3"', "", ["pyproject.toml"], "1.2.3"
-        )
+        dr._pr_title_matches_target_version('Revert "Bump foo from 1.0.0 to 1.2.3"', "", ["pyproject.toml"], "1.2.3")
         is False
     )
 

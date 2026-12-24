@@ -1901,9 +1901,7 @@ def _collect_verdict_dicts(obj: object) -> tuple[list[dict[str, object]], bool, 
     return valid, saw_marker, not ok
 
 
-def _merge_verdict_metadata(
-    primary: dict[str, object], all_valid: Sequence[dict[str, object]]
-) -> dict[str, object]:
+def _merge_verdict_metadata(primary: dict[str, object], all_valid: Sequence[dict[str, object]]) -> dict[str, object]:
     if len(all_valid) <= 1:
         return primary
     merged = dict(primary)
@@ -6288,9 +6286,8 @@ def _rewrite_pyproject_pip_requirement(
                     return match.group(0)
                 return f"{prefix}{_with_ne(keep_floor, combined_ne)}{suffix}"
 
-            if (
-                spec_compact == target_compact
-                or _normalize_match_version(spec_compact) == _normalize_match_version(target_compact)
+            if spec_compact == target_compact or _normalize_match_version(spec_compact) == _normalize_match_version(
+                target_compact
             ):
                 satisfied_count += 1
                 return match.group(0)
@@ -7778,7 +7775,8 @@ def _evaluate_and_resolve_single_issue(
                         merged=False,
                         closed=False,
                         summary=(
-                            f"Could not inspect remote branch {branch_name} before push: {ls_err or ls_out}; deferred."
+                            f"Could not inspect remote branch {branch_name} before push: "
+                            f"{ls_err or ls_out}; deferred."
                         ),
                         details={"deferred": True},
                     )
@@ -8287,9 +8285,7 @@ def _is_pr_already_blocked(
     if head_sha:
         if any(m_head == head_sha and m_kind == "breaking" for m_head, m_kind, _ in markers):
             return True
-        if use_ai is False and any(
-            m_head == head_sha and m_kind == "breaking-no-ai" for m_head, m_kind, _ in markers
-        ):
+        if use_ai is False and any(m_head == head_sha and m_kind == "breaking-no-ai" for m_head, m_kind, _ in markers):
             return True
         if not app_token_active and any(
             m_head == head_sha and m_kind == "workflows-perm" for m_head, m_kind, _ in markers
