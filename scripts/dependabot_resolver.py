@@ -799,6 +799,17 @@ def _extract_url_hosts(text: str) -> set[str]:
     return hosts
 
 
+def _extract_crates_io_packages(text: str) -> set[str]:
+    pkgs: set[str] = set()
+    for raw_url in re.findall(r"https?://[^\s)\]>\"'`]+", text):
+        parsed = urlparse(raw_url)
+        if parsed.hostname and parsed.hostname.lower() in _CARGO_URL_HOSTS:
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[0].lower() == "crates":
+                pkgs.add(parts[1].lower())
+    return pkgs
+
+
 def _infer_ecosystem_from_files(
     changed_files: Sequence[str],
     title: str,
@@ -830,16 +841,18 @@ def _infer_ecosystem_from_files(
         prose = re.sub(r"https?://\S+", " ", combined)
         if "in /rust" in combined:
             return "cargo"
-        if "cargo.toml" in combined or "cargo.lock" in combined or bool(url_hosts & _CARGO_URL_HOSTS):
-            return "cargo"
-        if "pyproject.toml" in combined or "uv.lock" in combined or bool(url_hosts & _PIP_URL_HOSTS):
-            return "pip"
         if pkg_hint:
+            if pkg_hint in _extract_crates_io_packages(f"{title}\n{body}"):
+                return "cargo"
             pip_pkgs = _read_repo_pip_packages(repo_dir)
             if pkg_hint in pip_pkgs or _normalize_pep503_name(pkg_hint) in pip_pkgs:
                 return "pip"
             if pkg_hint in _read_repo_cargo_packages(repo_dir):
                 return "cargo"
+        if "cargo.toml" in combined or "cargo.lock" in combined or bool(url_hosts & _CARGO_URL_HOSTS):
+            return "cargo"
+        if "pyproject.toml" in combined or "uv.lock" in combined or bool(url_hosts & _PIP_URL_HOSTS):
+            return "pip"
         if ".github/workflows" in combined or "github-actions" in prose:
             return "github-actions"
         if "/" in pkg_hint and any(pkg_hint.startswith(p.rstrip("@").lower()) for p in _ALLOWED_ACTION_PREFIXES):

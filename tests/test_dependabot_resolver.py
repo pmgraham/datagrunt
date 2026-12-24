@@ -6246,6 +6246,7 @@ def test_issue_579_stale_labels_secrets_workflow_bypasses_and_races(
                 "state": "MERGED",
                 "isDraft": False,
                 "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
             },
             {
                 "number": 2,
@@ -6255,6 +6256,7 @@ def test_issue_579_stale_labels_secrets_workflow_bypasses_and_races(
                 "state": "OPEN",
                 "isDraft": False,
                 "isCrossRepository": False,
+                "headRepositoryOwner": {"login": "pmgraham"},
             },
         ],
         repo="pmgraham/datagrunt",
@@ -7645,6 +7647,8 @@ def test_issue_593_hardening_regressions(
         "title": "chore(deps-dev): bump markdown-it-py from 4.2.0 to 4.3.0",
         "body": "",
         "author": {"login": "dependabot[bot]"},
+        "isCrossRepository": False,
+        "headRepositoryOwner": {"login": "pmgraham"},
         "state": "OPEN",
         "files": [{"path": "pyproject.toml"}],
     }
